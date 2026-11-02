@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.2.0 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.2.1 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -99,6 +99,7 @@ target_link_libraries(JewelPlayer PRIVATE
         dwmapi
         winmm
         winhttp
+        ws2_32
         psapi
         windowsapp
 )

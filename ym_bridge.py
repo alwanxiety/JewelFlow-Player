@@ -11,6 +11,9 @@ import concurrent.futures
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import socket
 
+BRIDGE_VERSION = "1.2.1"
+DEFAULT_PORT = 19840
+
 # ---------------------------------------------------------------------------
 # Окружение и пути
 # ---------------------------------------------------------------------------
@@ -489,7 +492,15 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "authenticated": g_is_authenticated,
                     "user": g_user_name,
                     "token_exists": os.path.exists(TOKEN_FILE),
+                    "bridge_version": BRIDGE_VERSION,
+                    "pid": os.getpid(),
+                    "features": ["tag", "shutdown"],
                 })
+            return
+
+        if path == "/shutdown":
+            self.send_json({"status": "ok"})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
 
         if path == "/auth":
@@ -672,13 +683,27 @@ def is_already_running(port=19840) -> bool:
 
 
 def main():
-    if is_already_running(19840):
-        print("[ym_bridge] Another instance is already running on port 19840.")
+    port = DEFAULT_PORT
+    args = sys.argv[1:]
+    for i, arg in enumerate(args):
+        if arg == "--port" and i + 1 < len(args):
+            try:
+                port = int(args[i + 1])
+            except ValueError:
+                pass
+        elif arg.startswith("--port="):
+            try:
+                port = int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+
+    if is_already_running(port):
+        print(f"[ym_bridge] Another instance is already running on port {port}.")
         sys.exit(0)
 
-    server = ThreadingHTTPServer(('127.0.0.1', 19840), YmBridgeHandler)
+    server = ThreadingHTTPServer(('127.0.0.1', port), YmBridgeHandler)
     server.daemon_threads = True
-    print("[ym_bridge] Server listening on http://127.0.0.1:19840")
+    print(f"[ym_bridge] Server listening on http://127.0.0.1:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

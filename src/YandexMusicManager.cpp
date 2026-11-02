@@ -1,5 +1,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <shellapi.h>
@@ -42,7 +44,30 @@ static std::string urlEncodeUtf8(const std::string& value) {
     return escaped.str();
 }
 
-static std::string httpGetLocalUtf8(const std::wstring& pathAndQuery, int timeoutMs, const std::wstring& bridgeKey) {
+static int findFreeLocalPort() {
+    WSADATA wsaData{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return 19840;
+
+    int resultPort = 19840;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            int addrLen = sizeof(addr);
+            if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0) {
+                resultPort = ntohs(addr.sin_port);
+            }
+        }
+        closesocket(s);
+    }
+    WSACleanup();
+    return resultPort;
+}
+
+static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, int timeoutMs, const std::wstring& bridgeKey) {
     std::string result;
     HINTERNET hSession = WinHttpOpen(L"JewelPlayer/1.0",
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -52,7 +77,7 @@ static std::string httpGetLocalUtf8(const std::wstring& pathAndQuery, int timeou
 
     WinHttpSetTimeouts(hSession, 2000, 2000, timeoutMs, timeoutMs);
 
-    HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", 19840, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0);
     if (!hConnect) {
         WinHttpCloseHandle(hSession);
         return result;
@@ -312,6 +337,7 @@ struct YandexMusicManager::Impl {
     std::atomic<bool> shutdownRequested{false};
     std::thread statusThread;
     std::wstring bridgeKey;
+    int bridgePort = 19840;
 
     // Управление фоновыми задачами: вместо detach() считаем активные задачи
     // и дожидаемся их завершения в shutdown(), чтобы не было use-after-free.
@@ -357,7 +383,8 @@ struct YandexMusicManager::Impl {
         }
 
         if (fs::exists(bridgeExe)) {
-            std::wstring cmdLine = L"\"" + bridgeExe.wstring() + L"\"";
+            std::wstring cmdLine = L"\"" + bridgeExe.wstring() + L"\" --port " +
+                                   std::to_wstring(bridgePort);
             std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
             cmdBuf.push_back(L'\0');
 
@@ -411,7 +438,8 @@ struct YandexMusicManager::Impl {
             candidates.push_back(L"py.exe");
 
             for (const auto& launcher : candidates) {
-                std::wstring cmdLine = L"\"" + launcher + L"\" " + scriptArg;
+                std::wstring cmdLine = L"\"" + launcher + L"\" " + scriptArg +
+                                       L" --port " + std::to_wstring(bridgePort);
                 std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
                 cmdBuf.push_back(L'\0');
 
@@ -432,7 +460,7 @@ struct YandexMusicManager::Impl {
     }
 
     void queryStatusDirect() {
-        std::string json = httpGetLocalUtf8(L"/status", 1500, bridgeKey);
+        std::string json = httpGetLocalUtf8(bridgePort, L"/status", 1500, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning = true;
             bool auth = extractJsonBool(json, "authenticated");
@@ -468,6 +496,10 @@ void YandexMusicManager::init(const fs::path& exeDir) {
 
     // 0. Общий секрет для локального HTTP-моста (создаётся до его запуска)
     m_impl->bridgeKey = loadOrCreateBridgeKey(exeDir);
+
+    // 0.1. Свой свободный порт для каждого запуска. Это исключает конфликт
+    // с устаревшим ym_bridge.exe, который мог остаться висеть с прошлой версии.
+    m_impl->bridgePort = findFreeLocalPort();
 
     // 1. Запуск процесса локального HTTP-моста
     m_impl->launchBridgeProcess();
@@ -509,6 +541,10 @@ void YandexMusicManager::shutdown() {
     // поэтому объект нельзя разрушать, пока они работают.
     std::unique_lock<std::mutex> lock(m_impl->taskMutex);
     m_impl->taskCv.wait(lock, [this]() { return m_impl->activeTasks == 0; });
+
+    // Аккуратно гасим именно свой мост (если он это умеет).
+    httpGetLocalUtf8(m_impl->bridgePort, L"/shutdown", 1500, m_impl->bridgeKey);
+
     m_impl->shutdownDone = true;
 }
 
@@ -537,7 +573,7 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
     m_impl->runAsync([this, tokenOrUrl, onDone]() {
         std::string encoded = urlEncodeUtf8(tokenOrUrl);
         std::wstring path = L"/auth?token=" + MetadataParser::utf8ToWide(encoded);
-        std::string resp = httpGetLocalUtf8(path, 15000, m_impl->bridgeKey);
+        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 15000, m_impl->bridgeKey);
 
         bool success = false;
         std::string msg;
@@ -580,7 +616,7 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
 void YandexMusicManager::logoutAsync(std::function<void()> onDone) {
     if (!m_impl) return;
     m_impl->runAsync([this, onDone]() {
-        httpGetLocalUtf8(L"/logout", 5000, m_impl->bridgeKey);
+        httpGetLocalUtf8(m_impl->bridgePort, L"/logout", 5000, m_impl->bridgeKey);
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
             m_impl->isAuthenticated = false;
@@ -605,7 +641,7 @@ void YandexMusicManager::searchAsync(const std::string& query) {
     m_impl->runAsync([this, query, seq]() {
         std::string encoded = urlEncodeUtf8(query);
         std::wstring path = L"/search?q=" + MetadataParser::utf8ToWide(encoded);
-        std::string resp = httpGetLocalUtf8(path, 10000, m_impl->bridgeKey);
+        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 10000, m_impl->bridgeKey);
 
         if (seq != m_impl->searchSeq) {
             // Устаревший запрос — игнорируем
@@ -671,7 +707,7 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
 
     m_impl->runAsync([this, track]() {
         std::wstring path = L"/download?id=" + MetadataParser::utf8ToWide(urlEncodeUtf8(track.id));
-        std::string resp = httpGetLocalUtf8(path, 35000, m_impl->bridgeKey);
+        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 35000, m_impl->bridgeKey);
 
         if (!resp.empty()) {
             std::string st = extractJsonString(resp, "status");
@@ -729,7 +765,7 @@ void YandexMusicManager::tagLocalFileAsync(const std::wstring& audioPath,
             q += "&lyrics_file=" + urlEncodeUtf8(MetadataParser::wideToUtf8(lyricsFilePath));
         }
 
-        std::string resp = httpGetLocalUtf8(MetadataParser::utf8ToWide(q), 30000, m_impl->bridgeKey);
+        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, MetadataParser::utf8ToWide(q), 30000, m_impl->bridgeKey);
         bool ok = false;
         std::string msg;
         if (!resp.empty()) {
@@ -738,6 +774,9 @@ void YandexMusicManager::tagLocalFileAsync(const std::wstring& audioPath,
             if (ok && msg.empty()) msg = "Готово";
         } else {
             msg = "Нет ответа от локального моста (ym_bridge.exe)";
+        }
+        if (!ok && msg.find("Неизвестный эндпоинт") != std::string::npos) {
+            msg = "Запущен старый ym_bridge.exe. Перезапустите плеер или распакуйте архив заново.";
         }
         if (onDone) onDone(ok, msg);
     });
