@@ -42,7 +42,7 @@ uniform vec3 uPrevAccent;
 uniform float uTransitionProg;
 uniform vec2 uOrigin;
 uniform float uAspect;
-uniform float uTime;
+uniform vec2 uGlowCenter;
 
 void main() {
     // Базовый студийный градиент фона
@@ -64,9 +64,8 @@ void main() {
         localAccent = mix(uPrevAccent, uAccent, fillAlpha) + uAccent * crest;
     }
 
-    // 1. Центральное объёмное свечение (мягко дышащее со временем)
-    vec2 glowCenter = vec2(0.50 + 0.05 * sin(uTime * 0.30), 0.50);
-    vec2 dVec = (vUV - glowCenter) * vec2(1.5, 1.0);
+    // 1. Центральное объёмное свечение (мягко дышащее со временем, вычислено на CPU)
+    vec2 dVec = (vUV - uGlowCenter) * vec2(1.5, 1.0);
     float d2 = dot(dVec, dVec);
     float glow = clamp(1.0 - d2 * 1.6, 0.0, 1.0);
     vec3 col = baseCol + localAccent * (glow * glow * 0.18);
@@ -118,6 +117,7 @@ void main() {
 // 3: Acrylic Glass Lid
 // 4: Front Bottom Badge
 // 5: Back Cover Inlay (Задняя сторона бокса для отображения текста песни и караоке!)
+// 6: Floor Reflection
 static const char* kCaseFS = R"(
 #version 330 core
 out vec4 FragColor;
@@ -136,6 +136,38 @@ uniform float uOpacity;
 uniform float uHighlight;
 
 void main() {
+    // 1. Быстрый выход для плоских 2D-бейджей (без лишних вычислений нормалей и освещения)
+    if (uType == 4) {
+        vec4 c = texture(uTex, vUV);
+        FragColor = vec4(c.rgb, c.a * uOpacity);
+        return;
+    }
+
+    // 2. Быстрый выход для матового 3D-отражения в полу
+    if (uType == 6) {
+        float fade = 1.0 - smoothstep(0.0, 0.95, vUV.y);
+        fade = fade * fade;
+        float liftFade = clamp(1.0 - uHighlight * 1.6, 0.0, 1.0);
+
+        vec3 reflCol;
+        if (vNormal.y > 0.5) {
+            float capZone = 1.0 - smoothstep(0.03, 0.14, vUV.y);
+            vec3 baseSpine = vec3(0.09, 0.105, 0.14);
+            reflCol = mix(baseSpine, uAccent * 0.88, capZone * 0.75) + uAccent * 0.08;
+        } else {
+            float lod = mix(1.2, 2.8, vUV.y);
+            vec2 reflUV = vec2(vUV.x, vUV.y * 0.52);
+            vec3 col = textureLod(uTex, reflUV, lod).rgb;
+            vec3 matteDark = vec3(0.022, 0.026, 0.036);
+            reflCol = mix(col * 0.70, matteDark, 0.16) + uAccent * 0.10;
+        }
+
+        float alpha = fade * (0.24 * uOpacity * liftFade);
+        FragColor = vec4(reflCol, alpha);
+        return;
+    }
+
+    // Общие 3D-векторы для граней бокса
     vec3 N = normalize(vNormal);
     vec3 V = normalize(uCamPos - vWorldPos);
 
@@ -155,32 +187,32 @@ void main() {
         vec3 col = mix(baseSpine, uAccent * 0.92, clamp(capMask * 0.75, 0.0, 1.0));
 
         // Мягкое скругление только заднего ребра корешка (стык с задней крышкой).
-        float backEdgeDist = vUV.x;
-        float aa = max(fwidth(backEdgeDist), 0.003);
-        float edgeBevel = (1.0 - smoothstep(0.025, 0.025 + aa * 2.5, backEdgeDist)) * 0.15;
+        float edgeBevel = (1.0 - smoothstep(0.025, 0.033, vUV.x)) * 0.15;
 
-        // Плавный, естественный переход на переднем стыке с обложкой (vUV.x -> 1.0):
-        // Скругление нормали (филлет ~1.5мм), непрерывное скольжение диффузного света и блика
-        vec3 frontNorm = normalize(uModel[2].xyz);
-        float seamDist = 1.0 - vUV.x;
-        float t = clamp(seamDist / 0.14, 0.0, 1.0);
-        float smoothT = t * t * (3.0 - 2.0 * t);
-        vec3 effN = normalize(mix(frontNorm, N, 0.50 + 0.50 * smoothT));
-
-        float effDiff1 = max(dot(effN, L1), 0.0);
-        float effDiff2 = max(dot(effN, L2), 0.0);
-        float effLighting = 0.80 + 0.22 * effDiff1 + 0.08 * effDiff2;
+        // Плавный переход на переднем стыке с обложкой (vUV.x -> 1.0)
+        vec3 effN = N;
+        float cornerSheen = 0.0;
+        float effLighting = lighting;
+        if (vUV.x > 0.86) {
+            vec3 frontNorm = normalize(uModel[2].xyz);
+            float seamDist = 1.0 - vUV.x;
+            float t = clamp(seamDist / 0.14, 0.0, 1.0);
+            float smoothT = t * t * (3.0 - 2.0 * t);
+            effN = normalize(mix(frontNorm, N, 0.50 + 0.50 * smoothT));
+            float effDiff1 = max(dot(effN, L1), 0.0);
+            float effDiff2 = max(dot(effN, L2), 0.0);
+            effLighting = 0.80 + 0.22 * effDiff1 + 0.08 * effDiff2;
+            vec3 H = normalize(L1 + V);
+            cornerSheen = pow(max(dot(effN, H), 0.0), 28.0) * (1.0 - smoothT) * 0.10;
+            float cornerWeight = (1.0 - smoothT) * 0.40;
+            if (cornerWeight > 0.002) {
+                vec3 coverEdgeCol = textureLod(uTex, vec2(0.002, vUV.y), 0.0).rgb;
+                col = mix(col, mix(col, coverEdgeCol, 0.35), cornerWeight);
+            }
+        }
 
         vec3 H = normalize(L1 + V);
         float spec = pow(max(dot(effN, H), 0.0), 42.0) * 0.24;
-        float cornerSheen = pow(max(dot(effN, H), 0.0), 28.0) * (1.0 - smoothT) * 0.10;
-
-        // Деликатное оптическое сглаживание тона на самом стыке (эффект прозрачного акрилового угла)
-        float cornerWeight = (1.0 - smoothT) * 0.40;
-        if (cornerWeight > 0.002) {
-            vec3 coverEdgeCol = textureLod(uTex, vec2(0.002, vUV.y), 0.0).rgb;
-            col = mix(col, mix(col, coverEdgeCol, 0.35), cornerWeight);
-        }
 
         vec3 finalCol = col * effLighting + vec3(spec + edgeBevel + cornerSheen) + uAccent * (uHighlight * 0.32);
         FragColor = vec4(finalCol, uOpacity);
@@ -189,40 +221,35 @@ void main() {
         vec3 col = texture(uTex, vUV).rgb;
 
         // Плавный, естественный переход на левом стыке с боковым корешком (vUV.x -> 0.0):
-        // Скругление нормали (филлет ~1.5мм) навстречу грани корешка
-        vec3 spineNorm = normalize(-uModel[0].xyz);
-        float seamDist = vUV.x;
-        float t = clamp(seamDist / 0.012, 0.0, 1.0);
-        float smoothT = t * t * (3.0 - 2.0 * t);
-        vec3 effN = normalize(mix(spineNorm, N, 0.50 + 0.50 * smoothT));
+        vec3 effN = N;
+        float cornerSheen = 0.0;
+        if (vUV.x < 0.012) {
+            vec3 spineNorm = normalize(-uModel[0].xyz);
+            float t = vUV.x / 0.012;
+            float smoothT = t * t * (3.0 - 2.0 * t);
+            effN = normalize(mix(spineNorm, N, 0.50 + 0.50 * smoothT));
+            vec3 H = normalize(L1 + V);
+            cornerSheen = pow(max(dot(effN, H), 0.0), 28.0) * (1.0 - smoothT) * 0.10;
+            vec3 spineTone = vec3(0.11, 0.125, 0.16);
+            col = mix(col, mix(col, spineTone, 0.20), (1.0 - smoothT) * 0.30);
+        }
 
         float effDiff1 = max(dot(effN, L1), 0.0);
         vec3 H = normalize(L1 + V);
         float spec = pow(max(dot(effN, H), 0.0), 32.0) * 0.14;
-        float cornerSheen = pow(max(dot(effN, H), 0.0), 28.0) * (1.0 - smoothT) * 0.10;
-
-        // Деликатное оптическое сглаживание тона на самом ребре
-        vec3 spineTone = vec3(0.11, 0.125, 0.16);
-        col = mix(col, mix(col, spineTone, 0.20), (1.0 - smoothT) * 0.30);
 
         // Ободок акрила только по внешним открытым граням (справа, сверху, снизу).
-        // На левом ребре (стык с корешком) ободок исключён, чтобы обложка монолитно переходила в боковую грань без щели и белесой полосы.
         float dEdge = min(1.0 - vUV.x, min(vUV.y, 1.0 - vUV.y));
         float rim = (1.0 - smoothstep(0.005, 0.015, dEdge)) * 0.20;
         vec3 finalCol = col * (0.92 + 0.16 * effDiff1) + vec3(spec + rim + cornerSheen) + uAccent * (uHighlight * 0.22);
         FragColor = vec4(finalCol, uOpacity);
     }
-    else if (uType == 4) {
-        vec4 c = texture(uTex, vUV);
-        FragColor = vec4(c.rgb, c.a * uOpacity);
-    }
     else if (uType == 5) {
         // Задняя сторона CD-бокса (Back Inlay Card — аутентичный кристально чёткий полиграфический арт):
-        // Прямое сэмплирование полноразмерной текстуры обложки без размытия для максимального качества
         vec2 coverUV = vec2(vUV.x, vUV.y);
         vec3 coverArt = texture(uTex, coverUV).rgb;
 
-        // Сочный полиграфический задник с глубоким студийным основанием (высокое присутствие оригинального арта)
+        // Сочный полиграфический задник с глубоким студийным основанием
         vec3 darkStudio = vec3(0.018, 0.022, 0.030);
         vec3 inlayCol = mix(darkStudio, coverArt, 0.82);
 
@@ -233,7 +260,7 @@ void main() {
         float grain = fract(sin(dot(vUV * 420.0, vec2(12.9898, 78.233))) * 43758.5453);
         inlayCol += (grain - 0.5) * 0.007;
 
-        // Деликатная радиальная виньетка: сохраняет читаемость караоке-текста, оставляя арт ярким и узнаваемым
+        // Деликатная радиальная виньетка
         float centerDist = length((vUV - vec2(0.5, 0.50)) * vec2(1.15, 1.0));
         float centerDarken = 1.0 - smoothstep(0.15, 0.90, 1.0 - centerDist) * 0.12;
         float cornerVignette = 1.0 - smoothstep(0.48, 0.98, centerDist) * 0.22;
@@ -266,11 +293,10 @@ void main() {
 
         // Ободок акрила только по внешним открытым граням (справа, сверху, снизу)
         float dEdge = min(1.0 - vUV.x, min(vUV.y, 1.0 - vUV.y));
-        float aa = max(fwidth(dEdge), 0.002);
-        float rim = (1.0 - smoothstep(0.008, 0.008 + aa * 2.0, dEdge)) * 0.40;
+        float rim = (1.0 - smoothstep(0.008, 0.014, dEdge)) * 0.40;
 
         float hingeDist = abs(vUV.x - 0.065);
-        float hingeLine = (1.0 - smoothstep(0.002, 0.002 + fwidth(vUV.x) * 1.5, hingeDist)) * 0.14;
+        float hingeLine = (1.0 - smoothstep(0.002, 0.006, hingeDist)) * 0.14;
         float sheen = smoothstep(0.15, 0.85, vUV.x * 0.6 + vUV.y * 0.4) * 0.03;
 
         vec3 glassCol = vec3(0.94, 0.97, 1.0) * (spec1 * 1.25 + spec2 + fresnel * 0.32 + rim + hingeLine + sheen);
@@ -279,37 +305,6 @@ void main() {
         // Прозрачный акрил без белесой плёнки поверх обложки (минимальный базовый альфа)
         float alpha = clamp(0.005 + fresnel * 0.22 + spec1 * 0.55 + rim * 0.55 + hingeLine * 0.30 + uHighlight * 0.14, 0.0, 0.65) * uOpacity;
         FragColor = vec4(glassCol, alpha);
-    }
-    else if (uType == 6) {
-        // Деликатное матовое 3D-отражение бокса (лицевая обложка + боковой корешок) в лакированном полу:
-        // vUV.x: по ширине соответствующей грани
-        // vUV.y: 0.0 у нижнего стыка с боксом -> 1.0 в глубине пола
-        float fade = 1.0 - smoothstep(0.0, 0.95, vUV.y);
-        fade = fade * fade;
-
-        // Ослабление отражения при подъёме бокса (эффект отрыва от поверхности)
-        float liftFade = clamp(1.0 - uHighlight * 1.6, 0.0, 1.0);
-
-        vec3 reflCol;
-        if (vNormal.y > 0.5) {
-            // Отражение боковой грани (корешка) — матовый поликарбонат с акцентной нижней плашкой
-            float capZone = 1.0 - smoothstep(0.03, 0.14, vUV.y);
-            vec3 baseSpine = vec3(0.09, 0.105, 0.14);
-            reflCol = mix(baseSpine, uAccent * 0.88, capZone * 0.75) + uAccent * 0.08;
-        } else {
-            // Отражение лицевой обложки:
-            // Аппаратный textureLod (LOD 1.2 -> 2.8) для благородного матового рассеивания без резких пикселей
-            float lod = mix(1.2, 2.8, vUV.y);
-            vec2 reflUV = vec2(vUV.x, vUV.y * 0.52);
-            vec3 col = textureLod(uTex, reflUV, lod).rgb;
-
-            // Матовое рассеивание с благородной глубиной студийного лака
-            vec3 matteDark = vec3(0.022, 0.026, 0.036);
-            reflCol = mix(col * 0.70, matteDark, 0.16) + uAccent * 0.10;
-        }
-
-        float alpha = fade * (0.24 * uOpacity * liftFade);
-        FragColor = vec4(reflCol, alpha);
     }
     else {
         vec3 H = normalize(L1 + V);
@@ -444,49 +439,79 @@ static GLuint compile(GLenum type, const char* src) {
     return s;
 }
 
+static GLuint linkProgram(GLuint vs, GLuint fs, const char* name) {
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        std::cerr << "Shader link error (" << name << "): " << log << std::endl;
+    }
+    return prog;
+}
+
 Renderer::Renderer() = default;
 
 Renderer::~Renderer() {
-    if (m_bgShader) glDeleteProgram(m_bgShader);
-    if (m_caseShader) glDeleteProgram(m_caseShader);
-    if (m_shadowShader) glDeleteProgram(m_shadowShader);
-    if (m_fxaaShader) glDeleteProgram(m_fxaaShader);
-    if (m_copyShader) glDeleteProgram(m_copyShader);
+    shutdown();
+}
 
-    if (m_bgVAO) glDeleteVertexArrays(1, &m_bgVAO);
-    if (m_bgVBO) glDeleteBuffers(1, &m_bgVBO);
+void Renderer::shutdown() {
+    if (m_bgShader) { glDeleteProgram(m_bgShader); m_bgShader = 0; }
+    if (m_caseShader) { glDeleteProgram(m_caseShader); m_caseShader = 0; }
+    if (m_shadowShader) { glDeleteProgram(m_shadowShader); m_shadowShader = 0; }
+    if (m_fxaaShader) { glDeleteProgram(m_fxaaShader); m_fxaaShader = 0; }
+    if (m_copyShader) { glDeleteProgram(m_copyShader); m_copyShader = 0; }
 
-    if (m_boxVAO) glDeleteVertexArrays(1, &m_boxVAO);
-    if (m_boxVBO) glDeleteBuffers(1, &m_boxVBO);
-    if (m_boxEBO) glDeleteBuffers(1, &m_boxEBO);
+    if (m_bgVAO) { glDeleteVertexArrays(1, &m_bgVAO); m_bgVAO = 0; }
+    if (m_bgVBO) { glDeleteBuffers(1, &m_bgVBO); m_bgVBO = 0; }
 
-    if (m_shadowVAO) glDeleteVertexArrays(1, &m_shadowVAO);
-    if (m_shadowVBO) glDeleteBuffers(1, &m_shadowVBO);
+    if (m_boxVAO) { glDeleteVertexArrays(1, &m_boxVAO); m_boxVAO = 0; }
+    if (m_boxVBO) { glDeleteBuffers(1, &m_boxVBO); m_boxVBO = 0; }
+    if (m_boxEBO) { glDeleteBuffers(1, &m_boxEBO); m_boxEBO = 0; }
 
-    if (m_badgeVAO) glDeleteVertexArrays(1, &m_badgeVAO);
-    if (m_badgeVBO) glDeleteBuffers(1, &m_badgeVBO);
+    if (m_shadowVAO) { glDeleteVertexArrays(1, &m_shadowVAO); m_shadowVAO = 0; }
+    if (m_shadowVBO) { glDeleteBuffers(1, &m_shadowVBO); m_shadowVBO = 0; }
 
-    if (m_reflVAO) glDeleteVertexArrays(1, &m_reflVAO);
-    if (m_reflVBO) glDeleteBuffers(1, &m_reflVBO);
-    if (m_reflEBO) glDeleteBuffers(1, &m_reflEBO);
+    if (m_badgeVAO) { glDeleteVertexArrays(1, &m_badgeVAO); m_badgeVAO = 0; }
+    if (m_badgeVBO) { glDeleteBuffers(1, &m_badgeVBO); m_badgeVBO = 0; }
+
+    if (m_reflVAO) { glDeleteVertexArrays(1, &m_reflVAO); m_reflVAO = 0; }
+    if (m_reflVBO) { glDeleteBuffers(1, &m_reflVBO); m_reflVBO = 0; }
+    if (m_reflEBO) { glDeleteBuffers(1, &m_reflEBO); m_reflEBO = 0; }
 
     if (m_sceneFBO) {
         glDeleteFramebuffers(1, &m_sceneFBO);
         glDeleteTextures(1, &m_sceneColorTex);
         glDeleteRenderbuffers(1, &m_sceneDepthRB);
+        m_sceneFBO = 0;
+        m_sceneColorTex = 0;
+        m_sceneDepthRB = 0;
     }
 
     if (m_msaaFBO) {
         glDeleteFramebuffers(1, &m_msaaFBO);
         glDeleteRenderbuffers(1, &m_msaaColorRB);
         glDeleteRenderbuffers(1, &m_msaaDepthRB);
+        m_msaaFBO = 0;
+        m_msaaColorRB = 0;
+        m_msaaDepthRB = 0;
     }
+
+    m_fboInitDone = false;
 }
 
 void Renderer::resize(int width, int height) {
     int w = (width > 0) ? width : 1280;
     int h = (height > 0) ? height : 720;
-    if (w == m_width && h == m_height && m_sceneFBO != 0 && m_msaaFBO != 0) return;
+    // Раньше здесь требовался m_msaaFBO != 0: на GPU без MSAA FBO
+    // пересоздавались каждый кадр. Теперь достаточно флага инициализации.
+    if (w == m_width && h == m_height && m_fboInitDone) return;
 
     m_width = w;
     m_height = h;
@@ -522,6 +547,16 @@ void Renderer::resize(int width, int height) {
     glBindRenderbuffer(GL_RENDERBUFFER, m_sceneDepthRB);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, m_width, m_height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_sceneDepthRB);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        std::cerr << "Scene framebuffer is incomplete; falling back to the default framebuffer." << std::endl;
+        glDeleteFramebuffers(1, &m_sceneFBO);
+        glDeleteTextures(1, &m_sceneColorTex);
+        glDeleteRenderbuffers(1, &m_sceneDepthRB);
+        m_sceneFBO = 0;
+        m_sceneColorTex = 0;
+        m_sceneDepthRB = 0;
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -563,15 +598,34 @@ void Renderer::resize(int width, int height) {
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
+
+    m_fboInitDone = true;
+}
+
+void Renderer::updateParallax(float normMouseX, float normMouseY, float dt, bool active) {
+    glm::vec2 target(0.0f, 0.0f);
+    if (m_parallaxEnabled && active) {
+        target = glm::vec2(std::clamp(normMouseX, -1.0f, 1.0f), std::clamp(normMouseY, -1.0f, 1.0f));
+    }
+
+    // Экспоненциальное сглаживание движения камеры (без резких рывков)
+    float alpha = 1.0f - std::exp(-7.5f * dt);
+    m_curParallax += (target - m_curParallax) * alpha;
+
+    // Кинематографичный сдвиг позиции камеры и точки фокусировки:
+    // Создаёт живой 3D-параллакс, динамически смещая блики на акриле и отражения в полу
+    float shiftX = m_curParallax.x * 0.32f;
+    float shiftY = -m_curParallax.y * 0.16f;
+
+    m_camPos = glm::vec3(shiftX, 0.12f + shiftY, 5.6f);
+    glm::vec3 lookTarget = glm::vec3(shiftX * 0.35f, -0.08f + shiftY * 0.35f, 0.0f);
+    m_view = glm::lookAt(m_camPos, lookTarget, glm::vec3(0.0f, 1.0f, 0.0f));
 }
 
 void Renderer::compileShaders() {
     GLuint bgVs = compile(GL_VERTEX_SHADER, kBgVS);
     GLuint bgFs = compile(GL_FRAGMENT_SHADER, kBgFS);
-    m_bgShader = glCreateProgram();
-    glAttachShader(m_bgShader, bgVs);
-    glAttachShader(m_bgShader, bgFs);
-    glLinkProgram(m_bgShader);
+    m_bgShader = linkProgram(bgVs, bgFs, "background");
     glDeleteShader(bgVs);
     glDeleteShader(bgFs);
 
@@ -580,14 +634,11 @@ void Renderer::compileShaders() {
     m_bgLocTransition  = glGetUniformLocation(m_bgShader, "uTransitionProg");
     m_bgLocOrigin      = glGetUniformLocation(m_bgShader, "uOrigin");
     m_bgLocAspect      = glGetUniformLocation(m_bgShader, "uAspect");
-    m_bgLocTime        = glGetUniformLocation(m_bgShader, "uTime");
+    m_bgLocGlowCenter  = glGetUniformLocation(m_bgShader, "uGlowCenter");
 
     GLuint vs = compile(GL_VERTEX_SHADER, kCaseVS);
     GLuint fsCase = compile(GL_FRAGMENT_SHADER, kCaseFS);
-    m_caseShader = glCreateProgram();
-    glAttachShader(m_caseShader, vs);
-    glAttachShader(m_caseShader, fsCase);
-    glLinkProgram(m_caseShader);
+    m_caseShader = linkProgram(vs, fsCase, "case");
 
     m_caseLocModel     = glGetUniformLocation(m_caseShader, "uModel");
     m_caseLocView      = glGetUniformLocation(m_caseShader, "uView");
@@ -601,10 +652,7 @@ void Renderer::compileShaders() {
     m_caseLocHighlight = glGetUniformLocation(m_caseShader, "uHighlight");
 
     GLuint fsShadow = compile(GL_FRAGMENT_SHADER, kShadowFS);
-    m_shadowShader = glCreateProgram();
-    glAttachShader(m_shadowShader, vs);
-    glAttachShader(m_shadowShader, fsShadow);
-    glLinkProgram(m_shadowShader);
+    m_shadowShader = linkProgram(vs, fsShadow, "shadow");
 
     m_shLocModel = glGetUniformLocation(m_shadowShader, "uModel");
     m_shLocView  = glGetUniformLocation(m_shadowShader, "uView");
@@ -619,20 +667,14 @@ void Renderer::compileShaders() {
     // Компиляция пост-процессинг шейдера FXAA и копирования
     GLuint fxaaVs = compile(GL_VERTEX_SHADER, kFxaaVS);
     GLuint fxaaFs = compile(GL_FRAGMENT_SHADER, kFxaaFS);
-    m_fxaaShader = glCreateProgram();
-    glAttachShader(m_fxaaShader, fxaaVs);
-    glAttachShader(m_fxaaShader, fxaaFs);
-    glLinkProgram(m_fxaaShader);
+    m_fxaaShader = linkProgram(fxaaVs, fxaaFs, "fxaa");
     glDeleteShader(fxaaFs);
 
     m_fxaaLocTex      = glGetUniformLocation(m_fxaaShader, "uTex");
     m_fxaaLocRcpFrame = glGetUniformLocation(m_fxaaShader, "uRcpFrame");
 
     GLuint copyFs = compile(GL_FRAGMENT_SHADER, kCopyFS);
-    m_copyShader = glCreateProgram();
-    glAttachShader(m_copyShader, fxaaVs);
-    glAttachShader(m_copyShader, copyFs);
-    glLinkProgram(m_copyShader);
+    m_copyShader = linkProgram(fxaaVs, copyFs, "copy");
     glDeleteShader(fxaaVs);
     glDeleteShader(copyFs);
 
@@ -908,10 +950,16 @@ int Renderer::pickTrack(double mouseX,
 
     float aspect = (m_height > 0) ? (static_cast<float>(m_width) / static_cast<float>(m_height)) : 1.777f;
     float halfW = 1.40f * aspect;
-    float minCullX = -halfW - 2.5f;
-    float maxCullX =  halfW + 2.0f;
+    float minCullX = -halfW - 1.45f;
+    float maxCullX =  halfW + 0.40f;
 
-    for (size_t slot = 0; slot < visibleIndices.size(); ++slot) {
+    const int slotCount = static_cast<int>(visibleIndices.size());
+    int firstSlot = static_cast<int>(std::floor((minCullX + shelfScroll - kStartX) / kSpacing)) - 1;
+    int lastSlot  = static_cast<int>(std::ceil((maxCullX + shelfScroll - kStartX) / kSpacing)) + 1;
+    firstSlot = std::max(0, firstSlot);
+    lastSlot = std::min(slotCount - 1, lastSlot);
+
+    for (int slot = firstSlot; slot <= lastSlot; ++slot) {
         float xPos = kStartX + (static_cast<float>(slot) * kSpacing) - shelfScroll;
         if (xPos < minCullX || xPos > maxCullX) continue;
 
@@ -972,7 +1020,17 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
                            float inspectFrontFlip,
                            float pulseTime,
                            const glm::vec3& themeAccent) {
-    if (m_aaMode == AAMode::MSAA && m_msaaFBO) {
+    // Если MSAA недоступен на этой видеокарте — прозрачно используем FXAA.
+    const bool useMSAA = (m_aaMode == AAMode::MSAA && m_msaaFBO != 0);
+    if (m_aaMode == AAMode::MSAA && !useMSAA) {
+        static bool s_warnedNoMsaa = false;
+        if (!s_warnedNoMsaa) {
+            std::cerr << "MSAA is not available; falling back to FXAA." << std::endl;
+            s_warnedNoMsaa = true;
+        }
+    }
+
+    if (useMSAA) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_msaaFBO);
     } else if (m_sceneFBO) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_sceneFBO);
@@ -1022,7 +1080,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
 
     if (m_accentTransitionProg < 1.0f) {
         // Плавное заполнение сцены длится ~1.35 секунды
-        m_accentTransitionProg = std::min(1.0f, m_accentTransitionProg + dt / 1.35f);
+        m_accentTransitionProg = std::min(1.0f, m_accentTransitionProg + dt / 1.2f);
     }
 
     glDisable(GL_MULTISAMPLE);
@@ -1035,7 +1093,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
     glUniform2fv(m_bgLocOrigin, 1, glm::value_ptr(m_accentOrigin));
     float aspect = (m_height > 0) ? (static_cast<float>(m_width) / static_cast<float>(m_height)) : 1.777f;
     glUniform1f(m_bgLocAspect, aspect);
-    glUniform1f(m_bgLocTime, pulseTime);
+    glUniform2f(m_bgLocGlowCenter, 0.50f + 0.05f * std::sin(pulseTime * 0.30f), 0.50f);
     glBindVertexArray(m_bgVAO);
     glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
     glDepthMask(GL_TRUE);
@@ -1048,55 +1106,90 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glDisable(GL_MULTISAMPLE);
     }
 
+    m_visibleCases.clear();
+
     if (!visibleIndices.empty()) {
-        int inspectTrackIdx = (activePlayingIndex >= 0 && activePlayingIndex < static_cast<int>(playlist.size()))
+        const int inspectTrackIdx = (activePlayingIndex >= 0 && activePlayingIndex < static_cast<int>(playlist.size()))
             ? activePlayingIndex
             : 0;
-    float shelfDimOpacity = 1.0f - inspectProgress * 0.62f;
-    float shelfPushBackZ = -inspectProgress * 0.65f;
+        const float shelfDimOpacity = 1.0f;
+        const float shelfPushBackZ = 0.0f;
 
-    // Оптимальный расчёт видимой области полки по Frustum камеры (Z=5.6, FOV=28°):
-    // При FOV=28° и расстоянии Z=5.6 видимая полуширина экрана: halfW = 1.40f * aspect.
-    // Бокс, повёрнутый на 45°, имеет проекцию ширины ~1.08f (от xPos - 0.03f до xPos + 1.08f).
-    // Безопасный запас полностью исключает внезапное появление боксов (zero pop-in),
-    // при этом устраняя оверхед рендеринга 12 лишних скрытых боксов за пределами экрана.
-    float halfW = 1.40f * aspect;
-    float minCullX = -halfW - 2.5f;
-    float maxCullX =  halfW + 2.0f;
+        // Frustum culling: вычисляем диапазон видимых слотов, а не перебираем весь плейлист.
+        // Для медиатеки в 10k треков это убирает O(N) обход каждый кадр.
+        const float halfW = 1.40f * aspect;
+        const float minCullX = -halfW - 1.45f;
+        const float maxCullX = halfW + 0.40f;
+        const int slotCount = static_cast<int>(visibleIndices.size());
 
-    // 1. Двухслойные тени под видимыми кейсами
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glDepthMask(GL_FALSE);
-    glUseProgram(m_shadowShader);
-    glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-    glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-    glBindVertexArray(m_shadowVAO);
+        int firstSlot = static_cast<int>(std::floor((minCullX + shelfScroll - kStartX) / kSpacing)) - 1;
+        int lastSlot  = static_cast<int>(std::ceil((maxCullX + shelfScroll - kStartX) / kSpacing)) + 1;
+        firstSlot = std::max(0, firstSlot);
+        lastSlot = std::min(slotCount - 1, lastSlot);
 
-    for (size_t slot = 0; slot < visibleIndices.size(); ++slot) {
-        int realIdx = visibleIndices[slot];
-        if (inspectProgress > 0.01f && realIdx == inspectTrackIdx) continue;
+        auto findSlot = [&](int trackIdx) -> int {
+            if (trackIdx < 0) return -1;
+            for (int s = 0; s < slotCount; ++s) {
+                if (visibleIndices[s] == trackIdx) return s;
+            }
+            return -1;
+        };
 
-        float xPos = kStartX + (static_cast<float>(slot) * kSpacing) - shelfScroll;
-        if (xPos < minCullX || xPos > maxCullX) continue;
+        const bool flying = (discFlightProgress > 0.001f && discFlightProgress < 0.995f);
+        const bool inspecting = (inspectProgress > 0.005f);
+        const int flyingSlot = flying ? findSlot(selectedIndex) : -1;
+        const int inspectSlot = inspecting ? findSlot(inspectTrackIdx) : -1;
 
-        float hW = (realIdx < static_cast<int>(hoverWeights.size())) ? hoverWeights[realIdx] : 0.0f;
+        for (int slot = firstSlot; slot <= lastSlot; ++slot) {
+            const int realIdx = visibleIndices[slot];
+            if (realIdx == inspectTrackIdx && inspecting) continue; // Этот бокс вылетает на передний план!
 
-        bool isGlow = (realIdx == activePlayingIndex || realIdx == rouletteHighlightIndex);
-        glm::vec3 shadowCol = isGlow
-            ? (playlist[realIdx].accentColor * 0.42f)
-            : glm::vec3(0.008f, 0.010f, 0.016f);
-        glUniform3fv(m_shLocColor, 1, glm::value_ptr(shadowCol));
-        glUniform1f(m_shLocLift, hW + inspectProgress * 0.5f);
+            const float xPos = kStartX + (static_cast<float>(slot) * kSpacing) - shelfScroll;
+            const float hW = (realIdx < static_cast<int>(hoverWeights.size())) ? hoverWeights[realIdx] : 0.0f;
+            float curY = hW * 0.22f;
+            if (realIdx == activePlayingIndex) {
+                curY += std::abs(std::sin(pulseTime * 3.2f)) * 0.022f;
+            }
 
-        glm::mat4 sm = glm::translate(glm::mat4(1.0f), glm::vec3(xPos + 0.50f, -0.68f, -0.46f + shelfPushBackZ));
-        sm = glm::rotate(sm, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        sm = glm::scale(sm, glm::vec3(0.95f, 1.0f, 0.36f));
-        glUniformMatrix4fv(m_shLocModel, 1, GL_FALSE, glm::value_ptr(sm));
-        glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            const float highlight = (realIdx == rouletteHighlightIndex) ? 1.0f : (hW * 0.45f);
+
+            glm::mat4 baseM(1.0f);
+            baseM = glm::translate(baseM, glm::vec3(xPos, curY, shelfPushBackZ));
+            baseM = glm::rotate(baseM, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+
+            m_visibleCases.push_back({realIdx, xPos, curY, highlight, baseM});
+        }
+
+    // 1. БАТЧ: Двухслойные мягкие тени под видимыми кейсами на полке
+    if (!m_visibleCases.empty()) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        glUseProgram(m_shadowShader);
+        glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+        glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+        glBindVertexArray(m_shadowVAO);
+
+        for (const auto& item : m_visibleCases) {
+            int realIdx = item.trackIdx;
+            float hW = (realIdx < static_cast<int>(hoverWeights.size())) ? hoverWeights[realIdx] : 0.0f;
+
+            bool isGlow = (realIdx == activePlayingIndex || realIdx == rouletteHighlightIndex);
+            glm::vec3 shadowCol = isGlow
+                ? (playlist[realIdx].accentColor * 0.42f)
+                : glm::vec3(0.008f, 0.010f, 0.016f);
+            glUniform3fv(m_shLocColor, 1, glm::value_ptr(shadowCol));
+            glUniform1f(m_shLocLift, hW + inspectProgress * 0.5f);
+
+            glm::mat4 sm = glm::translate(glm::mat4(1.0f), glm::vec3(item.xPos + 0.50f, -0.68f, -0.46f + shelfPushBackZ));
+            sm = glm::rotate(sm, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+            sm = glm::scale(sm, glm::vec3(0.95f, 1.0f, 0.36f));
+            glUniformMatrix4fv(m_shLocModel, 1, GL_FALSE, glm::value_ptr(sm));
+            glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+        }
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
     }
-    glDepthMask(GL_TRUE);
-    glDisable(GL_BLEND);
 
     glUseProgram(m_caseShader);
     glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
@@ -1105,10 +1198,90 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
     glUniform1i(m_caseLocTex, 0);
     glActiveTexture(GL_TEXTURE0);
 
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
 
-    auto drawClosedCase = [&](int trackIdx, const glm::mat4& modelMat, float opacity, float highlight, bool includeBackFace = false, bool drawReflection = true) {
+    // 2. БАТЧ: Непрозрачные элементы боксов (корешок, лицевая обложка, пластиковый лоток)
+    // Рендер всех непрозрачных элементов единым батчем заполняет буфер глубины (Early-Z)
+    // без лишних переключений состояний и текстур.
+    if (!m_visibleCases.empty()) {
+        if (shelfDimOpacity < 0.999f) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
+        glUniform1f(m_caseLocOpacity, shelfDimOpacity);
+        glUniform3f(m_caseLocBaseColor, 0.15f, 0.17f, 0.22f);
+
+        glBindVertexArray(m_boxVAO);
+        for (const auto& item : m_visibleCases) {
+            int trackIdx = item.trackIdx;
+            glUniform1f(m_caseLocHighlight, item.highlight);
+            glUniform3fv(m_caseLocAccent, 1, glm::value_ptr(playlist[trackIdx].accentColor));
+            glUniformMatrix4fv(m_caseLocModel, 1, GL_FALSE, glm::value_ptr(item.modelMat));
+
+            glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].coverTex);
+
+            // 1) Боковая грань (корешок)
+            glUniform1i(m_caseLocType, 1);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)(6 * sizeof(uint32_t)));
+
+            // 2) Лицевая обложка
+            glUniform1i(m_caseLocType, 2);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)(0 * sizeof(uint32_t)));
+
+            // 3) Торцы пластикового лотка (Right, Top, Bottom)
+            glUniform1i(m_caseLocType, 0);
+            glDrawElements(GL_TRIANGLES, 18, GL_UNSIGNED_INT, (void*)(18 * sizeof(uint32_t)));
+        }
+
+        // 3. БАТЧ: Нежные матовые 3D-отражения в полу (Floor Reflections)
+        if (m_reflectionsEnabled && m_reflVAO != 0) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+            glUniform1i(m_caseLocType, 6);
+            glBindVertexArray(m_reflVAO);
+
+            for (const auto& item : m_visibleCases) {
+                int trackIdx = item.trackIdx;
+                glUniform1f(m_caseLocHighlight, item.highlight);
+                glUniform3fv(m_caseLocAccent, 1, glm::value_ptr(playlist[trackIdx].accentColor));
+                glUniformMatrix4fv(m_caseLocModel, 1, GL_FALSE, glm::value_ptr(item.modelMat));
+                glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].coverTex);
+
+                glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, (void*)0);
+            }
+
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+        }
+
+        // 4. БАТЧ: Плашки треков с названием и исполнителем (Badges)
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        glUniform1i(m_caseLocType, 4);
+        glBindVertexArray(m_badgeVAO);
+
+        for (const auto& item : m_visibleCases) {
+            int trackIdx = item.trackIdx;
+            glUniform1f(m_caseLocHighlight, item.highlight);
+            glUniform3fv(m_caseLocAccent, 1, glm::value_ptr(playlist[trackIdx].accentColor));
+            glUniformMatrix4fv(m_caseLocModel, 1, GL_FALSE, glm::value_ptr(item.modelMat));
+            glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].badgeTex);
+
+            glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+        }
+
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+    }
+
+    auto drawSingleCase = [&](int trackIdx, const glm::mat4& modelMat, float opacity, float highlight, bool includeBackFace = false, bool drawReflection = true) {
         glUniform1f(m_caseLocOpacity, opacity);
         glUniform1f(m_caseLocHighlight, highlight);
         glUniform3fv(m_caseLocAccent, 1, glm::value_ptr(playlist[trackIdx].accentColor));
@@ -1120,17 +1293,15 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         }
 
         glBindVertexArray(m_boxVAO);
+        glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].coverTex);
 
         // 1) Боковая грань (процедурный минималистичный корешек)
         glUniform1i(m_caseLocType, 1);
-        glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].coverTex);
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)(6 * sizeof(uint32_t)));
 
         // 2) Задняя крышка бокса (Back Inlay) — рисуем ТОЛЬКО когда бокс развёрнут в режиме осмотра!
-        // На полке она повернута на 45° от камеры и физически полностью скрыта непрозрачным корпусом.
         if (includeBackFace) {
             glUniform1i(m_caseLocType, 5);
-            glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].coverTex);
             glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)(12 * sizeof(uint32_t)));
         }
 
@@ -1141,10 +1312,9 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
 
         // 4) Лицевая обложка
         glUniform1i(m_caseLocType, 2);
-        glBindTexture(GL_TEXTURE_2D, playlist[trackIdx].coverTex);
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)(0 * sizeof(uint32_t)));
 
-        // 4.1) Нежное матовое 3D-отражение (обложка + боковая грань) в лакированном полу
+        // 4.1) Отражение в лакированном полу
         if (m_reflectionsEnabled && drawReflection && m_reflVAO != 0) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1153,10 +1323,10 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             glBindVertexArray(m_reflVAO);
             glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, (void*)0);
             glDepthMask(GL_TRUE);
-            glDisable(GL_BLEND);
+            if (opacity >= 0.999f) glDisable(GL_BLEND);
         }
 
-        // 5) Плашка с названием и исполнителем внизу лицевой обложки
+        // 5) Плашка с названием и исполнителем
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUniform1i(m_caseLocType, 4);
@@ -1173,41 +1343,10 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             glBindVertexArray(m_boxVAO);
             glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)(0 * sizeof(uint32_t)));
             glDepthMask(GL_TRUE);
-            glDisable(GL_BLEND);
         }
+
+        glDisable(GL_BLEND);
     };
-
-    int flyingSlot = -1;
-    int inspectSlot = -1;
-
-    // 2. Рендер видимых CD-боксов на полке
-    for (size_t slot = 0; slot < visibleIndices.size(); ++slot) {
-        int realIdx = visibleIndices[slot];
-        if (realIdx == selectedIndex) {
-            flyingSlot = static_cast<int>(slot);
-        }
-        if (realIdx == inspectTrackIdx) {
-            inspectSlot = static_cast<int>(slot);
-            if (inspectProgress > 0.005f) continue; // Этот бокс вылетает на передний план!
-        }
-
-        float xPos = kStartX + (static_cast<float>(slot) * kSpacing) - shelfScroll;
-        if (xPos < minCullX || xPos > maxCullX) continue;
-
-        float hW = (realIdx < static_cast<int>(hoverWeights.size())) ? hoverWeights[realIdx] : 0.0f;
-        float curY = hW * 0.22f;
-        if (realIdx == activePlayingIndex) {
-            curY += std::abs(std::sin(pulseTime * 3.2f)) * 0.022f;
-        }
-
-        float highlight = (realIdx == rouletteHighlightIndex) ? 1.0f : (hW * 0.45f);
-
-        glm::mat4 baseM(1.0f);
-        baseM = glm::translate(baseM, glm::vec3(xPos, curY, shelfPushBackZ));
-        baseM = glm::rotate(baseM, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-
-        drawClosedCase(realIdx, baseM, shelfDimOpacity, highlight);
-    }
 
     // 3. Анимация плавного перетекания выбранного бокса в нижний бар плеера (если не открыт режим просмотра оборота)
     if (inspectProgress < 0.01f &&
@@ -1237,7 +1376,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         flyM = glm::rotate(flyM, glm::radians(curYaw), glm::vec3(0.0f, 1.0f, 0.0f));
         flyM = glm::scale(flyM, glm::vec3(curScale));
 
-        drawClosedCase(selectedIndex, flyM, alpha, 0.6f, false, false);
+        drawSingleCase(selectedIndex, flyM, alpha, 0.6f, false, false);
     }
 
     // 4. КИНЕМАТОГРАФИЧНЫЙ 3D-ВЫЛЕТ И РАЗВОРОТ БОКСА НА 180° ЗАДНЕЙ СТОРОНОЙ К ЗРИТЕЛЮ (Режим Lyrics / Караоке)
@@ -1298,21 +1437,20 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         inspM = glm::scale(inspM, glm::vec3(curScale));
         inspM = glm::translate(inspM, glm::vec3(-kBoxW * 0.5f, 0.0f, 0.0f));
 
-        drawClosedCase(inspectTrackIdx, inspM, 1.0f, 0.35f * ease, true, false);
+        drawSingleCase(inspectTrackIdx, inspM, 1.0f, 0.35f * ease, true, false);
     }
     }
 
     glDisable(GL_CULL_FACE);
 
-    // Вывод в экранный Framebuffer 0: через аппаратный MSAA resolve, прямой аппаратный blit или FXAA
-    if (m_aaMode == AAMode::MSAA && m_msaaFBO) {
+    // Вывод в экранный Framebuffer 0: через аппаратный MSAA resolve, прямой blit или FXAA
+    if (useMSAA) {
         glDisable(GL_SCISSOR_TEST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, m_msaaFBO);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glBlitFramebuffer(0, 0, m_width, m_height, 0, 0, m_width, m_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     } else if (m_aaMode == AAMode::Off && m_sceneFBO) {
-        // Прямой 1:1 попиксельный аппаратный перенос без шейдеров и билинейных искажений
         glDisable(GL_SCISSOR_TEST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, m_sceneFBO);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);

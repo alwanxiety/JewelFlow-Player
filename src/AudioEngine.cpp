@@ -2,7 +2,10 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 #include "AudioEngine.hpp"
+#include "Metadata.hpp"
+#include "Logger.hpp"
 #include <algorithm>
+#include <cmath>
 
 AudioEngine::AudioEngine() = default;
 
@@ -15,59 +18,269 @@ AudioEngine::~AudioEngine() {
     }
 }
 
+void AudioEngine::onAudioProcessCallback(void* pUserData, float* pFramesOut, ma_uint64 frameCount) {
+    if (!pUserData || !pFramesOut || frameCount == 0) return;
+    static_cast<AudioEngine*>(pUserData)->processAudio(pFramesOut, frameCount);
+}
+
+void AudioEngine::initDSP(float sampleRate) {
+    // Коэффициенты фильтров читает аудиопоток, поэтому на время их записи
+    // помечаем DSP как неготовый (processAudio вернётся без обработки).
+    m_dspReady.store(false, std::memory_order_release);
+    if (sampleRate < 8000.0f) sampleRate = 44100.0f;
+
+    // 1. Butterworth 2nd-order High-Pass filter (fc = 5200 Hz, Q = 0.7071)
+    // Извлекает верхнюю середину и верха (вокальный воздух, тарелки, атаки струн)
+    float fc_hp = std::min(5200.0f, sampleRate * 0.45f);
+    float w0 = 2.0f * 3.1415926535f * fc_hp / sampleRate;
+    float cos_w0 = std::cos(w0);
+    float sin_w0 = std::sin(w0);
+    float alpha = sin_w0 / (2.0f * 0.70710678f);
+
+    float b0 = (1.0f + cos_w0) * 0.5f;
+    float b1 = -(1.0f + cos_w0);
+    float b2 = (1.0f + cos_w0) * 0.5f;
+    float a0 = 1.0f + alpha;
+    float a1 = -2.0f * cos_w0;
+    float a2 = 1.0f - alpha;
+
+    m_hp_b0 = b0 / a0;
+    m_hp_b1 = b1 / a0;
+    m_hp_b2 = b2 / a0;
+    m_hp_a1 = a1 / a0;
+    m_hp_a2 = a2 / a0;
+
+    // 2. High-Shelf shaping filter (fc = 10000 Hz, Gain = +2.4 dB, Q = 0.7071)
+    // Мягко полирует синтезированные гармоники в диапазоне 14-22 кГц,
+    // формируя шелковистый аналоговый блеск без резкости на шипящих ("с", "ц")
+    float fc_hs = std::min(10000.0f, sampleRate * 0.45f);
+    float w0_hs = 2.0f * 3.1415926535f * fc_hs / sampleRate;
+    float cos_hs = std::cos(w0_hs);
+    float sin_hs = std::sin(w0_hs);
+    float A = std::pow(10.0f, 2.4f / 40.0f);
+    float alpha_hs = sin_hs / (2.0f * 0.70710678f);
+    float two_sqrt_A_alpha = 2.0f * std::sqrt(A) * alpha_hs;
+
+    float b0_hs = A * ((A + 1.0f) + (A - 1.0f) * cos_hs + two_sqrt_A_alpha);
+    float b1_hs = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cos_hs);
+    float b2_hs = A * ((A + 1.0f) + (A - 1.0f) * cos_hs - two_sqrt_A_alpha);
+    float a0_hs = (A + 1.0f) - (A - 1.0f) * cos_hs + two_sqrt_A_alpha;
+    float a1_hs = 2.0f * ((A - 1.0f) - (A + 1.0f) * cos_hs);
+    float a2_hs = (A + 1.0f) - (A - 1.0f) * cos_hs - two_sqrt_A_alpha;
+
+    m_hs_b0 = b0_hs / a0_hs;
+    m_hs_b1 = b1_hs / a0_hs;
+    m_hs_b2 = b2_hs / a0_hs;
+    m_hs_a1 = a1_hs / a0_hs;
+    m_hs_a2 = a2_hs / a0_hs;
+
+    resetDSP();
+    m_dspReady.store(true, std::memory_order_release);
+}
+
+void AudioEngine::resetDSP() {
+    m_dspChannels[0].reset();
+    m_dspChannels[1].reset();
+}
+
+void AudioEngine::processAudio(float* pFramesOut, uint64_t frameCount) {
+    if (!m_dspReady.load(std::memory_order_acquire)) {
+        return; // Коэффициенты ещё не опубликованы — не читаем их из аудиопотока
+    }
+    if (m_dspResetRequested.exchange(false, std::memory_order_acq_rel)) {
+        resetDSP(); // Сброс состояния фильтров выполняем только в аудиопотоке
+    }
+    if (!m_audioEnhanceEnabled.load(std::memory_order_relaxed)) {
+        return; // Fast path: zero overhead when disabled
+    }
+
+    for (uint64_t i = 0; i < frameCount; ++i) {
+        for (int chIdx = 0; chIdx < 2; ++chIdx) {
+            float x = pFramesOut[i * 2 + chIdx];
+
+            auto& ch = m_dspChannels[chIdx];
+
+            // 1) Выделение высокочастотного спектра (HP biquad)
+            float hp = m_hp_b0 * x + m_hp_b1 * ch.hp_x1 + m_hp_b2 * ch.hp_x2
+                     - m_hp_a1 * ch.hp_y1 - m_hp_a2 * ch.hp_y2;
+            ch.hp_x2 = ch.hp_x1; ch.hp_x1 = x;
+            ch.hp_y2 = ch.hp_y1; ch.hp_y1 = hp;
+
+            // 2) Психоакустический синтез 2-й и 3-й гармоник (деликатный аналоговый экссайтер)
+            float sgn = (hp > 0.0f) ? 1.0f : -1.0f;
+            float harm = (hp * hp * sgn * 0.26f) - (hp * hp * hp * 0.08f);
+
+            // 3) Шейпинг шельфовым фильтром (добавление студийного воздуха)
+            float shapedHarm = m_hs_b0 * harm + m_hs_b1 * ch.hs_x1 + m_hs_b2 * ch.hs_x2
+                             - m_hs_a1 * ch.hs_y1 - m_hs_a2 * ch.hs_y2;
+            ch.hs_x2 = ch.hs_x1; ch.hs_x1 = harm;
+            ch.hs_y2 = ch.hs_y1; ch.hs_y1 = shapedHarm;
+
+            // 4) Аккуратный подмес (10% wet)
+            x += shapedHarm * 0.10f;
+
+            // 5) Мягкий аналоговый soft-knee лимитер (порог 0.94 FS)
+            // До 0.94 сигнал проходит 100% Bit-Perfect без изменений.
+            // При пиках > 0.94 плавная гиперболическая кривая исключает клиппинг.
+            const float thresh = 0.94f;
+            float absX = std::abs(x);
+            if (absX > thresh) {
+                float over = absX - thresh;
+                float comp = thresh + (1.0f - thresh) * std::tanh(over / (1.0f - thresh));
+                x = (x > 0.0f) ? comp : -comp;
+            }
+
+            pFramesOut[i * 2 + chIdx] = x;
+        }
+    }
+}
+
 bool AudioEngine::init() {
     if (m_engine) return true;
     m_engine = new ma_engine();
     ma_engine_config config = ma_engine_config_init();
-    config.periodSizeInMilliseconds = 20;
+    config.periodSizeInMilliseconds = 15;
+    config.channels = 2; // Direct stereo pipeline
+    config.sampleRate = 0; // Native hardware rate
+    config.onProcess = onAudioProcessCallback;
+    config.pProcessUserData = this;
     if (ma_engine_init(&config, m_engine) != MA_SUCCESS) {
         delete m_engine;
         m_engine = nullptr;
         return false;
     }
+
+    ma_uint32 actualRate = ma_engine_get_sample_rate(m_engine);
+    initDSP(static_cast<float>(actualRate > 0 ? actualRate : 44100));
     return true;
 }
 
-bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused) {
-    stop();
+void AudioEngine::cleanupFadingSound() {
+    if (m_fadingSound) {
+        ma_sound_stop(m_fadingSound);
+        ma_sound_uninit(m_fadingSound);
+        delete m_fadingSound;
+        m_fadingSound = nullptr;
+    }
+}
 
+void AudioEngine::update() {
+    if (m_fadingSound) {
+        if (ma_sound_is_playing(m_fadingSound) == MA_FALSE) {
+            ma_sound_uninit(m_fadingSound);
+            delete m_fadingSound;
+            m_fadingSound = nullptr;
+        }
+    }
+}
+
+bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool useCrossfade, float /*customFadeDuration*/) {
     if (!m_engine) return false;
 
-    m_sound = new ma_sound();
+    std::string utf8Path = MetadataParser::wideToUtf8(widePath);
+    AppLog("[AudioEngine] playFile called for: " + utf8Path + " (startPaused=" + (startPaused ? "true" : "false") + ")");
+
+    ma_sound* newSound = new ma_sound();
     // Потоковое чтение + отключение 3D-спатиализации и питча для минимальной нагрузки на CPU
     ma_uint32 flags = MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION | MA_SOUND_FLAG_NO_PITCH;
-    ma_result result = ma_sound_init_from_file_w(m_engine, widePath.c_str(), flags, nullptr, nullptr, m_sound);
+    ma_result result = ma_sound_init_from_file_w(m_engine, widePath.c_str(), flags, nullptr, nullptr, newSound);
     if (result != MA_SUCCESS) {
-        delete m_sound;
-        m_sound = nullptr;
+        AppLog("[AudioEngine] ERROR: ma_sound_init_from_file_w failed with code: " + std::to_string(result) + " on: " + utf8Path);
+        delete newSound;
         return false;
     }
 
-    m_currentPath = widePath;
-    m_duration = 0.0f;
-    m_lengthFrames = 0;
-    ma_sound_get_length_in_seconds(m_sound, &m_duration);
-
+    float newDuration = 0.0f;
+    ma_sound_get_length_in_seconds(newSound, &newDuration);
+    uint64_t newFrames = 0;
     ma_uint64 frames = 0;
-    if (ma_sound_get_length_in_pcm_frames(m_sound, &frames) == MA_SUCCESS) {
-        m_lengthFrames = static_cast<uint64_t>(frames);
+    if (ma_sound_get_length_in_pcm_frames(newSound, &frames) == MA_SUCCESS) {
+        newFrames = static_cast<uint64_t>(frames);
     }
 
-    ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
-    m_isLoaded = true;
+    if (newDuration <= 0.0f) {
+        // Резервное определение длительности через декодер miniaudio
+        // (поддерживает все форматы, которые умеет проигрывать сам движок).
+        ma_decoder decoder;
+        if (ma_decoder_init_file_w(widePath.c_str(), nullptr, &decoder) == MA_SUCCESS) {
+            ma_uint64 lengthFrames = 0;
+            if (ma_decoder_get_length_in_pcm_frames(&decoder, &lengthFrames) == MA_SUCCESS) {
+                ma_uint32 sr = decoder.outputSampleRate;
+                if (sr > 0 && lengthFrames > 0) {
+                    newDuration = static_cast<float>(lengthFrames) / static_cast<float>(sr);
+                    newFrames = lengthFrames;
+                }
+            }
+            ma_decoder_uninit(&decoder);
+        }
+    }
 
-    if (startPaused) {
-        m_state = PlaybackState::Paused;
-    } else {
-        ma_sound_start(m_sound);
+    AppLog("[AudioEngine] Sound initialized. Duration=" + std::to_string(newDuration) + "s, frames=" + std::to_string(newFrames));
+
+    bool shouldCrossfade = useCrossfade && m_crossfadeEnabled &&
+                           m_sound && m_isLoaded && (m_state == PlaybackState::Playing) && !startPaused;
+
+    if (shouldCrossfade) {
+        // Уходящий трек плавно затихает с 1 до 0 за 1 секунду
+        cleanupFadingSound();
+        m_fadingSound = m_sound;
+        m_sound = nullptr;
+
+        ma_sound_stop_with_fade_in_milliseconds(m_fadingSound, 700);
+
+        m_sound = newSound;
+        m_currentPath = widePath;
+        m_duration = newDuration;
+        m_lengthFrames = newFrames;
+        m_isLoaded = true;
         m_state = PlaybackState::Playing;
+        m_fadeEndTriggered = false;
+
+        // Мастер-громкость всегда устанавливается в m_volume (никогда не 0!)
+        ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
+        // Линейный кроссфейд: старый трек 1.0 -> 0.0, новый 0.0 -> 1.0.
+        // Сумма громкостей не превышает 1.0, поэтому нет перегрузки и клиппинга.
+        ma_sound_set_fade_in_milliseconds(m_sound, 0.0f, 1.0f, 700);
+        ma_sound_start(m_sound);
+    } else {
+        stop();
+
+        m_sound = newSound;
+        m_currentPath = widePath;
+        m_duration = newDuration;
+        m_lengthFrames = newFrames;
+        m_isLoaded = true;
+        m_fadeEndTriggered = false;
+        requestDSPReset();
+
+        ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
+
+        if (startPaused) {
+            m_state = PlaybackState::Paused;
+        } else {
+            ma_sound_start(m_sound);
+            m_state = PlaybackState::Playing;
+        }
     }
     return true;
+}
+
+void AudioEngine::triggerFadeEnd() {
+    if (!m_sound || !m_isLoaded || m_state != PlaybackState::Playing || m_fadeEndTriggered) return;
+    m_fadeEndTriggered = true;
+    float pos = getPlaybackPosition();
+    float rem = m_duration - pos;
+    ma_uint64 remMs = static_cast<ma_uint64>(std::clamp(rem, 0.2f, 1.8f) * 1000.0f);
+    // В самом конце трека плавно и едва заметно смягчаем звук (с 1.0 до 0.75) — переход абсолютно мягкий и естественный
+    ma_sound_set_fade_in_milliseconds(m_sound, -1.0f, 0.75f, remMs);
 }
 
 void AudioEngine::pause() {
     if (m_sound && m_state == PlaybackState::Playing) {
         ma_sound_stop(m_sound);
+        if (m_fadingSound) {
+            ma_sound_stop(m_fadingSound);
+        }
         m_state = PlaybackState::Paused;
     }
 }
@@ -80,9 +293,12 @@ void AudioEngine::resume() {
             ma_sound_seek_to_pcm_frame(m_sound, 0);
         }
         ma_sound_start(m_sound);
+        if (m_fadingSound) {
+            ma_sound_start(m_fadingSound);
+        }
         m_state = PlaybackState::Playing;
     } else if (m_state == PlaybackState::Stopped && !m_currentPath.empty()) {
-        playFile(m_currentPath, false);
+        playFile(m_currentPath, false, false);
     }
 }
 
@@ -95,6 +311,7 @@ void AudioEngine::togglePlayPause() {
 }
 
 void AudioEngine::stop() {
+    cleanupFadingSound();
     if (m_sound) {
         ma_sound_stop(m_sound);
         ma_sound_uninit(m_sound);
@@ -105,10 +322,17 @@ void AudioEngine::stop() {
     m_duration = 0.0f;
     m_lengthFrames = 0;
     m_isLoaded = false;
+    m_fadeEndTriggered = false;
+    requestDSPReset();
 }
 
 void AudioEngine::seekTo(float normalizedTime) {
     if (!m_sound || !m_isLoaded || m_lengthFrames == 0) return;
+
+    // Пользователь явно перематывает — мгновенно гасим уходящий трек и сбрасываем фейд
+    cleanupFadingSound();
+    m_fadeEndTriggered = false;
+    requestDSPReset();
 
     normalizedTime = std::clamp(normalizedTime, 0.0f, 1.0f);
     ma_uint64 targetFrame = static_cast<ma_uint64>(normalizedTime * static_cast<double>(m_lengthFrames));
@@ -116,6 +340,9 @@ void AudioEngine::seekTo(float normalizedTime) {
         targetFrame = static_cast<ma_uint64>(m_lengthFrames - 1);
     }
     ma_sound_seek_to_pcm_frame(m_sound, targetFrame);
+
+    ma_sound_set_fade_in_pcm_frames(m_sound, 1.0f, 1.0f, 0);
+    ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
 }
 
 void AudioEngine::seekBySeconds(float deltaSeconds) {
@@ -133,12 +360,18 @@ void AudioEngine::setVolume(float volume) {
     if (m_sound && m_isLoaded) {
         ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
     }
+    if (m_fadingSound) {
+        ma_sound_set_volume(m_fadingSound, m_isMuted ? 0.0f : m_volume);
+    }
 }
 
 void AudioEngine::toggleMute() {
     m_isMuted = !m_isMuted;
     if (m_sound && m_isLoaded) {
         ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
+    }
+    if (m_fadingSound) {
+        ma_sound_set_volume(m_fadingSound, m_isMuted ? 0.0f : m_volume);
     }
 }
 

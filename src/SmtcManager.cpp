@@ -6,6 +6,7 @@
 #include <systemmediatransportcontrolsinterop.h>
 #include <shobjidl.h>
 #include <filesystem>
+#include <system_error>
 #include <iostream>
 
 using namespace winrt::Windows::Media;
@@ -139,6 +140,7 @@ struct SmtcManager::Impl {
     std::string lastArtist;
     std::string lastAlbum;
     std::wstring lastCover;
+    std::wstring lastAppliedCover;
 
     void addThumbButtons() {
         if (!taskbarList || !hwnd || thumbButtonsAdded) return;
@@ -281,15 +283,30 @@ void SmtcManager::updateTrack(const std::string& title,
             music.AlbumTitle(winrt::to_hstring(album));
         }
 
-        if (!coverPath.empty() && std::filesystem::exists(coverPath)) {
-            try {
-                auto file = StorageFile::GetFileFromPathAsync(coverPath).get();
-                updater.Thumbnail(RandomAccessStreamReference::CreateFromFile(file));
-            } catch (...) {
+        // Блокирующий GetFileFromPathAsync().get() выполняем только при реальной
+        // смене обложки, а не при каждом обновлении метаданных.
+        std::wstring coverKey;
+        if (!coverPath.empty()) {
+            std::error_code ec;
+            const auto writeTime = std::filesystem::last_write_time(coverPath, ec);
+            coverKey = coverPath;
+            if (!ec) {
+                coverKey += L"|" + std::to_wstring(writeTime.time_since_epoch().count());
+            }
+        }
+
+        if (coverKey != m_impl->lastAppliedCover) {
+            m_impl->lastAppliedCover = coverKey;
+            if (!coverPath.empty() && std::filesystem::exists(coverPath)) {
+                try {
+                    auto file = StorageFile::GetFileFromPathAsync(coverPath).get();
+                    updater.Thumbnail(RandomAccessStreamReference::CreateFromFile(file));
+                } catch (...) {
+                    updater.Thumbnail(nullptr);
+                }
+            } else {
                 updater.Thumbnail(nullptr);
             }
-        } else {
-            updater.Thumbnail(nullptr);
         }
 
         updater.Update();

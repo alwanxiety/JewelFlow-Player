@@ -28,6 +28,11 @@ public:
     static std::wstring utf8ToWide(const std::string& utf8);
     static std::string wideToUtf8(const std::wstring& wide);
 
+    static void computeAccentFromMemory(const unsigned char* data, int size, glm::vec3* outAccent);
+    static void computeAccentFromFile(const std::wstring& path, glm::vec3* outAccent);
+    static bool getImageDimensions(const std::wstring& path, int* outWidth, int* outHeight);
     static GLuint uploadTextureFromMemory(const unsigned char* data, int size, glm::vec3* outAccent);
+    static GLuint uploadTextureFromFile(const std::wstring& path, glm::vec3* outAccent);
+    static GLuint createFallbackCoverTexture(const glm::vec3& accent);
     static GLuint createCoverBottomBadgeGDI(const std::wstring& artist, const std::wstring& title, const glm::vec3& accent);
 };

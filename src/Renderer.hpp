@@ -20,12 +20,19 @@ public:
 
     void init();
     void resize(int width, int height);
+    // Освобождает GL-ресурсы. Должен вызываться до glfwTerminate(),
+    // пока контекст OpenGL ещё жив. Идемпотентен.
+    void shutdown();
 
     void setAAMode(AAMode mode) { m_aaMode = mode; }
     AAMode getAAMode() const { return m_aaMode; }
 
     void setReflectionsEnabled(bool enabled) { m_reflectionsEnabled = enabled; }
     bool isReflectionsEnabled() const { return m_reflectionsEnabled; }
+
+    void setParallaxEnabled(bool enabled) { m_parallaxEnabled = enabled; }
+    bool isParallaxEnabled() const { return m_parallaxEnabled; }
+    void updateParallax(float normMouseX, float normMouseY, float dt, bool active = true);
 
     void renderShelf(const std::vector<TrackData>& playlist,
                      const std::vector<int>& visibleIndices,
@@ -65,6 +72,8 @@ public:
 private:
     AAMode m_aaMode = AAMode::MSAA;
     bool m_reflectionsEnabled = true;
+    bool m_parallaxEnabled = false;
+    glm::vec2 m_curParallax{0.0f, 0.0f};
 
     GLuint m_bgShader = 0;
     GLuint m_caseShader = 0;
@@ -77,7 +86,7 @@ private:
     GLint m_bgLocTransition = -1;
     GLint m_bgLocOrigin = -1;
     GLint m_bgLocAspect = -1;
-    GLint m_bgLocTime = -1;
+    GLint m_bgLocGlowCenter = -1;
 
     // Плавное заполнение сцены акцентным цветом при переключении треков
     glm::vec3 m_prevAccent{0.95f, 0.26f, 0.42f};
@@ -118,6 +127,7 @@ private:
 
     int m_width = 0;
     int m_height = 0;
+    bool m_fboInitDone = false;
     glm::mat4 m_proj{1.0f};
     glm::mat4 m_view{1.0f};
     glm::vec3 m_camPos{0.0f, 0.12f, 5.6f};
@@ -135,4 +145,14 @@ private:
 
     void buildGeometry();
     void compileShaders();
+
+    struct VisibleCase {
+        int trackIdx;
+        float xPos;
+        float curY;
+        float highlight;
+        glm::mat4 modelMat;
+    };
+    // Переиспользуется каждый кадр, чтобы не аллоцировать vector в горячем пути.
+    std::vector<VisibleCase> m_visibleCases;
 };

@@ -37,7 +37,6 @@ public:
     std::string getUserName() const;
     bool isBridgeRunning() const;
 
-    void refreshAuthStatus();
     void submitTokenAsync(const std::string& tokenOrUrl, std::function<void(bool success, const std::string& msg)> onDone = nullptr);
     void logoutAsync(std::function<void()> onDone = nullptr);
 
@@ -51,6 +50,12 @@ public:
     void downloadTrackAsync(const YmTrack& track);
     bool isTrackDownloading(const std::string& trackId) const;
     std::vector<YmCompletedDownload> pollCompletedDownloads();
+
+    // Вшивает обложку и/или текст в метаданные локального файла через мост.
+    void tagLocalFileAsync(const std::wstring& audioPath,
+                           const std::wstring& coverPath,
+                           const std::wstring& lyricsFilePath,
+                           std::function<void(bool success, const std::string& message)> onDone = nullptr);
 
     // Статус последнего действия (для отображения в UI)
     std::string getAuthMessage() const;

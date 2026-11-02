@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <cstdint>
+#include <atomic>
 
 struct ma_engine;
 struct ma_sound;
@@ -26,11 +27,13 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     bool init();
-    bool playFile(const std::wstring& widePath, bool startPaused = false);
+    bool playFile(const std::wstring& widePath, bool startPaused = false, bool useCrossfade = true, float customFadeDuration = -1.0f);
     void pause();
     void resume();
     void togglePlayPause();
     void stop();
+
+    void update(); // Очистка завершённых затухающих звуков (вызывается каждый кадр)
 
     void seekTo(float normalizedTime);
     void seekBySeconds(float deltaSeconds);
@@ -50,9 +53,21 @@ public:
     void setLoopMode(LoopMode mode) { m_loopMode = mode; }
     LoopMode getLoopMode() const { return m_loopMode; }
 
+    void setCrossfadeEnabled(bool enabled) { m_crossfadeEnabled = enabled; }
+    bool isCrossfadeEnabled() const { return m_crossfadeEnabled; }
+
+    bool isFadeEndTriggered() const { return m_fadeEndTriggered; }
+    void triggerFadeEnd();
+    void resetFadeEnd() { m_fadeEndTriggered = false; }
+
+    // Комплексное улучшение звука (Студийный Crystalizer + 32-bit Soft Limiter)
+    void setAudioEnhanceEnabled(bool enabled) { m_audioEnhanceEnabled.store(enabled, std::memory_order_relaxed); }
+    bool isAudioEnhanceEnabled() const { return m_audioEnhanceEnabled.load(std::memory_order_relaxed); }
+
 private:
     ma_engine* m_engine = nullptr;
     ma_sound* m_sound = nullptr;
+    ma_sound* m_fadingSound = nullptr; // Уходящий трек при плавном кроссфейде
     std::wstring m_currentPath;
     PlaybackState m_state = PlaybackState::Stopped;
     LoopMode m_loopMode = LoopMode::All;
@@ -61,4 +76,41 @@ private:
     uint64_t m_lengthFrames = 0;
     bool m_isMuted = false;
     bool m_isLoaded = false;
+
+    bool m_crossfadeEnabled = false;
+    bool m_fadeEndTriggered = false;
+
+    // DSP: Студийный Crystalizer + 32-bit Soft Limiter
+    std::atomic<bool> m_audioEnhanceEnabled{true};
+    // Коэффициенты и история фильтров принадлежат аудиопотоку:
+    // главный поток только выставляет флаг сброса, а сам сброс делает processAudio().
+    std::atomic<bool> m_dspReady{false};
+    std::atomic<bool> m_dspResetRequested{false};
+
+    void requestDSPReset() { m_dspResetRequested.store(true, std::memory_order_relaxed); }
+
+    struct ChannelDSP {
+        float hp_x1 = 0.0f, hp_x2 = 0.0f;
+        float hp_y1 = 0.0f, hp_y2 = 0.0f;
+        float hs_x1 = 0.0f, hs_x2 = 0.0f;
+        float hs_y1 = 0.0f, hs_y2 = 0.0f;
+        void reset() {
+            hp_x1 = hp_x2 = hp_y1 = hp_y2 = 0.0f;
+            hs_x1 = hs_x2 = hs_y1 = hs_y2 = 0.0f;
+        }
+    };
+    ChannelDSP m_dspChannels[2];
+
+    float m_hp_b0 = 0.0f, m_hp_b1 = 0.0f, m_hp_b2 = 0.0f;
+    float m_hp_a1 = 0.0f, m_hp_a2 = 0.0f;
+
+    float m_hs_b0 = 0.0f, m_hs_b1 = 0.0f, m_hs_b2 = 0.0f;
+    float m_hs_a1 = 0.0f, m_hs_a2 = 0.0f;
+
+    void initDSP(float sampleRate);
+    void resetDSP();
+    void processAudio(float* pFramesOut, uint64_t frameCount);
+    static void onAudioProcessCallback(void* pUserData, float* pFramesOut, uint64_t frameCount);
+
+    void cleanupFadingSound();
 };

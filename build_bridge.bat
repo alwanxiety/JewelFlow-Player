@@ -1,0 +1,34 @@
+@echo off
+setlocal enabledelayedexpansion
+
+echo ============================================================
+echo   Building standalone ym_bridge.exe for JewelPlayer
+echo ============================================================
+
+set "PY=python"
+where python >nul 2>nul
+if errorlevel 1 (
+    for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python*") do (
+        if exist "%%D\python.exe" set "PY=%%D\python.exe"
+    )
+)
+
+if not exist "%PY%" (
+    echo [ERROR] Python not found. Install Python 3 and retry.
+    pause
+    exit /b 1
+)
+
+echo Using: %PY%
+"%PY%" -m PyInstaller --onefile --noconsole --clean ym_bridge.py
+
+if exist dist\ym_bridge.exe (
+    copy /y dist\ym_bridge.exe cmake-build-release\ym_bridge.exe >nul
+    echo.
+    echo [SUCCESS] dist\ym_bridge.exe built and copied to cmake-build-release\
+) else (
+    echo.
+    echo [ERROR] PyInstaller failed to build dist\ym_bridge.exe
+)
+
+pause

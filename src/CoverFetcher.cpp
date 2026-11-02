@@ -271,24 +271,57 @@ fs::path CoverFetcher::getCoverCacheDir() {
     return dir;
 }
 
-std::string CoverFetcher::computeTrackCoverHash(const std::string& artist, const std::string& title) {
-    std::string s = artist + "__" + title;
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    uint64_t hash = 14695981039346656037ULL;
-    for (char c : s) {
-        if (std::isalnum(static_cast<unsigned char>(c))) {
-            hash ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
-            hash *= 1099511628211ULL;
-        }
-    }
+static std::string fnvHex(uint64_t hash) {
     std::ostringstream ss;
     ss << std::hex << std::setfill('0') << std::setw(16) << hash;
     return ss.str();
 }
 
+static bool isPureAscii(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c >= 0x80) return false;
+    }
+    return true;
+}
+
+std::string CoverFetcher::computeTrackCoverHash(const std::string& artist, const std::string& title) {
+    // Хэшируем ВСЕ байты UTF-8 (а не только ASCII alnum), иначе все
+    // кириллические исполнители/названия схлопываются в один и тот же хэш.
+    // Python-сторона (ym_bridge.py) считает ровно так же.
+    std::string s = artist + "__" + title;
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        hash ^= static_cast<uint64_t>(c);
+        hash *= 1099511628211ULL;
+    }
+    return fnvHex(hash);
+}
+
 fs::path CoverFetcher::getCachedCoverPath(const std::string& artist, const std::string& title) {
-    std::string h = computeTrackCoverHash(artist, title);
-    return getCoverCacheDir() / (h + ".jpg");
+    fs::path dir = getCoverCacheDir();
+    fs::path modern = dir / (computeTrackCoverHash(artist, title) + ".jpg");
+
+    // Обратная совместимость: старый алгоритм был корректен только для ASCII
+    // (он выбрасывал все байты >= 0x80). Для чисто латинских имён ищем старый файл,
+    // чтобы не перекачивать уже имеющиеся обложки.
+    std::error_code ec;
+    if (!fs::exists(modern, ec) && isPureAscii(artist + "__" + title)) {
+        uint64_t legacy = 14695981039346656037ULL;
+        for (unsigned char c : (artist + "__" + title)) {
+            if (std::isalnum(c)) {
+                legacy ^= static_cast<uint64_t>(std::tolower(c));
+                legacy *= 1099511628211ULL;
+            }
+        }
+        fs::path oldPath = dir / (fnvHex(legacy) + ".jpg");
+        if (fs::exists(oldPath, ec)) {
+            return oldPath;
+        }
+    }
+    return modern;
 }
 
 void CoverFetcher::requestCover(const std::wstring& widePath,

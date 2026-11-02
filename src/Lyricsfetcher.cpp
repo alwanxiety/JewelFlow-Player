@@ -16,6 +16,10 @@
 
 namespace fs = std::filesystem;
 
+// Флаг аварийной остановки: позволяет воркеру прервать сетевые попытки
+// при завершении приложения, не дожидаясь всех таймаутов WinHTTP.
+static std::atomic<bool> g_lyricsAbort{false};
+
 static std::string trimCopy(const std::string& s) {
     auto first = s.find_first_not_of(" \t\r\n\0");
     if (first == std::string::npos) return "";
@@ -49,91 +53,135 @@ static std::string urlEncodeUtf8(const std::string& value) {
     return escaped.str();
 }
 
-// Выполняет HTTPS GET запрос через нативный WinHTTP (с поддержкой редиректов, TLS и автоповтора при 503/429)
-static std::string httpGetUtf8(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"") {
-    const std::wstring defaultUA = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 JewelBoxPlayer/2.0";
-    const std::wstring& ua = userAgent.empty() ? defaultUA : userAgent;
+// Постоянный HTTP-клиент: один WinHTTP-сеанс и keep-alive соединения по хостам.
+// Раньше на каждый запрос открывался новый сеанс — это добавляло TLS-handshake
+// и заметно замедляло автопоиск (LRCLIB делает несколько запросов на трек).
+#ifndef WINHTTP_OPTION_DECOMPRESSION
+#define WINHTTP_OPTION_DECOMPRESSION 118
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_ALL
+#define WINHTTP_DECOMPRESSION_FLAG_ALL 0x00000003
+#endif
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (attempt > 0) {
-            Sleep(350 * attempt);
+struct LyricsHttpClient {
+    std::mutex mutex;
+    HINTERNET session = nullptr;
+    std::unordered_map<std::wstring, HINTERNET> connects;
+
+    ~LyricsHttpClient() {
+        for (auto& kv : connects) {
+            if (kv.second) WinHttpCloseHandle(kv.second);
         }
-
-        std::string result;
-        HINTERNET hSession = WinHttpOpen(ua.c_str(),
-                                         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                         WINHTTP_NO_PROXY_NAME,
-                                         WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSession) continue;
-
-        WinHttpSetTimeouts(hSession, 4500, 4500, 6000, 6000);
-
-        HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (!hConnect) {
-            WinHttpCloseHandle(hSession);
-            continue;
-        }
-
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", pathAndQuery.c_str(),
-                                                nullptr, WINHTTP_NO_REFERER,
-                                                WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                WINHTTP_FLAG_SECURE);
-        if (!hRequest) {
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            continue;
-        }
-
-        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-        BOOL bResults = WinHttpSendRequest(hRequest,
-                                           L"Accept: application/json, text/plain, */*\r\nAccept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n",
-                                           (DWORD)-1L,
-                                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-        if (bResults) {
-            bResults = WinHttpReceiveResponse(hRequest, nullptr);
-        }
-
-        DWORD statusCode = 0;
-        if (bResults) {
-            DWORD statusSize = sizeof(statusCode);
-            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-        }
-
-        if (statusCode >= 200 && statusCode < 300) {
-            DWORD dwSize = 0;
-            do {
-                dwSize = 0;
-                if (!WinHttpQueryDataAvailable(hRequest, &dwSize) || dwSize == 0) break;
-                std::vector<char> buffer(dwSize);
-                DWORD dwDownloaded = 0;
-                if (WinHttpReadData(hRequest, buffer.data(), dwSize, &dwDownloaded) && dwDownloaded > 0) {
-                    result.append(buffer.data(), dwDownloaded);
-                }
-                if (result.size() > 4 * 1024 * 1024) break;
-            } while (dwSize > 0);
-
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return result;
-        }
-
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-
-        // Если 503 (ServerOverloaded у LRCLIB) или 429 (Too Many Requests), делаем паузу и повторяем запрос
-        if (statusCode == 503 || statusCode == 429) {
-            continue;
-        }
-        if (statusCode >= 400 && statusCode < 500) {
-            return "";
-        }
+        if (session) WinHttpCloseHandle(session);
     }
-    return "";
+
+    HINTERNET ensureSession() {
+        if (session) return session;
+        session = WinHttpOpen(
+            L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 JewelBoxPlayer/2.0",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session) {
+            WinHttpSetTimeouts(session, 2500, 2500, 4500, 4500);
+            DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &decompress, sizeof(decompress));
+        }
+        return session;
+    }
+
+    HINTERNET ensureConnect(const std::wstring& host) {
+        auto it = connects.find(host);
+        if (it != connects.end()) return it->second;
+        HINTERNET s = ensureSession();
+        if (!s) return nullptr;
+        HINTERNET c = WinHttpConnect(s, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (c) connects[host] = c;
+        return c;
+    }
+
+    std::string get(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"") {
+        std::lock_guard<std::mutex> lock(mutex);
+        HINTERNET connect = ensureConnect(host);
+        if (!connect) return "";
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (g_lyricsAbort.load(std::memory_order_relaxed)) return "";
+            if (attempt > 0) {
+                Sleep(250);
+                if (g_lyricsAbort.load(std::memory_order_relaxed)) return "";
+            }
+
+            HINTERNET request = WinHttpOpenRequest(connect, L"GET", pathAndQuery.c_str(),
+                                                   nullptr, WINHTTP_NO_REFERER,
+                                                   WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                   WINHTTP_FLAG_SECURE);
+            if (!request) continue;
+
+            DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+            std::wstring headers =
+                L"Accept: application/json, text/plain, */*\r\n"
+                L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n"
+                L"Accept-Encoding: gzip, deflate\r\n";
+            if (!userAgent.empty()) {
+                headers += L"User-Agent: " + userAgent + L"\r\n";
+            }
+
+            BOOL ok = WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1L),
+                                         WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+            if (ok) ok = WinHttpReceiveResponse(request, nullptr);
+
+            DWORD statusCode = 0;
+            if (ok) {
+                DWORD statusSize = sizeof(statusCode);
+                WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+            }
+
+            if (statusCode >= 200 && statusCode < 300) {
+                std::string result;
+                DWORD dwSize = 0;
+                do {
+                    dwSize = 0;
+                    if (!WinHttpQueryDataAvailable(request, &dwSize) || dwSize == 0) break;
+                    const size_t oldSize = result.size();
+                    result.resize(oldSize + dwSize);
+                    DWORD downloaded = 0;
+                    if (!WinHttpReadData(request, result.data() + oldSize, dwSize, &downloaded)) {
+                        result.resize(oldSize);
+                        break;
+                    }
+                    result.resize(oldSize + downloaded);
+                    if (result.size() > 6 * 1024 * 1024) break;
+                    if (g_lyricsAbort.load(std::memory_order_relaxed)) {
+                        WinHttpCloseHandle(request);
+                        return "";
+                    }
+                } while (dwSize > 0);
+
+                WinHttpCloseHandle(request);
+                return result;
+            }
+
+            WinHttpCloseHandle(request);
+            if (statusCode == 503 || statusCode == 429 || statusCode >= 500) {
+                continue;
+            }
+            if (statusCode >= 400 && statusCode < 500) {
+                return "";
+            }
+        }
+        return "";
+    }
+};
+
+static LyricsHttpClient g_lyricsHttp;
+
+static std::string httpGetUtf8(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"") {
+    return g_lyricsHttp.get(host, pathAndQuery, userAgent);
 }
 
 // Быстрый парсер JSON-строки по ключу (корректно обрабатывает экранирование \n, \", \\ и \uXXXX в UTF-8)
@@ -248,6 +296,15 @@ static float extractJsonNumberField(const std::string& json, const std::string& 
     }
 }
 
+static bool isEscapedAt(const std::string& s, size_t pos) {
+    size_t backslashes = 0;
+    while (pos > 0 && s[pos - 1] == '\\') {
+        ++backslashes;
+        --pos;
+    }
+    return (backslashes & 1) != 0;
+}
+
 static std::vector<std::string> extractJsonObjectsFromArray(const std::string& json) {
     std::vector<std::string> objects;
     size_t arrayStart = json.find('[');
@@ -259,7 +316,7 @@ static std::vector<std::string> extractJsonObjectsFromArray(const std::string& j
 
     for (size_t i = arrayStart; i < json.size(); ++i) {
         char c = json[i];
-        if (c == '"' && (i == 0 || json[i - 1] != '\\')) {
+        if (c == '"' && !isEscapedAt(json, i)) {
             inString = !inString;
         } else if (!inString) {
             if (c == '{') {
@@ -313,6 +370,83 @@ static std::string extractPrimaryArtist(const std::string& artist) {
     return trimCopy(a);
 }
 
+// Проверяет, что в позиции pos находится открывающий/закрывающий тег с именем name.
+static bool htmlTagMatches(const std::string& html, size_t pos, const std::string& name, bool closing) {
+    if (pos >= html.size() || html[pos] != '<') return false;
+    size_t p = pos + 1;
+    if (closing) {
+        if (p >= html.size() || html[p] != '/') return false;
+        ++p;
+    }
+    if (p + name.size() > html.size()) return false;
+    for (size_t i = 0; i < name.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(html[p + i])) != name[i]) return false;
+    }
+    const char after = (p + name.size() < html.size()) ? html[p + name.size()] : '\0';
+    return after == ' ' || after == '>' || after == '/' || after == '\t' || after == '\n' || after == '\r';
+}
+
+// Убирает служебные блоки Genius (кнопка авторов, переводы, реклама), помеченные
+// data-exclude-from-selection="true". Иначе их текст попадает в начало текста песни.
+static void stripExcludedHtmlBlocks(std::string& html) {
+    const std::string marker = "data-exclude-from-selection=\"true\"";
+    size_t pos = 0;
+    while ((pos = html.find(marker, pos)) != std::string::npos) {
+        const size_t tagStart = html.rfind('<', pos);
+        if (tagStart == std::string::npos) {
+            pos += marker.size();
+            continue;
+        }
+        size_t nameEnd = tagStart + 1;
+        while (nameEnd < html.size() &&
+               (std::isalnum(static_cast<unsigned char>(html[nameEnd])) || html[nameEnd] == '-')) {
+            ++nameEnd;
+        }
+        std::string name = html.substr(tagStart + 1, nameEnd - tagStart - 1);
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (name.empty()) {
+            pos += marker.size();
+            continue;
+        }
+
+        const size_t openEnd = html.find('>', pos);
+        if (openEnd == std::string::npos) break;
+        if (openEnd > tagStart && html[openEnd - 1] == '/') {
+            html.erase(tagStart, openEnd - tagStart + 1);
+            pos = tagStart;
+            continue;
+        }
+
+        int depth = 1;
+        size_t cur = openEnd + 1;
+        size_t closeEnd = std::string::npos;
+        while (cur < html.size()) {
+            const size_t nextLt = html.find('<', cur);
+            if (nextLt == std::string::npos) break;
+            if (htmlTagMatches(html, nextLt, name, true)) {
+                const size_t gt = html.find('>', nextLt);
+                if (gt == std::string::npos) break;
+                if (--depth == 0) {
+                    closeEnd = gt + 1;
+                    break;
+                }
+                cur = gt + 1;
+            } else if (htmlTagMatches(html, nextLt, name, false)) {
+                const size_t gt = html.find('>', nextLt);
+                if (gt == std::string::npos) break;
+                ++depth;
+                cur = gt + 1;
+            } else {
+                cur = nextLt + 1;
+            }
+        }
+        if (closeEnd == std::string::npos) break;
+        html.erase(tagStart, closeEnd - tagStart);
+        pos = tagStart;
+    }
+}
+
 // Парсер HTML страницы песни на Genius (точное извлечение всех блоков data-lyrics-container="true")
 static std::string extractGeniusLyricsFromHtml(const std::string& html) {
     std::string combined;
@@ -354,6 +488,8 @@ static std::string extractGeniusLyricsFromHtml(const std::string& html) {
     }
 
     if (combined.empty()) return "";
+
+    stripExcludedHtmlBlocks(combined);
 
     // Заменяем <br> и <br/> на переносы строк и удаляем все остальные HTML-теги
     std::string noTags;
@@ -469,6 +605,171 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
     return res;
 }
 
+// Простое извлечение текста из HTML (фолбэк, если страница не Genius).
+static std::string htmlToPlainLyrics(const std::string& html) {
+    std::string out;
+    out.reserve(html.size() / 2);
+    for (size_t i = 0; i < html.size();) {
+        if (html.compare(i, 7, "<script") == 0 || html.compare(i, 6, "<style") == 0) {
+            const bool script = (html.compare(i, 7, "<script") == 0);
+            const std::string close = script ? "</script>" : "</style>";
+            size_t end = html.find(close, i);
+            if (end == std::string::npos) break;
+            i = end + close.size();
+            continue;
+        }
+        if (html[i] == '<') {
+            size_t gt = html.find('>', i);
+            if (gt == std::string::npos) break;
+            std::string tag = html.substr(i + 1, gt - i - 1);
+            std::transform(tag.begin(), tag.end(), tag.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (tag.rfind("br", 0) == 0 || tag.rfind("p", 0) == 0 || tag.rfind("/p", 0) == 0 ||
+                tag.rfind("div", 0) == 0 || tag.rfind("/div", 0) == 0) {
+                out.push_back('\n');
+            }
+            i = gt + 1;
+            continue;
+        }
+        out.push_back(html[i++]);
+    }
+    replaceAllInPlace(out, "&amp;", "&");
+    replaceAllInPlace(out, "&quot;", "\"");
+    replaceAllInPlace(out, "&#x27;", "'");
+    replaceAllInPlace(out, "&#39;", "'");
+    replaceAllInPlace(out, "&apos;", "'");
+    replaceAllInPlace(out, "&lt;", "<");
+    replaceAllInPlace(out, "&gt;", ">");
+    replaceAllInPlace(out, "&nbsp;", " ");
+    replaceAllInPlace(out, "\r", "");
+
+    // Убираем пустые строки и лишние пробелы по краям.
+    std::istringstream ss(out);
+    std::string line;
+    std::string normalized;
+    while (std::getline(ss, line)) {
+        std::string t = trimCopy(line);
+        if (!t.empty()) {
+            normalized += t;
+            normalized.push_back('\n');
+        }
+    }
+    return trimCopy(normalized);
+}
+
+bool LyricsFetcher::fetchLyricsFromUrl(const std::string& url, LyricsResult& outResult, std::string& outError) {
+    outError.clear();
+    std::string u = trimCopy(url);
+    if (u.empty()) {
+        outError = "Ссылка пустая";
+        return false;
+    }
+    if (u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0) {
+        u = "https://" + u;
+    }
+
+    const size_t scheme = u.find("://");
+    if (scheme == std::string::npos) {
+        outError = "Некорректная ссылка";
+        return false;
+    }
+    std::string rest = u.substr(scheme + 3);
+    const size_t slash = rest.find('/');
+    std::string host = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+    std::string path = (slash == std::string::npos) ? "/" : rest.substr(slash);
+    const size_t portPos = host.find(':');
+    if (portPos != std::string::npos) host.resize(portPos);
+    const size_t fragment = path.find('#');
+    if (fragment != std::string::npos) path.resize(fragment);
+    if (host.empty()) {
+        outError = "В ссылке нет хоста";
+        return false;
+    }
+
+    std::string hostLower = host;
+    std::transform(hostLower.begin(), hostLower.end(), hostLower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    const std::wstring browserUA =
+        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    std::string body = httpGetUtf8(MetadataParser::utf8ToWide(host),
+                                   MetadataParser::utf8ToWide(path),
+                                   browserUA);
+    if (body.empty()) {
+        outError = "Не удалось загрузить страницу";
+        return false;
+    }
+
+    auto accept = [&](const std::string& text, const std::string& source) -> bool {
+        std::string t = trimCopy(text);
+        if (t.size() < 8) return false;
+        LyricsResult r = parseRawLyrics(t, source);
+        if (r.status != LyricsStatus::FoundSynced && r.status != LyricsStatus::FoundPlain) return false;
+        r.manual = true;
+        r.durationSearched = true;
+        outResult = std::move(r);
+        return true;
+    };
+
+    const bool isLrclib = hostLower.find("lrclib.net") != std::string::npos;
+    const bool isGenius = hostLower.find("genius.com") != std::string::npos;
+    const bool looksJson = !body.empty() && (body[0] == '{' || body[0] == '[');
+
+    if (isLrclib || looksJson) {
+        std::string synced = extractJsonStringField(body, "syncedLyrics");
+        if (!synced.empty() && accept(synced, "LRCLIB URL")) return true;
+        std::string plain = extractJsonStringField(body, "plainLyrics");
+        if (!plain.empty() && accept(plain, "LRCLIB URL")) return true;
+
+        auto objects = extractJsonObjectsFromArray(body);
+        for (const auto& obj : objects) {
+            std::string s = extractJsonStringField(obj, "syncedLyrics");
+            if (!s.empty() && accept(s, "LRCLIB URL")) return true;
+            std::string p = extractJsonStringField(obj, "plainLyrics");
+            if (!p.empty() && accept(p, "LRCLIB URL")) return true;
+        }
+        if (isLrclib) {
+            outError = "В ответе LRCLIB нет текста";
+            return false;
+        }
+    }
+
+    const bool looksHtml = body.find("<html") != std::string::npos ||
+                           body.find("<!DOCTYPE") != std::string::npos ||
+                           body.find("<div") != std::string::npos;
+    if (isGenius || looksHtml) {
+        std::string genius = extractGeniusLyricsFromHtml(body);
+        if (!genius.empty() && accept(genius, "GENIUS URL")) return true;
+        std::string plain = htmlToPlainLyrics(body);
+        if (!plain.empty() && accept(plain, "URL")) return true;
+    }
+
+    if (accept(body, "URL")) return true;
+
+    outError = "Не удалось распознать текст на странице";
+    return false;
+}
+
+void LyricsFetcher::setManualLyrics(const std::wstring& widePath, const LyricsResult& result) {
+    if (widePath.empty()) return;
+    if (result.status != LyricsStatus::FoundSynced && result.status != LyricsStatus::FoundPlain) return;
+
+    LyricsResult copy = result;
+    copy.manual = true;
+    copy.durationSearched = true;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cache[widePath] = copy;
+        m_queue.clear();
+        m_lastQueuedPath.clear();
+        m_requestId.fetch_add(1);
+    }
+    m_cv.notify_all();
+    saveToDiskCache(widePath, copy);
+}
+
 std::string LyricsFetcher::computePathHash(const std::wstring& path) {
     uint64_t hash = 14695981039346656037ULL;
     for (wchar_t wc : path) {
@@ -505,6 +806,7 @@ bool LyricsFetcher::saveToDiskCache(const std::wstring& widePath, const LyricsRe
 
         out << "[by:JewelBoxPlayer]\n";
         out << "[source:" << (result.sourceBadge.empty() ? "CACHE" : result.sourceBadge) << "]\n";
+        if (result.manual) out << "[manual:1]\n";
 
         if (result.status == LyricsStatus::FoundSynced && !result.lines.empty()) {
             for (const auto& l : result.lines) {
@@ -553,18 +855,45 @@ bool LyricsFetcher::loadFromDiskCache(const std::wstring& widePath, LyricsResult
         }
 
         outResult = parseRawLyrics(content, source);
+        outResult.manual = (content.find("[manual:1]") != std::string::npos) ||
+                           (source.find("MANUAL") != std::string::npos);
         return (outResult.status == LyricsStatus::FoundSynced || outResult.status == LyricsStatus::FoundPlain);
     } catch (...) {
         return false;
     }
 }
 
-LyricsFetcher::LyricsFetcher() = default;
+LyricsFetcher::LyricsFetcher() {
+    g_lyricsAbort.store(false, std::memory_order_relaxed);
+    m_worker = std::thread(&LyricsFetcher::workerLoop, this);
+}
 
 LyricsFetcher::~LyricsFetcher() {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stopping = true;
+        m_queue.clear();
+    }
+    g_lyricsAbort.store(true, std::memory_order_relaxed);
     m_requestId.fetch_add(1);
+    m_cv.notify_all();
     if (m_worker.joinable()) {
         m_worker.join();
+    }
+}
+
+void LyricsFetcher::workerLoop() {
+    for (;;) {
+        Request req;
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this]() { return m_stopping || !m_queue.empty(); });
+            if (m_stopping) return;
+            req = std::move(m_queue.front());
+            m_queue.pop_front();
+        }
+        if (m_requestId.load() != req.id) continue;
+        workerFunc(req);
     }
 }
 
@@ -587,56 +916,79 @@ void LyricsFetcher::requestLyrics(const std::wstring& widePath,
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_cache.find(widePath);
+
+        // Запрос для этого трека уже выполняется/стоит в очереди — не дублируем.
+        if (it != m_cache.end() && it->second.status == LyricsStatus::Loading &&
+            widePath == m_lastQueuedPath) {
+            return;
+        }
+
+        // Переключились на другой трек: снимаем «Loading» с брошенных запросов,
+        // иначе они навсегда останутся в состоянии загрузки.
+        for (auto& kv : m_cache) {
+            if (kv.first != widePath && kv.second.status == LyricsStatus::Loading) {
+                kv.second.status = LyricsStatus::None;
+            }
+        }
+
+        bool shouldQueue = false;
         if (it != m_cache.end()) {
             if (it->second.status == LyricsStatus::FoundSynced) {
                 return;
             }
-            if (it->second.status == LyricsStatus::Loading) {
-                return;
-            }
             if (it->second.status == LyricsStatus::FoundPlain) {
-                if (it->second.durationSearched) {
-                    return;
-                }
-                // Начинаем фоновую проверку на наличие караоке, сохраняя видимый текст
+                if (it->second.durationSearched) return;
+                // Фоновая проверка на караоке, видимый обычный текст сохраняем
                 it->second.durationSearched = true;
+                shouldQueue = true;
             } else if (it->second.status == LyricsStatus::NotFound) {
                 if (durationSec > 0 && !it->second.durationSearched) {
                     it->second.durationSearched = true;
                     it->second.status = LyricsStatus::Loading;
                     it->second.sourceBadge = "ПОИСК КАРАОКЕ...";
+                    shouldQueue = true;
                 } else {
                     return;
                 }
+            } else {
+                it->second.status = LyricsStatus::Loading;
+                it->second.sourceBadge = "ПОИСК ТЕКСТА...";
+                it->second.durationSearched = (durationSec > 0);
+                shouldQueue = true;
             }
         } else {
             LyricsResult diskRes;
             if (loadFromDiskCache(widePath, diskRes)) {
+                if (diskRes.manual) {
+                    m_cache[widePath] = diskRes;
+                    return;
+                }
                 if (diskRes.status == LyricsStatus::FoundSynced) {
                     diskRes.durationSearched = true;
                     m_cache[widePath] = diskRes;
                     return;
-                } else if (diskRes.status == LyricsStatus::FoundPlain) {
-                    // Кладём в память для мгновенного отображения, но помечаем durationSearched = true,
-                    // и всё равно запускаем фоновый поиск караоке
-                    diskRes.durationSearched = true;
-                    m_cache[widePath] = diskRes;
                 }
+                diskRes.durationSearched = true;
+                m_cache[widePath] = diskRes;
+                shouldQueue = true;
             } else {
                 LyricsResult loadingState;
                 loadingState.status = LyricsStatus::Loading;
                 loadingState.sourceBadge = "ПОИСК ТЕКСТА...";
                 loadingState.durationSearched = (durationSec > 0);
                 m_cache[widePath] = loadingState;
+                shouldQueue = true;
             }
         }
-    }
 
-    uint64_t newId = m_requestId.fetch_add(1) + 1;
-    if (m_worker.joinable()) {
-        m_worker.join();
+        if (!shouldQueue) return;
+
+        const uint64_t newId = m_requestId.fetch_add(1) + 1;
+        m_queue.clear(); // актуален только последний запрос
+        m_queue.push_back(Request{newId, widePath, title, artist, embeddedLyrics, durationSec});
+        m_lastQueuedPath = widePath;
     }
-    m_worker = std::thread(&LyricsFetcher::workerFunc, this, newId, widePath, title, artist, durationSec, embeddedLyrics);
+    m_cv.notify_one();
 }
 
 void LyricsFetcher::forceRefresh(const std::wstring& widePath,
@@ -648,6 +1000,7 @@ void LyricsFetcher::forceRefresh(const std::wstring& widePath,
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_cache.erase(widePath);
+        if (m_lastQueuedPath == widePath) m_lastQueuedPath.clear();
     }
     try {
         fs::path cachePath = getLyricsCacheDir() / (computePathHash(widePath) + ".lrc");
@@ -658,12 +1011,14 @@ void LyricsFetcher::forceRefresh(const std::wstring& widePath,
     requestLyrics(widePath, title, artist, durationSec, embeddedLyrics);
 }
 
-void LyricsFetcher::workerFunc(uint64_t reqId,
-                               std::wstring widePath,
-                               std::string title,
-                               std::string artist,
-                               int durationSec,
-                               std::string embeddedLyrics) {
+void LyricsFetcher::workerFunc(const Request& req) {
+    const uint64_t reqId = req.id;
+    const std::wstring& widePath = req.widePath;
+    const std::string& title = req.title;
+    const std::string& artist = req.artist;
+    const int durationSec = req.durationSec;
+    const std::string& embeddedLyrics = req.embeddedLyrics;
+
     auto commitResult = [&](LyricsResult r) {
         r.durationSearched = (durationSec > 0);
         {
@@ -671,6 +1026,9 @@ void LyricsFetcher::workerFunc(uint64_t reqId,
             // Если у нас уже был найден обычный текст, а новый поиск вернул NotFound (караоке не найдено),
             // сохраняем отображение обычного текста, не сбрасывая его в "ТЕКСТ НЕ НАЙДЕН"
             auto it = m_cache.find(widePath);
+            if (it != m_cache.end() && it->second.manual && !r.manual) {
+                return; // Ручной текст имеет приоритет над авто-поиском.
+            }
             if (it != m_cache.end() && it->second.status == LyricsStatus::FoundPlain && r.status == LyricsStatus::NotFound) {
                 it->second.durationSearched = true;
                 return;
@@ -780,7 +1138,7 @@ void LyricsFetcher::workerFunc(uint64_t reqId,
 
     // Если у трека несколько исполнителей, проверяем /api/get с primaryArtist
     if (!primaryArtist.empty() && primaryArtist != cArtist) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
         if (m_requestId.load() != reqId) return;
 
         std::string query = "/api/get?track_name=" + urlEncodeUtf8(cTitle) + "&artist_name=" + urlEncodeUtf8(primaryArtist);
@@ -871,7 +1229,7 @@ void LyricsFetcher::workerFunc(uint64_t reqId,
     };
 
     // Небольшая пауза перед поиском во избежание burst rate-limit
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
     // Сначала точный поиск по имени трека и полному исполнителю
     std::string sPath1 = "/api/search?track_name=" + urlEncodeUtf8(cTitle);
@@ -879,24 +1237,23 @@ void LyricsFetcher::workerFunc(uint64_t reqId,
     if (searchLrclibForSynced(sPath1)) return;
 
     // Затем поиск по имени трека и primaryArtist (если отличается)
-    if (!primaryArtist.empty() && primaryArtist != cArtist) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    if (primaryArtist != cArtist) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
         std::string sPathPrimary = "/api/search?track_name=" + urlEncodeUtf8(cTitle) + "&artist_name=" + urlEncodeUtf8(primaryArtist);
         if (searchLrclibForSynced(sPathPrimary)) return;
     }
 
+    // Если караоке не нашлось, но есть обычный текст — не тратим время на q=/Genius.
+    if (!fallbackPlain.empty()) {
+        commitResult(parseRawLyrics(fallbackPlain, fallbackSource.empty() ? "LRCLIB" : fallbackSource));
+        return;
+    }
+
     // Затем общий поиск по q=...
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     std::string searchQuery = cArtist.empty() ? cTitle : (cArtist + " " + cTitle);
     std::string sPath2 = "/api/search?q=" + urlEncodeUtf8(searchQuery);
     if (searchLrclibForSynced(sPath2)) return;
-
-    // Затем общий поиск по q=primaryArtist + title
-    if (!primaryArtist.empty() && primaryArtist != cArtist) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
-        std::string sPathPrimaryQ = "/api/search?q=" + urlEncodeUtf8(primaryArtist + " " + cTitle);
-        if (searchLrclibForSynced(sPathPrimaryQ)) return;
-    }
 
     if (m_requestId.load() != reqId) return;
 

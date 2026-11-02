@@ -2,17 +2,46 @@ import os
 import sys
 import re
 import json
+import base64
+import shutil
+import threading
 import urllib.parse
 import urllib.request
 import concurrent.futures
-from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import socket
 
+# ---------------------------------------------------------------------------
 # Окружение и пути
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# ---------------------------------------------------------------------------
+if getattr(sys, 'frozen', False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 CACHE_DIR = os.path.join(BASE_DIR, "yandex_cache")
 COVERS_DIR = os.path.join(BASE_DIR, "covers_cache")
-TOKEN_FILE = os.path.join(BASE_DIR, "ym_token.txt")
+KEY_FILE = os.path.join(BASE_DIR, "ym_bridge.key")
+
+
+def _appdata_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "JewelFlow")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+# Токен хранится только в пользовательском профиле, а не рядом с exe/в исходниках.
+TOKEN_FILE = os.path.join(_appdata_dir(), "ym_token.txt")
+
+# Старые пути только для чтения/миграции (чтобы пользователь не потерял токен).
+LEGACY_TOKEN_FILES = [
+    os.path.join(BASE_DIR, "ym_token.txt"),
+    os.path.join(os.path.dirname(BASE_DIR), "ym_token.txt"),
+    os.path.join(BASE_DIR, "..", "cmake-build-release", "ym_token.txt"),
+    os.path.join(BASE_DIR, "..", "cmake-build-debug", "ym_token.txt"),
+]
+
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(COVERS_DIR, exist_ok=True)
 
@@ -20,61 +49,95 @@ try:
     from yandex_music import Client
     import mutagen
     from mutagen.mp3 import MP3
-    from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, ID3NoHeaderError
+    from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, USLT, ID3NoHeaderError
 except ImportError as e:
     print(f"Error importing dependencies: {e}", file=sys.stderr)
     sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Общий секрет C++ <-> Python (защита локального HTTP-порта от CSRF)
+# ---------------------------------------------------------------------------
+def load_bridge_key() -> str:
+    try:
+        with open(KEY_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+BRIDGE_KEY = load_bridge_key()
+
+# Клиент yandex_music не потокобезопасен при переавторизации:
+# все замены g_client выполняются под этим замком.
+CLIENT_LOCK = threading.RLock()
 
 g_client = None
 g_is_authenticated = False
 g_user_name = ""
 
+
+# ---------------------------------------------------------------------------
+# Токен
+# ---------------------------------------------------------------------------
 def find_saved_token() -> str:
-    candidates = [
-        TOKEN_FILE,
-        os.path.join(os.path.dirname(BASE_DIR), "ym_token.txt"),
-        os.path.join(BASE_DIR, "..", "cmake-build-release", "ym_token.txt"),
-        os.path.join(BASE_DIR, "..", "cmake-build-debug", "ym_token.txt"),
-    ]
+    candidates = [TOKEN_FILE] + LEGACY_TOKEN_FILES
     for p in candidates:
         if os.path.exists(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     t = f.read().strip()
                     if t:
+                        # Миграция старого токена в %LOCALAPPDATA%
+                        if p != TOKEN_FILE:
+                            try:
+                                with open(TOKEN_FILE, "w", encoding="utf-8") as out:
+                                    out.write(t)
+                            except Exception:
+                                pass
                         return t
             except Exception:
                 pass
     return ""
 
+
 def init_yandex_client():
     global g_client, g_is_authenticated, g_user_name
-    token = find_saved_token()
+    with CLIENT_LOCK:
+        token = find_saved_token()
 
-    if token:
+        if token:
+            try:
+                c = Client(token).init()
+                g_client = c
+                g_is_authenticated = True
+                name = ""
+                if hasattr(c, 'me') and c.me and hasattr(c.me, 'account'):
+                    name = c.me.account.full_name or c.me.account.login or ""
+                g_user_name = name or "Yandex User"
+                print(f"[ym_bridge] Authenticated as: {g_user_name}")
+                return
+            except Exception as e:
+                print(f"[ym_bridge] Saved token failed validation: {e}. Falling back to guest mode.")
+
         try:
-            c = Client(token).init()
-            g_client = c
-            g_is_authenticated = True
-            name = ""
-            if hasattr(c, 'me') and c.me and hasattr(c.me, 'account'):
-                name = c.me.account.full_name or c.me.account.login or ""
-            g_user_name = name or "Yandex User"
-            print(f"[ym_bridge] Authenticated as: {g_user_name}")
-            return
+            g_client = Client().init()
+            g_is_authenticated = False
+            g_user_name = ""
+            print("[ym_bridge] Initialized in guest mode.")
         except Exception as e:
-            print(f"[ym_bridge] Saved token failed validation: {e}. Falling back to guest mode.")
+            g_client = None
+            g_is_authenticated = False
+            g_user_name = ""
+            print(f"[ym_bridge] Failed to initialize guest client: {e}")
 
-    try:
-        g_client = Client().init()
-        g_is_authenticated = False
-        g_user_name = ""
-        print("[ym_bridge] Initialized in guest mode.")
-    except Exception as e:
-        print(f"[ym_bridge] Failed to initialize guest client: {e}")
 
 init_yandex_client()
 
+
+# ---------------------------------------------------------------------------
+# Обложки
+# ---------------------------------------------------------------------------
 def get_track_cover_bytes(track, size='400x400'):
     # 1. Обложка самого трека через клиент
     try:
@@ -113,15 +176,177 @@ def get_track_cover_bytes(track, size='400x400'):
 
     return None
 
+
+def fnv_cover_hash(artist: str, title: str) -> str:
+    """Тот же алгоритм, что CoverFetcher::computeTrackCoverHash (C++):
+    FNV-1a по всем байтам UTF-8, ASCII-буквы приводятся к нижнему регистру."""
+    data = f"{artist}__{title}".encode("utf-8")
+    h = 14695981039346656037
+    for b in data:
+        if 65 <= b <= 90:
+            b += 32
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+# ---------------------------------------------------------------------------
+# Скачивание и тегирование
+# ---------------------------------------------------------------------------
+_CODEC_EXT = {"mp3": "mp3", "flac": "flac", "ogg": "ogg", "aac": "m4a", "m4a": "m4a"}
+
+
+def _find_cached_file(track_id: str):
+    for ext in ("mp3", "flac", "ogg", "m4a"):
+        p = os.path.join(CACHE_DIR, f"ym_{track_id}.{ext}")
+        if os.path.exists(p) and os.path.getsize(p) > 20000:
+            return p, ext
+    return None, None
+
+
+def _cover_mime(cover_bytes: bytes) -> str:
+    if cover_bytes and cover_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return "image/jpeg"
+
+
+def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_bytes, lyrics: str = ""):
+    """Обновляет только переданные поля, сохраняя остальные теги файла."""
+    if ext == "mp3":
+        try:
+            tags = ID3(path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        if title:
+            tags.delall("TIT2")
+            tags.add(TIT2(encoding=3, text=title))
+        if artist:
+            tags.delall("TPE1")
+            tags.add(TPE1(encoding=3, text=artist))
+        if album:
+            tags.delall("TALB")
+            tags.add(TALB(encoding=3, text=album))
+        if cover_bytes:
+            tags.delall("APIC")
+            tags.add(APIC(encoding=3, mime=_cover_mime(cover_bytes), type=3, desc='Cover', data=cover_bytes))
+        if lyrics:
+            tags.delall("USLT")
+            tags.add(USLT(encoding=3, lang='eng', desc='', text=lyrics))
+        tags.save(path, v2_version=3)
+        return
+
+    if ext == "flac":
+        from mutagen.flac import FLAC, Picture
+        audio = FLAC(path)
+        if title:
+            audio["title"] = title
+        if artist:
+            audio["artist"] = artist
+        if album:
+            audio["album"] = album
+        if cover_bytes:
+            audio.clear_pictures()
+            pic = Picture()
+            pic.type = 3
+            pic.mime = _cover_mime(cover_bytes)
+            pic.desc = "Cover"
+            pic.data = cover_bytes
+            audio.add_picture(pic)
+        if lyrics:
+            audio["lyrics"] = lyrics
+        audio.save()
+        return
+
+    if ext == "ogg":
+        from mutagen.oggvorbis import OggVorbis
+        from mutagen.flac import Picture
+        audio = OggVorbis(path)
+        if title:
+            audio["title"] = title
+        if artist:
+            audio["artist"] = artist
+        if album:
+            audio["album"] = album
+        if cover_bytes:
+            pic = Picture()
+            pic.type = 3
+            pic.mime = _cover_mime(cover_bytes)
+            pic.desc = "Cover"
+            pic.data = cover_bytes
+            audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+        if lyrics:
+            audio["lyrics"] = lyrics
+        audio.save()
+        return
+
+    if ext == "m4a":
+        from mutagen.mp4 import MP4, MP4Cover
+        audio = MP4(path)
+        if title:
+            audio["\xa9nam"] = [title]
+        if artist:
+            audio["\xa9ART"] = [artist]
+        if album:
+            audio["\xa9alb"] = [album]
+        if cover_bytes:
+            fmt = MP4Cover.FORMAT_PNG if _cover_mime(cover_bytes) == "image/png" else MP4Cover.FORMAT_JPEG
+            audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
+        if lyrics:
+            audio["\xa9lyr"] = [lyrics]
+        audio.save()
+        return
+
+    raise RuntimeError(f"Unsupported codec extension: {ext}")
+
+
+def tag_local_file(audio_path: str, cover_path: str, lyrics: str) -> dict:
+    """Атомарно вшивает обложку/текст в локальный файл через временную копию."""
+    if not os.path.isfile(audio_path):
+        raise RuntimeError("Файл не найден")
+    ext = os.path.splitext(audio_path)[1].lower().lstrip(".")
+    if ext not in ("mp3", "flac", "ogg", "m4a"):
+        raise RuntimeError(f"Формат .{ext} не поддерживается для записи тегов")
+
+    cover_bytes = None
+    if cover_path:
+        if not os.path.isfile(cover_path):
+            raise RuntimeError("Файл обложки не найден")
+        if os.path.getsize(cover_path) > 20 * 1024 * 1024:
+            raise RuntimeError("Обложка слишком большая")
+        with open(cover_path, "rb") as f:
+            cover_bytes = f.read()
+
+    if not cover_bytes and not lyrics:
+        raise RuntimeError("Нечего вшивать: нет ни обложки, ни текста")
+
+    tmp_path = audio_path + ".jewel_tmp." + ext
+    try:
+        shutil.copyfile(audio_path, tmp_path)
+        _write_tags(tmp_path, ext, "", "", "", cover_bytes, lyrics)
+        os.replace(tmp_path, audio_path)
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+    return {"status": "ok", "path": os.path.abspath(audio_path)}
+
+
 def download_and_tag_track(track_id: str) -> dict:
-    global g_client
-    if not g_client:
+    with CLIENT_LOCK:
+        client = g_client
+    if client is None:
         init_yandex_client()
+        with CLIENT_LOCK:
+            client = g_client
+    if client is None:
+        raise RuntimeError("Клиент Яндекс Музыки не инициализирован")
 
-    final_path = os.path.join(CACHE_DIR, f"ym_{track_id}.mp3")
-    cover_path = os.path.join(COVERS_DIR, f"ym_cover_{track_id}.jpg")
+    cached_path, cached_ext = _find_cached_file(track_id)
 
-    tracks = g_client.tracks([track_id])
+    tracks = client.tracks([track_id])
     if not tracks:
         raise RuntimeError(f"Трек с ID {track_id} не найден в Яндекс Музыке")
     track = tracks[0]
@@ -130,21 +355,22 @@ def download_and_tag_track(track_id: str) -> dict:
     artist_str = ", ".join(artists) if artists else "Неизвестный исполнитель"
     album_str = track.albums[0].title if track.albums and track.albums[0].title else ""
     title_str = track.title or "Без названия"
-
     dur_sec = int(round((getattr(track, 'duration_ms', 0) or 0) / 1000.0))
 
-    # Если трек уже скачан и корректно тэгирован, возвращаем кэш
-    if os.path.exists(final_path) and os.path.getsize(final_path) > 20000:
+    cover_path = os.path.join(COVERS_DIR, f"ym_cover_{track_id}.jpg")
+
+    # Если трек уже скачан и содержит теги — возвращаем кэш.
+    if cached_path:
         try:
-            check_id3 = ID3(final_path)
-            if 'TIT2' in check_id3 and any(k.startswith('APIC') for k in check_id3):
+            mf = mutagen.File(cached_path)
+            if mf is not None and mf.tags:
                 return {
-                    "path": os.path.abspath(final_path),
+                    "path": os.path.abspath(cached_path),
                     "cover_path": os.path.abspath(cover_path) if os.path.exists(cover_path) else "",
                     "title": title_str,
                     "artist": artist_str,
                     "album": album_str,
-                    "duration": dur_sec
+                    "duration": dur_sec,
                 }
         except Exception:
             pass
@@ -156,65 +382,57 @@ def download_and_tag_track(track_id: str) -> dict:
 
     sorted_infos = sorted(infos, key=lambda x: (x.codec == 'mp3', x.bitrate_in_kbps or 0), reverse=True)
     best = sorted_infos[0]
+    codec = (best.codec or "mp3").lower()
+    ext = _CODEC_EXT.get(codec, "mp3")
 
-    tmp_path = os.path.join(CACHE_DIR, f"ym_{track_id}.tmp")
+    final_path = os.path.join(CACHE_DIR, f"ym_{track_id}.{ext}")
+    tmp_path = os.path.join(CACHE_DIR, f"ym_{track_id}.{ext}.tmp")
+
     if os.path.exists(tmp_path):
-        try: os.remove(tmp_path)
-        except Exception: pass
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
 
-    # Скачиваем аудиофайл с правильными параметрами битрейта
-    track.download(tmp_path, codec=best.codec, bitrate_in_kbps=best.bitrate_in_kbps)
+    download_kwargs = {}
+    if best.codec:
+        download_kwargs["codec"] = best.codec
+    if best.bitrate_in_kbps:
+        download_kwargs["bitrate_in_kbps"] = best.bitrate_in_kbps
+    track.download(tmp_path, **download_kwargs)
 
-    # Скачиваем обложку (400x400)
     cover_bytes = get_track_cover_bytes(track, '400x400')
 
-    # Вшиваем ID3-теги и APIC обложку через mutagen
     try:
-        tags = ID3()
-        tags.add(TIT2(encoding=3, text=title_str))
-        tags.add(TPE1(encoding=3, text=artist_str))
-        if album_str:
-            tags.add(TALB(encoding=3, text=album_str))
-        if cover_bytes:
-            tags.add(APIC(
-                encoding=3,
-                mime='image/jpeg',
-                type=3,  # Front cover
-                desc='Cover',
-                data=cover_bytes
-            ))
-        tags.save(tmp_path, v2_version=3)
+        _write_tags(tmp_path, ext, title_str, artist_str, album_str, cover_bytes)
     except Exception as e:
-        print(f"[ym_bridge] Warning: ID3 tagging failed: {e}")
+        print(f"[ym_bridge] Warning: tagging failed ({ext}): {e}")
 
     # Сохраняем обложку на диск для прямого доступа C++ OpenGL и SMTC
     saved_cover_path = ""
     try:
         if cover_bytes:
-            # 1. Прямой файл по ID трека
             with open(cover_path, "wb") as cf:
                 cf.write(cover_bytes)
             saved_cover_path = os.path.abspath(cover_path)
 
-            # 2. Также сохраняем по FNV-1a (64-bit) для CoverFetcher кэша
-            s = f"{artist_str}__{title_str}".lower()
-            h = 14695981039346656037
-            for ch in s:
-                if ch.isalnum():
-                    h ^= ord(ch)
-                    h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-            hash_str = f"{h:016x}"
-            fnv_path = os.path.join(COVERS_DIR, f"{hash_str}.jpg")
+            # Дублируем в FNV-кэш, который использует CoverFetcher (C++)
+            fnv_path = os.path.join(COVERS_DIR, f"{fnv_cover_hash(artist_str, title_str)}.jpg")
             with open(fnv_path, "wb") as cf:
                 cf.write(cover_bytes)
     except Exception as e:
         print(f"[ym_bridge] Warning: saving cover cache failed: {e}")
 
-    # Атомарно переименовываем во фронтальный mp3
-    if os.path.exists(final_path):
-        try: os.remove(final_path)
-        except Exception: pass
-    os.rename(tmp_path, final_path)
+    # Атомарно заменяем файл
+    try:
+        os.replace(tmp_path, final_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
 
     return {
         "path": os.path.abspath(final_path),
@@ -222,39 +440,59 @@ def download_and_tag_track(track_id: str) -> dict:
         "title": title_str,
         "artist": artist_str,
         "album": album_str,
-        "duration": dur_sec
+        "duration": dur_sec,
     }
 
+
+# ---------------------------------------------------------------------------
+# HTTP API
+# ---------------------------------------------------------------------------
 class YmBridgeHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _authorized(self) -> bool:
+        # Браузерные запросы всегда содержат Origin — нативное приложение его не шлёт.
+        if self.headers.get("Origin"):
+            return False
+        if BRIDGE_KEY:
+            if self.headers.get("X-JewelFlow-Key", "") != BRIDGE_KEY:
+                return False
+        return True
+
     def send_json(self, data, status_code=200):
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')
-        self.send_response(status_code)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         global g_client, g_is_authenticated, g_user_name
+
+        if not self._authorized():
+            self.send_json({"status": "error", "message": "forbidden"}, 403)
+            return
 
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
         if path == "/status":
-            self.send_json({
-                "status": "ok",
-                "authenticated": g_is_authenticated,
-                "user": g_user_name,
-                "token_exists": os.path.exists(TOKEN_FILE)
-            })
+            with CLIENT_LOCK:
+                self.send_json({
+                    "status": "ok",
+                    "authenticated": g_is_authenticated,
+                    "user": g_user_name,
+                    "token_exists": os.path.exists(TOKEN_FILE),
+                })
             return
 
-        elif path == "/auth":
+        if path == "/auth":
             token_val = query.get("token", [None])[0] or query.get("code", [None])[0]
             if not token_val:
                 self.send_json({"status": "error", "message": "Токен не передан"}, 400)
@@ -263,51 +501,34 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             match = re.search(r'access_token=([^&]+)', token_val)
             if match:
                 token_val = match.group(1)
-
             token_val = token_val.strip()
 
             try:
                 c = Client(token_val).init()
-                g_client = c
-                g_is_authenticated = True
                 name = ""
                 if hasattr(c, 'me') and c.me and hasattr(c.me, 'account'):
                     name = c.me.account.full_name or c.me.account.login or ""
-                g_user_name = name or "Yandex User"
 
-                save_paths = {
-                    TOKEN_FILE,
-                    os.path.join(os.path.dirname(BASE_DIR), "ym_token.txt"),
-                    os.path.join(BASE_DIR, "..", "cmake-build-release", "ym_token.txt"),
-                    os.path.join(BASE_DIR, "..", "cmake-build-debug", "ym_token.txt")
-                }
-                for sp in save_paths:
-                    try:
-                        with open(sp, "w", encoding="utf-8") as f:
-                            f.write(token_val)
-                    except Exception:
-                        pass
+                with CLIENT_LOCK:
+                    g_client = c
+                    g_is_authenticated = True
+                    g_user_name = name or "Yandex User"
+                    user_out = g_user_name
 
-                print(f"[ym_bridge] New login successful: {g_user_name}")
-                self.send_json({
-                    "status": "ok",
-                    "authenticated": True,
-                    "user": g_user_name
-                })
+                try:
+                    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+                        f.write(token_val)
+                except Exception as e:
+                    print(f"[ym_bridge] Warning: cannot save token: {e}")
+
+                print(f"[ym_bridge] New login successful: {user_out}")
+                self.send_json({"status": "ok", "authenticated": True, "user": user_out})
             except Exception as e:
-                self.send_json({
-                    "status": "error",
-                    "message": f"Ошибка авторизации: {e}"
-                }, 400)
+                self.send_json({"status": "error", "message": f"Ошибка авторизации: {e}"}, 400)
             return
 
-        elif path == "/logout":
-            for sp in {
-                TOKEN_FILE,
-                os.path.join(os.path.dirname(BASE_DIR), "ym_token.txt"),
-                os.path.join(BASE_DIR, "..", "cmake-build-release", "ym_token.txt"),
-                os.path.join(BASE_DIR, "..", "cmake-build-debug", "ym_token.txt")
-            }:
+        if path == "/logout":
+            for sp in [TOKEN_FILE] + LEGACY_TOKEN_FILES:
                 try:
                     if os.path.exists(sp):
                         os.remove(sp)
@@ -317,17 +538,23 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             self.send_json({"status": "ok", "authenticated": False})
             return
 
-        elif path == "/search":
+        if path == "/search":
             q = query.get("q", [""])[0].strip()
             if not q:
                 self.send_json([])
                 return
 
             try:
-                if not g_client:
+                with CLIENT_LOCK:
+                    client = g_client
+                if client is None:
                     init_yandex_client()
+                    with CLIENT_LOCK:
+                        client = g_client
+                if client is None:
+                    raise RuntimeError("Клиент Яндекс Музыки не инициализирован")
 
-                res = g_client.search(q, type_='track')
+                res = client.search(q, type_='track')
                 results = []
                 if res and res.tracks and res.tracks.results:
                     raw_tracks = res.tracks.results[:30]
@@ -335,25 +562,31 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     def get_thumb_for_track(t):
                         tid = str(t.id)
                         t_path = os.path.join(COVERS_DIR, f"ym_thumb_{tid}.jpg")
-                        if os.path.exists(t_path) and os.path.getsize(t_path) > 300:
-                            return (tid, os.path.abspath(t_path))
+                        if os.path.exists(t_path) and os.path.getsize(t_path) > 100:
+                            return tid, os.path.abspath(t_path)
                         u = None
                         if getattr(t, 'cover_uri', None):
-                            u = t.get_cover_url('100x100')
-                        elif getattr(t, 'albums', None) and len(t.albums) > 0 and getattr(t.albums[0], 'cover_uri', None):
-                            u = t.albums[0].get_cover_url('100x100')
+                            try:
+                                u = t.get_cover_url('100x100')
+                            except Exception:
+                                pass
+                        if not u and getattr(t, 'albums', None) and len(t.albums) > 0 and getattr(t.albums[0], 'cover_uri', None):
+                            try:
+                                u = t.albums[0].get_cover_url('100x100')
+                            except Exception:
+                                pass
                         if u:
                             try:
                                 full_u = 'https://' + u if not u.startswith('http') else u
-                                req = urllib.request.Request(full_u, headers={'User-Agent': 'Mozilla/5.0'})
-                                data = urllib.request.urlopen(req, timeout=3.0).read()
-                                if data and len(data) > 300:
+                                req = urllib.request.Request(full_u, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+                                data = urllib.request.urlopen(req, timeout=4.0).read()
+                                if data and len(data) > 100:
                                     with open(t_path, "wb") as f:
                                         f.write(data)
-                                    return (tid, os.path.abspath(t_path))
+                                    return tid, os.path.abspath(t_path)
                             except Exception:
                                 pass
-                        return (tid, "")
+                        return tid, ""
 
                     thumbs_map = {}
                     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -373,7 +606,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                             "artist": artist_str,
                             "album": album_str,
                             "duration": duration_sec,
-                            "thumb_path": thumbs_map.get(tid, "")
+                            "thumb_path": thumbs_map.get(tid, ""),
                         })
 
                 self.send_json(results)
@@ -381,7 +614,29 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 self.send_json({"status": "error", "message": str(e)}, 500)
             return
 
-        elif path == "/download":
+        if path == "/tag":
+            audio_path = query.get("path", [""])[0]
+            cover_path = query.get("cover", [""])[0]
+            lyrics_file = query.get("lyrics_file", [""])[0]
+            if not audio_path:
+                self.send_json({"status": "error", "message": "Путь к аудиофайлу не передан"}, 400)
+                return
+            try:
+                lyrics = ""
+                if lyrics_file:
+                    if not os.path.isfile(lyrics_file):
+                        raise RuntimeError("Файл текста не найден")
+                    if os.path.getsize(lyrics_file) > 2 * 1024 * 1024:
+                        raise RuntimeError("Файл текста слишком большой")
+                    with open(lyrics_file, "r", encoding="utf-8", errors="replace") as f:
+                        lyrics = f.read()
+                info = tag_local_file(audio_path, cover_path, lyrics)
+                self.send_json(info)
+            except Exception as e:
+                self.send_json({"status": "error", "message": str(e)}, 500)
+            return
+
+        if path == "/download":
             track_id = query.get("id", [""])[0].strip()
             if not track_id:
                 self.send_json({"status": "error", "message": "ID трека не передан"}, 400)
@@ -396,14 +651,14 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "title": info.get("title", ""),
                     "artist": info.get("artist", ""),
                     "album": info.get("album", ""),
-                    "duration": info.get("duration", 0)
+                    "duration": info.get("duration", 0),
                 })
             except Exception as e:
                 self.send_json({"status": "error", "message": str(e)}, 500)
             return
 
-        else:
-            self.send_json({"status": "error", "message": "Неизвестный эндпоинт"}, 404)
+        self.send_json({"status": "error", "message": "Неизвестный эндпоинт"}, 404)
+
 
 def is_already_running(port=19840) -> bool:
     try:
@@ -415,12 +670,14 @@ def is_already_running(port=19840) -> bool:
     except Exception:
         return False
 
+
 def main():
     if is_already_running(19840):
         print("[ym_bridge] Another instance is already running on port 19840.")
         sys.exit(0)
 
     server = ThreadingHTTPServer(('127.0.0.1', 19840), YmBridgeHandler)
+    server.daemon_threads = True
     print("[ym_bridge] Server listening on http://127.0.0.1:19840")
     try:
         server.serve_forever()
@@ -428,6 +685,7 @@ def main():
         pass
     finally:
         server.server_close()
+
 
 if __name__ == "__main__":
     main()

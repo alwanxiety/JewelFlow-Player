@@ -12,6 +12,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cwctype>
+#include <cmath>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -106,6 +107,73 @@ static void applySharpTextureParams(float lodBias = -0.45f) {
     }
 }
 
+// Определения ниже — нужны для функций, объявленных в заголовке раньше.
+static GLuint loadTextureFromFile(const fs::path& p, glm::vec3* outAccent);
+static GLuint createFallbackCover(const glm::vec3& accent);
+
+// Общая часть: акцент по уже декодированному изображению.
+static void computeAccentFromDecoded(const unsigned char* img, int w, int h, glm::vec3* outAccent) {
+    if (!img || w <= 0 || h <= 0 || !outAccent) return;
+
+    double r = 0, g = 0, b = 0;
+    double weightSum = 0.0;
+    const int totalPixels = w * h;
+    const int step = (totalPixels > 8000) ? (totalPixels / 800) : 1;
+    for (int i = 0; i < totalPixels * 4; i += step * 4) {
+        const unsigned char pr = img[i];
+        const unsigned char pg = img[i + 1];
+        const unsigned char pb = img[i + 2];
+        const int maxC = (pr > pg) ? ((pr > pb) ? pr : pb) : ((pg > pb) ? pg : pb);
+        const int minC = (pr < pg) ? ((pr < pb) ? pr : pb) : ((pg < pb) ? pg : pb);
+        const int sat = maxC - minC;
+        if (maxC > 40 && maxC < 245 && sat > 24) {
+            const double wFactor = static_cast<double>(sat);
+            r += pr * wFactor;
+            g += pg * wFactor;
+            b += pb * wFactor;
+            weightSum += wFactor;
+        }
+    }
+
+    if (weightSum > 0.0) {
+        glm::vec3 col(
+            static_cast<float>((r / weightSum) / 255.0),
+            static_cast<float>((g / weightSum) / 255.0),
+            static_cast<float>((b / weightSum) / 255.0)
+        );
+        const float maxComp = (std::max)({col.r, col.g, col.b});
+        if (maxComp > 0.01f && maxComp < 0.75f) {
+            col *= (0.82f / maxComp);
+        }
+        *outAccent = glm::clamp(col, glm::vec3(0.15f), glm::vec3(0.98f));
+    }
+}
+
+// Вычисляет акцентный цвет обложки без создания GL-текстуры.
+// Нужно, чтобы парсинг метаданных не занимал видеопамять.
+void MetadataParser::computeAccentFromMemory(const unsigned char* data, int size, glm::vec3* outAccent) {
+    if (!data || size <= 0 || !outAccent) return;
+
+    int w = 0, h = 0, ch = 0;
+    unsigned char* img = stbi_load_from_memory(data, size, &w, &h, &ch, 4);
+    if (!img) return;
+
+    computeAccentFromDecoded(img, w, h, outAccent);
+    stbi_image_free(img);
+}
+
+void MetadataParser::computeAccentFromFile(const std::wstring& path, glm::vec3* outAccent) {
+    if (!outAccent) return;
+    std::ifstream f(fs::path(path), std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return;
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0 || sz > 32 * 1024 * 1024) return;
+    f.seekg(0, std::ios::beg);
+    std::vector<unsigned char> buf(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return;
+    computeAccentFromMemory(buf.data(), static_cast<int>(buf.size()), outAccent);
+}
+
 GLuint MetadataParser::uploadTextureFromMemory(const unsigned char* data, int size, glm::vec3* outAccent) {
     if (!data || size <= 0) return 0;
     stbi_set_flip_vertically_on_load(true);
@@ -117,61 +185,34 @@ GLuint MetadataParser::uploadTextureFromMemory(const unsigned char* data, int si
     }
 
     if (outAccent) {
-        double r = 0, g = 0, b = 0;
-        double weightSum = 0.0;
-        int totalPixels = w * h;
-        int step = (totalPixels > 8000) ? (totalPixels / 800) : 1;
-        for (int i = 0; i < totalPixels * 4; i += step * 4) {
-            unsigned char pr = img[i];
-            unsigned char pg = img[i + 1];
-            unsigned char pb = img[i + 2];
-            int maxC = (pr > pg) ? ((pr > pb) ? pr : pb) : ((pg > pb) ? pg : pb);
-            int minC = (pr < pg) ? ((pr < pb) ? pr : pb) : ((pg < pb) ? pg : pb);
-            int sat = maxC - minC;
-            if (maxC > 40 && maxC < 245 && sat > 24) {
-                double wFactor = static_cast<double>(sat);
-                r += pr * wFactor;
-                g += pg * wFactor;
-                b += pb * wFactor;
-                weightSum += wFactor;
-            }
-        }
-        if (weightSum > 0.0) {
-            glm::vec3 col(
-                static_cast<float>((r / weightSum) / 255.0),
-                static_cast<float>((g / weightSum) / 255.0),
-                static_cast<float>((b / weightSum) / 255.0)
-            );
-            float maxComp = (std::max)({col.r, col.g, col.b});
-            if (maxComp > 0.01f && maxComp < 0.75f) {
-                col *= (0.82f / maxComp);
-            }
-            *outAccent = glm::clamp(col, glm::vec3(0.15f), glm::vec3(0.98f));
-        }
+        computeAccentFromDecoded(img, w, h, outAccent);
     }
 
     const unsigned char* uploadPtr = img;
     std::vector<unsigned char> downscaled;
-    int upW = w, upH = h;
-    // Сохраняем обложки в высоком разрешении (до 1400x1400).
-    // Для сверхбольших изображений применяем качественный билинейный даунскейлинг без лесенок
-    if (w > 1400 || h > 1400) {
-        upW = std::min(1400, w);
-        upH = std::min(1400, h);
+    int upW = w, upH = h;    // Ограничиваем размер текстуры: 1024px достаточно даже для режима
+    // детального осмотра, но это в разы меньше видеопамяти на трек.
+    if (w > 1024 || h > 1024) {
+        // Сохраняем пропорции: раньше ширина и высота ограничивались
+        // независимо, из-за чего неквадратные обложки растягивались.
+        const float scale = (std::min)(1024.0f / static_cast<float>(w),
+                                       1024.0f / static_cast<float>(h));
+        upW = (std::max)(1, static_cast<int>(std::lround(w * scale)));
+        upH = (std::max)(1, static_cast<int>(std::lround(h * scale)));
         downscaled.resize(static_cast<size_t>(upW * upH * 4));
-        float scaleX = static_cast<float>(w) / static_cast<float>(upW);
-        float scaleY = static_cast<float>(h) / static_cast<float>(upH);
+        const float scaleX = static_cast<float>(w) / static_cast<float>(upW);
+        const float scaleY = static_cast<float>(h) / static_cast<float>(upH);
         for (int y = 0; y < upH; ++y) {
-            float srcY = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
-            int y0 = std::clamp(static_cast<int>(std::floor(srcY)), 0, h - 1);
-            int y1 = std::clamp(y0 + 1, 0, h - 1);
-            float fy = srcY - std::floor(srcY);
+            const float srcY = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(srcY)), 0, h - 1);
+            const int y1 = std::clamp(y0 + 1, 0, h - 1);
+            const float fy = srcY - std::floor(srcY);
 
             for (int x = 0; x < upW; ++x) {
-                float srcX = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
-                int x0 = std::clamp(static_cast<int>(std::floor(srcX)), 0, w - 1);
-                int x1 = std::clamp(x0 + 1, 0, w - 1);
-                float fx = srcX - std::floor(srcX);
+                const float srcX = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(srcX)), 0, w - 1);
+                const int x1 = std::clamp(x0 + 1, 0, w - 1);
+                const float fx = srcX - std::floor(srcX);
 
                 const unsigned char* p00 = img + (y0 * w + x0) * 4;
                 const unsigned char* p10 = img + (y0 * w + x1) * 4;
@@ -180,9 +221,9 @@ GLuint MetadataParser::uploadTextureFromMemory(const unsigned char* data, int si
 
                 unsigned char* outPixel = downscaled.data() + (y * upW + x) * 4;
                 for (int c = 0; c < 4; ++c) {
-                    float top = p00[c] * (1.0f - fx) + p10[c] * fx;
-                    float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
-                    float val = top * (1.0f - fy) + bot * fy;
+                    const float top = p00[c] * (1.0f - fx) + p10[c] * fx;
+                    const float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
+                    const float val = top * (1.0f - fy) + bot * fy;
                     outPixel[c] = static_cast<unsigned char>(std::clamp(val + 0.5f, 0.0f, 255.0f));
                 }
             }
@@ -202,10 +243,38 @@ GLuint MetadataParser::uploadTextureFromMemory(const unsigned char* data, int si
     return tex;
 }
 
+GLuint MetadataParser::uploadTextureFromFile(const std::wstring& path, glm::vec3* outAccent) {
+    return loadTextureFromFile(fs::path(path), outAccent);
+}
+
+bool MetadataParser::getImageDimensions(const std::wstring& path, int* outWidth, int* outHeight) {
+    if (!outWidth || !outHeight) return false;
+    std::ifstream f(fs::path(path), std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0 || sz > 32 * 1024 * 1024) return false;
+    f.seekg(0, std::ios::beg);
+    std::vector<unsigned char> buf(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+
+    int w = 0, h = 0, channels = 0;
+    if (!stbi_info_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &channels)) {
+        return false;
+    }
+    if (w <= 0 || h <= 0) return false;
+    *outWidth = w;
+    *outHeight = h;
+    return true;
+}
+
+GLuint MetadataParser::createFallbackCoverTexture(const glm::vec3& accent) {
+    return createFallbackCover(accent);
+}
+
 static GLuint loadTextureFromFile(const fs::path& p, glm::vec3* outAccent) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return 0;
-    std::streamsize sz = f.tellg();
+    const std::streamsize sz = f.tellg();
     if (sz <= 0 || sz > 32 * 1024 * 1024) return 0;
     f.seekg(0, std::ios::beg);
     std::vector<unsigned char> buf(static_cast<size_t>(sz));
@@ -264,7 +333,7 @@ static std::string decodeId3Text(const uint8_t* data, size_t size) {
     return decodeRawStringWithEncoding(data + 1, size - 1, data[0], true);
 }
 
-// Декодирование встроенного текста песни из фрейма USLT / SYLT (как в Workers.cpp)
+// Декодирование встроенного текста песни из фрейма USLT / SYLT / ULT
 static std::string decodeId3Lyrics(const uint8_t* payload, size_t size) {
     if (!payload || size < 5) return "";
     uint8_t enc = payload[0];
@@ -303,196 +372,301 @@ static uint32_t readBE32(const uint8_t* b) {
             static_cast<uint32_t>(b[3]);
 }
 
-static GLuint parseAudioTagsAndCover(const fs::path& path, TrackData& track) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) return 0;
+static uint32_t readLE32(const uint8_t* b) {
+    return static_cast<uint32_t>(b[0]) |
+          (static_cast<uint32_t>(b[1]) << 8) |
+          (static_cast<uint32_t>(b[2]) << 16) |
+          (static_cast<uint32_t>(b[3]) << 24);
+}
 
-    uint8_t header[10] = {0};
-    if (!file.read(reinterpret_cast<char*>(header), 10)) return 0;
+// ---------------------------------------------------------------------------
+// ID3v2.2 / v2.3 / v2.4
+// ---------------------------------------------------------------------------
+static void parseId3TagData(const uint8_t* data, size_t tagSize, uint8_t version, uint8_t flags,
+                            TrackData& track, std::vector<uint8_t>& coverOut) {
+    const bool v22 = (version == 2);
+    const size_t frameHeaderSize = v22 ? 6 : 10;
 
-    if (std::memcmp(header, "ID3", 3) == 0) {
-        uint8_t version = header[3];
-        uint8_t flags = header[5];
-        uint32_t tagSize = readSyncSafe32(header + 6);
-        if (tagSize > 0 && tagSize < 16 * 1024 * 1024) {
-            std::vector<uint8_t> tagData(tagSize);
-            if (file.read(reinterpret_cast<char*>(tagData.data()), tagSize)) {
-                size_t pos = 0;
-                if ((flags & 0x40) && tagSize >= 4) {
-                    uint32_t extSize = (version == 4) ? readSyncSafe32(tagData.data()) : readBE32(tagData.data());
-                    pos += (version == 4) ? extSize : (extSize + 4);
+    size_t pos = 0;
+    if (version >= 3 && (flags & 0x40) && tagSize >= 4) {
+        const uint32_t extSize = (version == 4) ? readSyncSafe32(data) : readBE32(data);
+        pos += (version == 4) ? extSize : (extSize + 4);
+    }
+    if (pos >= tagSize) return;
+
+    while (pos + frameHeaderSize <= tagSize) {
+        if (data[pos] == 0) break;
+
+        char frameId[5] = {0};
+        frameId[0] = static_cast<char>(data[pos]);
+        frameId[1] = static_cast<char>(data[pos + 1]);
+        frameId[2] = static_cast<char>(data[pos + 2]);
+        if (!v22) frameId[3] = static_cast<char>(data[pos + 3]);
+
+        uint32_t frameSize = 0;
+        if (v22) {
+            frameSize = (static_cast<uint32_t>(data[pos + 3]) << 16) |
+                        (static_cast<uint32_t>(data[pos + 4]) << 8) |
+                         static_cast<uint32_t>(data[pos + 5]);
+        } else if (version == 4) {
+            frameSize = readSyncSafe32(data + pos + 4);
+        } else {
+            frameSize = readBE32(data + pos + 4);
+        }
+        pos += frameHeaderSize;
+
+        if (frameSize == 0 || pos + frameSize > tagSize) break;
+        const uint8_t* fData = data + pos;
+
+        std::string key = frameId;
+        if (v22) {
+            if (key == "TT2") key = "TIT2";
+            else if (key == "TP1") key = "TPE1";
+            else if (key == "TAL") key = "TALB";
+            else if (key == "ULT") key = "USLT";
+        }
+
+        if (key == "TIT2") {
+            std::string val = decodeId3Text(fData, frameSize);
+            if (!val.empty()) track.title = val;
+        } else if (key == "TPE1") {
+            std::string val = decodeId3Text(fData, frameSize);
+            if (!val.empty()) track.artist = val;
+        } else if (key == "TALB") {
+            std::string val = decodeId3Text(fData, frameSize);
+            if (!val.empty()) track.album = val;
+        } else if (key == "USLT" || key == "SYLT") {
+            std::string lyr = decodeId3Lyrics(fData, frameSize);
+            if (!lyr.empty()) track.embeddedLyrics = lyr;
+        } else if ((key == "APIC" || (v22 && key == "PIC")) && coverOut.empty() && frameSize > 16) {
+            const bool isPic = (key == "PIC");
+            const uint8_t enc = fData[0];
+            size_t idx = isPic ? 5 : 1; // PIC: enc(1)+format(3)+type(1)
+
+            if (!isPic) {
+                while (idx < frameSize && fData[idx] != 0) idx++; // MIME
+                idx++;
+                if (idx < frameSize) idx++; // picture type
+            }
+
+            if (idx < frameSize) {
+                if (enc == 1 || enc == 2) {
+                    while (idx + 1 < frameSize && !(fData[idx] == 0 && fData[idx + 1] == 0)) idx += 2;
+                    idx += 2;
+                } else {
+                    while (idx < frameSize && fData[idx] != 0) idx++;
+                    idx++;
                 }
-
-                GLuint coverTex = 0;
-                while (pos + 10 <= tagSize) {
-                    if (tagData[pos] == 0) break;
-                    char frameId[5] = {
-                        static_cast<char>(tagData[pos]),
-                        static_cast<char>(tagData[pos + 1]),
-                        static_cast<char>(tagData[pos + 2]),
-                        static_cast<char>(tagData[pos + 3]),
-                        '\0'
-                    };
-                    uint32_t frameSize = (version == 4)
-                        ? readSyncSafe32(tagData.data() + pos + 4)
-                        : readBE32(tagData.data() + pos + 4);
-                    pos += 10;
-
-                    if (frameSize == 0 || pos + frameSize > tagSize) break;
-                    const uint8_t* fData = tagData.data() + pos;
-
-                    if (std::strcmp(frameId, "TIT2") == 0) {
-                        std::string val = decodeId3Text(fData, frameSize);
-                        if (!val.empty()) track.title = val;
-                    } else if (std::strcmp(frameId, "TPE1") == 0) {
-                        std::string val = decodeId3Text(fData, frameSize);
-                        if (!val.empty()) track.artist = val;
-                    } else if (std::strcmp(frameId, "TALB") == 0) {
-                        std::string val = decodeId3Text(fData, frameSize);
-                        if (!val.empty()) track.album = val;
-                    } else if (std::strcmp(frameId, "USLT") == 0 || std::strcmp(frameId, "SYLT") == 0) {
-                        std::string lyr = decodeId3Lyrics(fData, frameSize);
-                        if (!lyr.empty()) track.embeddedLyrics = lyr;
-                    } else if (std::strcmp(frameId, "APIC") == 0 && coverTex == 0 && frameSize > 16) {
-                        uint8_t enc = fData[0];
-                        size_t idx = 1;
-                        while (idx < frameSize && fData[idx] != 0) idx++;
-                        idx++;
-                        if (idx < frameSize) {
-                            idx++;
-                            if (enc == 1 || enc == 2) {
-                                while (idx + 1 < frameSize && !(fData[idx] == 0 && fData[idx + 1] == 0)) idx += 2;
-                                idx += 2;
-                            } else {
-                                while (idx < frameSize && fData[idx] != 0) idx++;
-                                idx++;
-                            }
-                            if (idx < frameSize) {
-                                coverTex = MetadataParser::uploadTextureFromMemory(fData + idx, static_cast<int>(frameSize - idx), &track.accentColor);
-                                if (coverTex != 0) {
-                                    fs::path cachedCover = CoverFetcher::getCachedCoverPath(track.artist, track.title);
-                                    if (!cachedCover.empty()) {
-                                        std::error_code ec;
-                                        if (!fs::exists(cachedCover, ec)) {
-                                            fs::create_directories(cachedCover.parent_path(), ec);
-                                            std::ofstream out(cachedCover, std::ios::binary);
-                                            if (out.is_open()) {
-                                                out.write(reinterpret_cast<const char*>(fData + idx), frameSize - idx);
-                                            }
-                                        }
-                                        if (fs::exists(cachedCover, ec)) {
-                                            track.coverImagePath = cachedCover.wstring();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    pos += frameSize;
+                if (idx < frameSize) {
+                    coverOut.assign(fData + idx, fData + frameSize);
                 }
-                return coverTex;
             }
         }
+
+        pos += frameSize;
     }
+}
 
-    if (std::memcmp(header, "fLaC", 4) == 0) {
-        file.seekg(4, std::ios::beg);
-        bool isLast = false;
-        GLuint coverTex = 0;
-        while (!isLast && file.good()) {
-            uint8_t bh[4] = {0};
-            if (!file.read(reinterpret_cast<char*>(bh), 4)) break;
-            isLast = (bh[0] & 0x80) != 0;
-            uint8_t blockType = bh[0] & 0x7F;
-            uint32_t blockLen = (static_cast<uint32_t>(bh[1]) << 16) |
-                                (static_cast<uint32_t>(bh[2]) << 8)  |
-                                 static_cast<uint32_t>(bh[3]);
+// ---------------------------------------------------------------------------
+// FLAC (Vorbis comments + PICTURE)
+// ---------------------------------------------------------------------------
+static void parseFlacTags(std::ifstream& file, TrackData& track, std::vector<uint8_t>& coverOut) {
+    file.seekg(4, std::ios::beg);
+    bool isLast = false;
+    while (!isLast && file.good()) {
+        uint8_t bh[4] = {0};
+        if (!file.read(reinterpret_cast<char*>(bh), 4)) break;
+        isLast = (bh[0] & 0x80) != 0;
+        const uint8_t blockType = bh[0] & 0x7F;
+        const uint32_t blockLen = (static_cast<uint32_t>(bh[1]) << 16) |
+                                  (static_cast<uint32_t>(bh[2]) << 8)  |
+                                   static_cast<uint32_t>(bh[3]);
 
-            if (blockLen == 0 || blockLen > 16 * 1024 * 1024) {
-                file.seekg(blockLen, std::ios::cur);
-                continue;
-            }
+        if (blockLen == 0 || blockLen > 16 * 1024 * 1024) {
+            file.seekg(blockLen, std::ios::cur);
+            continue;
+        }
 
-            if (blockType == 4) {
-                std::vector<uint8_t> buf(blockLen);
-                if (file.read(reinterpret_cast<char*>(buf.data()), blockLen) && blockLen >= 8) {
-                    auto readLE32 = [](const uint8_t* p) -> uint32_t {
-                        return static_cast<uint32_t>(p[0]) |
-                              (static_cast<uint32_t>(p[1]) << 8) |
-                              (static_cast<uint32_t>(p[2]) << 16) |
-                              (static_cast<uint32_t>(p[3]) << 24);
-                    };
-                    size_t off = 0;
-                    uint32_t vendorLen = readLE32(buf.data());
-                    off += 4 + vendorLen;
-                    if (off + 4 <= blockLen) {
-                        uint32_t count = readLE32(buf.data() + off);
+        if (blockType == 4) {
+            std::vector<uint8_t> buf(blockLen);
+            if (file.read(reinterpret_cast<char*>(buf.data()), blockLen) && blockLen >= 8) {
+                size_t off = 0;
+                const uint32_t vendorLen = readLE32(buf.data());
+                off += 4 + vendorLen;
+                if (off + 4 <= blockLen) {
+                    const uint32_t count = readLE32(buf.data() + off);
+                    off += 4;
+                    for (uint32_t i = 0; i < count && off + 4 <= blockLen; ++i) {
+                        const uint32_t clen = readLE32(buf.data() + off);
                         off += 4;
-                        for (uint32_t i = 0; i < count && off + 4 <= blockLen; ++i) {
-                            uint32_t clen = readLE32(buf.data() + off);
-                            off += 4;
-                            if (off + clen > blockLen) break;
-                            std::string comment(reinterpret_cast<const char*>(buf.data() + off), clen);
-                            off += clen;
-                            auto eq = comment.find('=');
-                            if (eq != std::string::npos) {
-                                std::string key = comment.substr(0, eq);
-                                std::string rawVal = trimString(comment.substr(eq + 1));
-                                std::transform(key.begin(), key.end(), key.begin(), ::toupper);
-                                if (!rawVal.empty()) {
-                                    if (key == "TITLE") track.title = sanitizeDashes(rawVal);
-                                    else if (key == "ARTIST") track.artist = sanitizeDashes(rawVal);
-                                    else if (key == "ALBUM") track.album = sanitizeDashes(rawVal);
-                                    else if (key == "LYRICS" || key == "UNSYNCEDLYRICS") track.embeddedLyrics = rawVal;
-                                }
+                        if (off + clen > blockLen) break;
+                        std::string comment(reinterpret_cast<const char*>(buf.data() + off), clen);
+                        off += clen;
+                        const auto eq = comment.find('=');
+                        if (eq != std::string::npos) {
+                            std::string key = comment.substr(0, eq);
+                            const std::string rawVal = trimString(comment.substr(eq + 1));
+                            std::transform(key.begin(), key.end(), key.begin(), ::toupper);
+                            if (!rawVal.empty()) {
+                                if (key == "TITLE") track.title = sanitizeDashes(rawVal);
+                                else if (key == "ARTIST") track.artist = sanitizeDashes(rawVal);
+                                else if (key == "ALBUM") track.album = sanitizeDashes(rawVal);
+                                else if (key == "LYRICS" || key == "UNSYNCEDLYRICS") track.embeddedLyrics = rawVal;
                             }
                         }
                     }
                 }
-            } else if (blockType == 6 && coverTex == 0) {
-                std::vector<uint8_t> buf(blockLen);
-                if (file.read(reinterpret_cast<char*>(buf.data()), blockLen) && blockLen > 32) {
-                    size_t off = 4;
-                    if (off + 4 <= blockLen) {
-                        uint32_t mimeLen = readBE32(buf.data() + off);
-                        off += 4 + mimeLen;
-                        if (off + 4 <= blockLen) {
-                            uint32_t descLen = readBE32(buf.data() + off);
-                            off += 4 + descLen + 16;
-                            if (off + 4 <= blockLen) {
-                                uint32_t dataLen = readBE32(buf.data() + off);
-                                off += 4;
-                                if (off + dataLen <= blockLen && dataLen > 0) {
-                                    coverTex = MetadataParser::uploadTextureFromMemory(buf.data() + off, static_cast<int>(dataLen), &track.accentColor);
-                                    if (coverTex != 0) {
-                                        fs::path cachedCover = CoverFetcher::getCachedCoverPath(track.artist, track.title);
-                                        if (!cachedCover.empty()) {
-                                            std::error_code ec;
-                                            if (!fs::exists(cachedCover, ec)) {
-                                                fs::create_directories(cachedCover.parent_path(), ec);
-                                                std::ofstream out(cachedCover, std::ios::binary);
-                                                if (out.is_open()) {
-                                                    out.write(reinterpret_cast<const char*>(buf.data() + off), dataLen);
-                                                }
-                                            }
-                                            if (fs::exists(cachedCover, ec)) {
-                                                track.coverImagePath = cachedCover.wstring();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                file.seekg(blockLen, std::ios::cur);
             }
+        } else if (blockType == 6 && coverOut.empty()) {
+            std::vector<uint8_t> buf(blockLen);
+            if (file.read(reinterpret_cast<char*>(buf.data()), blockLen) && blockLen > 32) {
+                size_t off = 4; // picture type
+                if (off + 4 <= blockLen) {
+                    const uint32_t mimeLen = readBE32(buf.data() + off);
+                    off += 4 + mimeLen;
+                    if (off + 4 <= blockLen) {
+                        const uint32_t descLen = readBE32(buf.data() + off);
+                        off += 4 + descLen + 16; // width/height/depth/colors
+                        if (off + 4 <= blockLen) {
+                            const uint32_t dataLen = readBE32(buf.data() + off);
+                            off += 4;
+                            if (off + dataLen <= blockLen && dataLen > 0) {
+                                coverOut.assign(buf.data() + off, buf.data() + off + dataLen);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            file.seekg(blockLen, std::ios::cur);
         }
-        return coverTex;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OGG Vorbis comments
+// ---------------------------------------------------------------------------
+static void parseOggVorbisTags(std::ifstream& file, TrackData& track) {
+    file.clear();
+    file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(1024 * 1024);
+    file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    buf.resize(static_cast<size_t>(file.gcount()));
+    if (buf.size() < 16) return;
+
+    size_t marker = std::string::npos;
+    for (size_t i = 0; i + 7 < buf.size(); ++i) {
+        if (buf[i] == 0x03 && std::memcmp(buf.data() + i + 1, "vorbis", 6) == 0) {
+            marker = i + 7;
+            break;
+        }
+    }
+    if (marker == std::string::npos || marker + 4 > buf.size()) return;
+
+    size_t p = marker;
+    const uint32_t vendorLen = readLE32(buf.data() + p);
+    p += 4;
+    if (p + vendorLen + 4 > buf.size()) return;
+    p += vendorLen;
+    const uint32_t count = readLE32(buf.data() + p);
+    p += 4;
+
+    for (uint32_t i = 0; i < count && p + 4 <= buf.size(); ++i) {
+        const uint32_t len = readLE32(buf.data() + p);
+        p += 4;
+        if (p + len > buf.size()) break;
+        std::string comment(reinterpret_cast<const char*>(buf.data() + p), len);
+        p += len;
+
+        const auto eq = comment.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = comment.substr(0, eq);
+        const std::string val = trimString(comment.substr(eq + 1));
+        std::transform(key.begin(), key.end(), key.begin(), ::toupper);
+        if (val.empty()) continue;
+
+        if (key == "TITLE") track.title = sanitizeDashes(val);
+        else if (key == "ARTIST") track.artist = sanitizeDashes(val);
+        else if (key == "ALBUM") track.album = sanitizeDashes(val);
+        else if (key == "LYRICS" || key == "UNSYNCEDLYRICS") track.embeddedLyrics = val;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WAV RIFF LIST/INFO
+// ---------------------------------------------------------------------------
+static void parseWavInfoTags(std::ifstream& file, TrackData& track) {
+    file.clear();
+    file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(2 * 1024 * 1024);
+    file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    buf.resize(static_cast<size_t>(file.gcount()));
+    if (buf.size() < 12) return;
+    if (std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0) return;
+
+    size_t p = 12;
+    while (p + 8 <= buf.size()) {
+        const uint32_t len = readLE32(buf.data() + p + 4);
+        if (std::memcmp(buf.data() + p, "LIST", 4) == 0 &&
+            p + 12 <= buf.size() && std::memcmp(buf.data() + p + 8, "INFO", 4) == 0) {
+            size_t q = p + 12;
+            const size_t end = std::min(buf.size(), p + 8 + static_cast<size_t>(len));
+            while (q + 8 <= end) {
+                const uint32_t slen = readLE32(buf.data() + q + 4);
+                const char* id = reinterpret_cast<const char*>(buf.data() + q);
+                q += 8;
+                if (q + slen > end) break;
+                std::string val(reinterpret_cast<const char*>(buf.data() + q), slen);
+                while (!val.empty() && (val.back() == '\0' || val.back() == ' ')) val.pop_back();
+                if (std::memcmp(id, "INAM", 4) == 0 && !val.empty()) track.title = sanitizeDashes(val);
+                else if (std::memcmp(id, "IART", 4) == 0 && !val.empty()) track.artist = sanitizeDashes(val);
+                else if (std::memcmp(id, "IPRD", 4) == 0 && !val.empty()) track.album = sanitizeDashes(val);
+                q += slen + (slen & 1);
+            }
+            return;
+        }
+        p += 8 + static_cast<size_t>(len) + (len & 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Диспетчер по формату контейнера
+// ---------------------------------------------------------------------------
+static void parseAudioTagsAndCover(const fs::path& path, TrackData& track, std::vector<uint8_t>& coverOut) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) return;
+
+    uint8_t header[12] = {0};
+    file.read(reinterpret_cast<char*>(header), sizeof(header));
+    const std::streamsize got = file.gcount();
+
+    if (got >= 3 && std::memcmp(header, "ID3", 3) == 0) {
+        const uint8_t version = header[3];
+        const uint8_t flags = header[5];
+        const uint32_t tagSize = readSyncSafe32(header + 6);
+        if (tagSize == 0 || tagSize >= 16 * 1024 * 1024) return;
+        std::vector<uint8_t> tagData(tagSize);
+        file.clear();
+        file.seekg(10, std::ios::beg); // тело ID3-тега начинается сразу после 10-байтового заголовка
+        if (!file.read(reinterpret_cast<char*>(tagData.data()), tagSize)) return;
+        parseId3TagData(tagData.data(), tagSize, version, flags, track, coverOut);
+        return;
     }
 
-    return 0;
+    if (got >= 4 && std::memcmp(header, "fLaC", 4) == 0) {
+        parseFlacTags(file, track, coverOut);
+        return;
+    }
+
+    if (got >= 4 && std::memcmp(header, "OggS", 4) == 0) {
+        parseOggVorbisTags(file, track);
+        return;
+    }
+
+    if (got >= 4 && std::memcmp(header, "RIFF", 4) == 0) {
+        parseWavInfoTags(file, track);
+        return;
+    }
 }
 
 GLuint MetadataParser::createCoverBottomBadgeGDI(const std::wstring& artist, const std::wstring& title, const glm::vec3& accent) {
@@ -690,13 +864,37 @@ TrackData MetadataParser::parse(const std::wstring& path, int index) {
     };
     t.accentColor = fallbackColors[index % 5];
 
-    t.coverTex = parseAudioTagsAndCover(p, t);
-    if (t.coverTex != 0) {
-        t.hasRealCover = true;
+    // 1. Теги и встроенная обложка (без загрузки в VRAM)
+    std::vector<uint8_t> coverBytes;
+    parseAudioTagsAndCover(p, t, coverBytes);
+
+    // 2. Акцент и путь к обложке для ленивой загрузки
+    bool haveCover = false;
+    std::error_code ec;
+
+    if (!coverBytes.empty()) {
+        glm::vec3 acc = t.accentColor;
+        computeAccentFromMemory(coverBytes.data(), static_cast<int>(coverBytes.size()), &acc);
+        t.accentColor = acc;
+
+        fs::path cachedCover = CoverFetcher::getCachedCoverPath(t.artist, t.title);
+        if (!cachedCover.empty()) {
+            if (!fs::exists(cachedCover, ec)) {
+                fs::create_directories(cachedCover.parent_path(), ec);
+                std::ofstream out(cachedCover, std::ios::binary);
+                if (out.is_open()) {
+                    out.write(reinterpret_cast<const char*>(coverBytes.data()),
+                              static_cast<std::streamsize>(coverBytes.size()));
+                }
+            }
+            if (fs::exists(cachedCover, ec)) {
+                t.coverImagePath = cachedCover.wstring();
+                haveCover = true;
+            }
+        }
     }
 
-    if (t.coverTex == 0) {
-        std::error_code ec;
+    if (!haveCover) {
         fs::path dir = p.parent_path();
         const std::wstring names[] = {
             L"cover.jpg", L"cover.png", L"folder.jpg", L"folder.png",
@@ -704,41 +902,30 @@ TrackData MetadataParser::parse(const std::wstring& path, int index) {
         };
         for (const auto& n : names) {
             if (fs::exists(dir / n, ec)) {
-                t.coverTex = loadTextureFromFile(dir / n, &t.accentColor);
-                if (t.coverTex != 0) {
-                    t.hasRealCover = true;
-                    t.coverImagePath = (dir / n).wstring();
-                    break;
-                }
+                t.coverImagePath = (dir / n).wstring();
+                computeAccentFromFile(t.coverImagePath, &t.accentColor);
+                haveCover = true;
+                break;
             }
         }
     }
 
-    // Проверяем локальный дисковый кэш обложек (covers_cache/)
-    if (t.coverTex == 0) {
-        std::error_code ec;
+    if (!haveCover) {
         fs::path cachedCover = CoverFetcher::getCachedCoverPath(t.artist, t.title);
         if (!cachedCover.empty() && fs::exists(cachedCover, ec)) {
-            t.coverTex = loadTextureFromFile(cachedCover, &t.accentColor);
-            if (t.coverTex != 0) {
-                t.hasRealCover = true;
-                t.coverImagePath = cachedCover.wstring();
-            }
+            t.coverImagePath = cachedCover.wstring();
+            computeAccentFromFile(t.coverImagePath, &t.accentColor);
+            haveCover = true;
         }
     }
 
-    std::wstring wArtist = utf8ToWide(t.artist);
-    std::wstring wTitle = utf8ToWide(t.title);
-    std::wstring wAlbum = utf8ToWide(t.album);
-
-    if (t.coverTex == 0) {
-        t.hasRealCover = false;
-        t.coverTex = createFallbackCover(t.accentColor);
-    }
-
+    t.hasRealCover = haveCover;
+    // Текстуры создаются лениво в главном потоке (см. TextureCache в main.cpp).
+    t.coverTex = 0;
     t.spineTex = 0;
-    t.badgeTex = createCoverBottomBadgeGDI(wArtist, wTitle, t.accentColor);
-    t.searchKeyLower = toLowerWide(wTitle + L" " + wArtist + L" " + wAlbum);
+    t.badgeTex = 0;
+
+    t.searchKeyLower = toLowerWide(utf8ToWide(t.title) + L" " + utf8ToWide(t.artist) + L" " + utf8ToWide(t.album));
 
     return t;
 }

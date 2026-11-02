@@ -10,9 +10,13 @@
 #include <iostream>
 #include <sstream>
 #include <iomanip>
+#include <fstream>
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
+#include <random>
+#include <utility>
 #include <set>
 #include <algorithm>
 #include <filesystem>
@@ -38,7 +42,7 @@ static std::string urlEncodeUtf8(const std::string& value) {
     return escaped.str();
 }
 
-static std::string httpGetLocalUtf8(const std::wstring& pathAndQuery, int timeoutMs = 8000) {
+static std::string httpGetLocalUtf8(const std::wstring& pathAndQuery, int timeoutMs, const std::wstring& bridgeKey) {
     std::string result;
     HINTERNET hSession = WinHttpOpen(L"JewelPlayer/1.0",
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -63,9 +67,14 @@ static std::string httpGetLocalUtf8(const std::wstring& pathAndQuery, int timeou
         return result;
     }
 
+    std::wstring headers = L"Accept: application/json\r\n";
+    if (!bridgeKey.empty()) {
+        headers += L"X-JewelFlow-Key: " + bridgeKey + L"\r\n";
+    }
+
     BOOL bResults = WinHttpSendRequest(hRequest,
-                                       L"Accept: application/json\r\n",
-                                       (DWORD)-1L,
+                                       headers.c_str(),
+                                       static_cast<DWORD>(-1),
                                        WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
     if (bResults) {
         bResults = WinHttpReceiveResponse(hRequest, nullptr);
@@ -77,7 +86,7 @@ static std::string httpGetLocalUtf8(const std::wstring& pathAndQuery, int timeou
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
 
-        if (statusCode >= 200 && statusCode < 300) {
+        if (statusCode >= 200) {
             DWORD dwSize = 0;
             do {
                 dwSize = 0;
@@ -115,6 +124,15 @@ static void appendUtf8Codepoint(std::string& out, uint32_t cp) {
     }
 }
 
+static bool isEscapedAt(const std::string& s, size_t pos) {
+    size_t backslashes = 0;
+    while (pos > 0 && s[pos - 1] == '\\') {
+        ++backslashes;
+        --pos;
+    }
+    return (backslashes & 1) != 0;
+}
+
 static std::string extractJsonString(const std::string& json, const std::string& fieldName, size_t startPos = 0) {
     std::string pattern = "\"" + fieldName + "\"";
     size_t pos = json.find(pattern, startPos);
@@ -130,7 +148,9 @@ static std::string extractJsonString(const std::string& json, const std::string&
     decoded.reserve(32);
     for (size_t i = valStart; i < json.size(); ++i) {
         char c = json[i];
-        if (c == '"' && (i == valStart || json[i - 1] != '\\')) {
+        // Экранированные кавычки уже поглощены веткой обработки '\\' ниже,
+        // поэтому любая встреченная здесь кавычка — закрывающая.
+        if (c == '"') {
             return decoded;
         }
         if (c == '\\' && i + 1 < json.size()) {
@@ -217,7 +237,7 @@ static std::vector<std::string> extractJsonObjects(const std::string& json) {
 
     for (size_t i = arrayStart; i < json.size(); ++i) {
         char c = json[i];
-        if (c == '"' && (i == 0 || json[i - 1] != '\\')) {
+        if (c == '"' && !isEscapedAt(json, i)) {
             inString = !inString;
         } else if (!inString) {
             if (c == '{') {
@@ -240,6 +260,37 @@ static std::vector<std::string> extractJsonObjects(const std::string& json) {
 
 } // anonymous namespace
 
+// Общий секрет C++ <-> Python-моста. Файл создаётся приложением до запуска моста,
+// мост читает его и требует заголовок X-JewelFlow-Key. Это блокирует CSRF-запросы
+// из браузера и обращения сторонних локальных процессов.
+static std::wstring loadOrCreateBridgeKey(const fs::path& dir) {
+    fs::path keyPath = dir / "ym_bridge.key";
+    std::string key;
+    {
+        std::ifstream in(keyPath, std::ios::binary);
+        if (in) std::getline(in, key);
+    }
+
+    if (key.size() < 32) {
+        std::random_device rd;
+        std::ostringstream ss;
+        ss << std::hex << std::setfill('0');
+        for (int i = 0; i < 8; ++i) {
+            ss << std::setw(8) << rd();
+        }
+        key = ss.str();
+
+        std::error_code ec;
+        fs::create_directories(keyPath.parent_path(), ec);
+        std::ofstream out(keyPath, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            out << key;
+        }
+    }
+
+    return MetadataParser::utf8ToWide(key);
+}
+
 struct YandexMusicManager::Impl {
     fs::path exeDir;
     std::atomic<bool> isBridgeRunning{false};
@@ -260,12 +311,43 @@ struct YandexMusicManager::Impl {
 
     std::atomic<bool> shutdownRequested{false};
     std::thread statusThread;
+    std::wstring bridgeKey;
+
+    // Управление фоновыми задачами: вместо detach() считаем активные задачи
+    // и дожидаемся их завершения в shutdown(), чтобы не было use-after-free.
+    std::mutex taskMutex;
+    std::condition_variable taskCv;
+    int activeTasks = 0;
+    bool shuttingDown = false;
+    bool shutdownDone = false;
+
+    template <typename Fn>
+    void runAsync(Fn&& fn) {
+        {
+            std::lock_guard<std::mutex> lock(taskMutex);
+            if (shuttingDown) return;
+            ++activeTasks;
+        }
+
+        std::thread([this, task = std::forward<Fn>(fn)]() mutable {
+            try {
+                task();
+            } catch (...) {
+                // Фоновые задачи не должны ронять приложение
+            }
+            {
+                std::lock_guard<std::mutex> lock(taskMutex);
+                --activeTasks;
+            }
+            taskCv.notify_all();
+        }).detach();
+    }
 
     void launchBridgeProcess() {
         std::wstring dirArg = exeDir.wstring();
 
-        // 1. Приоритет №1 (для релизных сборок на GitHub):
-        // Скомпилированный автономный ym_bridge.exe (пользователю не нужен Python вообще!)
+        // 1. Приоритет №1: Автономный скомпилированный бинарник ym_bridge.exe
+        // (содержит всё окружение и библиотеки yandex-music, не требует установленного Python у пользователя)
         fs::path bridgeExe = exeDir / "ym_bridge.exe";
         if (!fs::exists(bridgeExe)) {
             bridgeExe = fs::current_path() / "ym_bridge.exe";
@@ -293,8 +375,7 @@ struct YandexMusicManager::Impl {
             }
         }
 
-        // 2. Приоритет №2 (для разработчиков, запускающих из исходников):
-        // Исходный скрипт ym_bridge.py через локальный интерпретатор Python
+        // 2. Приоритет №2 (режим разработки): Исходный скрипт ym_bridge.py через локальный интерпретатор Python
         fs::path scriptPath = exeDir / "ym_bridge.py";
         if (!fs::exists(scriptPath)) {
             scriptPath = fs::current_path() / "ym_bridge.py";
@@ -303,58 +384,55 @@ struct YandexMusicManager::Impl {
             scriptPath = fs::path("ym_bridge.py");
         }
 
-        std::wstring scriptArg = L"\"" + scriptPath.wstring() + L"\"";
+        if (fs::exists(scriptPath)) {
+            std::wstring scriptArg = L"\"" + scriptPath.wstring() + L"\"";
+            std::vector<std::wstring> candidates;
 
-        // Собираем пути к интерпретаторам Python
-        std::vector<std::wstring> candidates;
-
-        // Поиск в стандартных каталогах установки пользователя (AppData\Local\Programs\Python)
-        wchar_t* localAppData = nullptr;
-        if (_wdupenv_s(&localAppData, nullptr, L"LOCALAPPDATA") == 0 && localAppData) {
-            fs::path pyRoot = fs::path(localAppData) / L"Programs" / L"Python";
-            std::error_code ec;
-            if (fs::exists(pyRoot, ec)) {
-                for (const auto& entry : fs::directory_iterator(pyRoot, ec)) {
-                    if (entry.is_directory(ec)) {
-                        fs::path pw = entry.path() / L"pythonw.exe";
-                        if (fs::exists(pw, ec)) candidates.push_back(pw.wstring());
-                        fs::path p = entry.path() / L"python.exe";
-                        if (fs::exists(p, ec)) candidates.push_back(p.wstring());
+            wchar_t* localAppData = nullptr;
+            if (_wdupenv_s(&localAppData, nullptr, L"LOCALAPPDATA") == 0 && localAppData) {
+                fs::path pyRoot = fs::path(localAppData) / L"Programs" / L"Python";
+                std::error_code ec;
+                if (fs::exists(pyRoot, ec)) {
+                    for (const auto& entry : fs::directory_iterator(pyRoot, ec)) {
+                        if (entry.is_directory(ec)) {
+                            fs::path pw = entry.path() / L"pythonw.exe";
+                            if (fs::exists(pw, ec)) candidates.push_back(pw.wstring());
+                            fs::path p = entry.path() / L"python.exe";
+                            if (fs::exists(p, ec)) candidates.push_back(p.wstring());
+                        }
                     }
                 }
+                free(localAppData);
             }
-            free(localAppData);
-        }
 
-        // Общие имена в PATH
-        candidates.push_back(L"pythonw.exe");
-        candidates.push_back(L"pyw.exe");
-        candidates.push_back(L"python.exe");
-        candidates.push_back(L"py.exe");
+            candidates.push_back(L"pythonw.exe");
+            candidates.push_back(L"pyw.exe");
+            candidates.push_back(L"python.exe");
+            candidates.push_back(L"py.exe");
 
-        // Запуск через CreateProcessW с флагами CREATE_NO_WINDOW | DETACHED_PROCESS
-        for (const auto& launcher : candidates) {
-            std::wstring cmdLine = L"\"" + launcher + L"\" " + scriptArg;
-            std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
-            cmdBuf.push_back(L'\0');
+            for (const auto& launcher : candidates) {
+                std::wstring cmdLine = L"\"" + launcher + L"\" " + scriptArg;
+                std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+                cmdBuf.push_back(L'\0');
 
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESHOWWINDOW;
+                si.wShowWindow = SW_HIDE;
 
-            PROCESS_INFORMATION pi{};
-            DWORD flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
-            if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, flags, nullptr, dirArg.c_str(), &si, &pi)) {
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-                break;
+                PROCESS_INFORMATION pi{};
+                DWORD flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
+                if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, flags, nullptr, dirArg.c_str(), &si, &pi)) {
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                    return;
+                }
             }
         }
     }
 
     void queryStatusDirect() {
-        std::string json = httpGetLocalUtf8(L"/status", 1500);
+        std::string json = httpGetLocalUtf8(L"/status", 1500, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning = true;
             bool auth = extractJsonBool(json, "authenticated");
@@ -388,6 +466,9 @@ void YandexMusicManager::init(const fs::path& exeDir) {
     if (!m_impl) return;
     m_impl->exeDir = exeDir;
 
+    // 0. Общий секрет для локального HTTP-моста (создаётся до его запуска)
+    m_impl->bridgeKey = loadOrCreateBridgeKey(exeDir);
+
     // 1. Запуск процесса локального HTTP-моста
     m_impl->launchBridgeProcess();
 
@@ -413,10 +494,22 @@ void YandexMusicManager::init(const fs::path& exeDir) {
 
 void YandexMusicManager::shutdown() {
     if (!m_impl) return;
-    m_impl->shutdownRequested = true;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->taskMutex);
+        if (m_impl->shutdownDone) return;
+        m_impl->shuttingDown = true;
+        m_impl->shutdownRequested = true;
+    }
+
     if (m_impl->statusThread.joinable()) {
         m_impl->statusThread.join();
     }
+
+    // Дожидаемся всех запущенных фоновых задач: они захватывают this,
+    // поэтому объект нельзя разрушать, пока они работают.
+    std::unique_lock<std::mutex> lock(m_impl->taskMutex);
+    m_impl->taskCv.wait(lock, [this]() { return m_impl->activeTasks == 0; });
+    m_impl->shutdownDone = true;
 }
 
 bool YandexMusicManager::isAuthenticated() const {
@@ -433,13 +526,6 @@ bool YandexMusicManager::isBridgeRunning() const {
     return m_impl ? m_impl->isBridgeRunning.load() : false;
 }
 
-void YandexMusicManager::refreshAuthStatus() {
-    if (!m_impl) return;
-    std::thread([this]() {
-        m_impl->queryStatusDirect();
-    }).detach();
-}
-
 void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::function<void(bool success, const std::string& msg)> onDone) {
     if (!m_impl) return;
     m_impl->isAuthBusy = true;
@@ -448,10 +534,10 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
         m_impl->authMessage = "Проверка токена в Яндекс Музыке...";
     }
 
-    std::thread([this, tokenOrUrl, onDone]() {
+    m_impl->runAsync([this, tokenOrUrl, onDone]() {
         std::string encoded = urlEncodeUtf8(tokenOrUrl);
         std::wstring path = L"/auth?token=" + MetadataParser::utf8ToWide(encoded);
-        std::string resp = httpGetLocalUtf8(path, 15000);
+        std::string resp = httpGetLocalUtf8(path, 15000, m_impl->bridgeKey);
 
         bool success = false;
         std::string msg;
@@ -488,13 +574,13 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
         if (onDone) {
             onDone(success, msg);
         }
-    }).detach();
+    });
 }
 
 void YandexMusicManager::logoutAsync(std::function<void()> onDone) {
     if (!m_impl) return;
-    std::thread([this, onDone]() {
-        httpGetLocalUtf8(L"/logout", 5000);
+    m_impl->runAsync([this, onDone]() {
+        httpGetLocalUtf8(L"/logout", 5000, m_impl->bridgeKey);
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
             m_impl->isAuthenticated = false;
@@ -502,7 +588,7 @@ void YandexMusicManager::logoutAsync(std::function<void()> onDone) {
             m_impl->authMessage = "Вы вышли из аккаунта";
         }
         if (onDone) onDone();
-    }).detach();
+    });
 }
 
 void YandexMusicManager::searchAsync(const std::string& query) {
@@ -516,10 +602,10 @@ void YandexMusicManager::searchAsync(const std::string& query) {
     uint64_t seq = ++m_impl->searchSeq;
     m_impl->isSearching = true;
 
-    std::thread([this, query, seq]() {
+    m_impl->runAsync([this, query, seq]() {
         std::string encoded = urlEncodeUtf8(query);
         std::wstring path = L"/search?q=" + MetadataParser::utf8ToWide(encoded);
-        std::string resp = httpGetLocalUtf8(path, 10000);
+        std::string resp = httpGetLocalUtf8(path, 10000, m_impl->bridgeKey);
 
         if (seq != m_impl->searchSeq) {
             // Устаревший запрос — игнорируем
@@ -550,7 +636,7 @@ void YandexMusicManager::searchAsync(const std::string& query) {
             m_impl->searchResults = std::move(parsedTracks);
             m_impl->isSearching = false;
         }
-    }).detach();
+    });
 }
 
 bool YandexMusicManager::isSearching() const {
@@ -583,9 +669,9 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
         m_impl->downloadingTrackIds.insert(track.id);
     }
 
-    std::thread([this, track]() {
+    m_impl->runAsync([this, track]() {
         std::wstring path = L"/download?id=" + MetadataParser::utf8ToWide(urlEncodeUtf8(track.id));
-        std::string resp = httpGetLocalUtf8(path, 35000);
+        std::string resp = httpGetLocalUtf8(path, 35000, m_impl->bridgeKey);
 
         if (!resp.empty()) {
             std::string st = extractJsonString(resp, "status");
@@ -620,13 +706,41 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
             std::lock_guard<std::mutex> lock(m_impl->downloadMutex);
             m_impl->downloadingTrackIds.erase(track.id);
         }
-    }).detach();
+    });
 }
 
 bool YandexMusicManager::isTrackDownloading(const std::string& trackId) const {
     if (!m_impl) return false;
     std::lock_guard<std::mutex> lock(m_impl->downloadMutex);
     return m_impl->downloadingTrackIds.count(trackId) > 0;
+}
+
+void YandexMusicManager::tagLocalFileAsync(const std::wstring& audioPath,
+                                           const std::wstring& coverPath,
+                                           const std::wstring& lyricsFilePath,
+                                           std::function<void(bool, const std::string&)> onDone) {
+    if (!m_impl) return;
+    m_impl->runAsync([this, audioPath, coverPath, lyricsFilePath, onDone]() {
+        std::string q = "/tag?path=" + urlEncodeUtf8(MetadataParser::wideToUtf8(audioPath));
+        if (!coverPath.empty()) {
+            q += "&cover=" + urlEncodeUtf8(MetadataParser::wideToUtf8(coverPath));
+        }
+        if (!lyricsFilePath.empty()) {
+            q += "&lyrics_file=" + urlEncodeUtf8(MetadataParser::wideToUtf8(lyricsFilePath));
+        }
+
+        std::string resp = httpGetLocalUtf8(MetadataParser::utf8ToWide(q), 30000, m_impl->bridgeKey);
+        bool ok = false;
+        std::string msg;
+        if (!resp.empty()) {
+            ok = (extractJsonString(resp, "status") == "ok");
+            msg = extractJsonString(resp, "message");
+            if (ok && msg.empty()) msg = "Готово";
+        } else {
+            msg = "Нет ответа от локального моста (ym_bridge.exe)";
+        }
+        if (onDone) onDone(ok, msg);
+    });
 }
 
 std::vector<YmCompletedDownload> YandexMusicManager::pollCompletedDownloads() {
