@@ -4140,10 +4140,11 @@ int main() {
         ImGui::PopStyleColor(2);
 
         // Вторая левая капсула: кнопка Настроек (Шестерёнка), прямо под кнопкой рулетки
-        const float setPillY = topBarY + topBarH + 8.0f;
-        ImGui::SetNextWindowPos(ImVec2(18.0f, setPillY), ImGuiCond_Always);
+        const float setPillX = 18.0f + leftCtrlW + 4.0f;
+        const float setPillY = topBarY;
+        ImGui::SetNextWindowPos(ImVec2(setPillX, setPillY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
-        const float gearLight = surfaceLight(18.0f + leftCtrlW * 0.5f, setPillY + topBarH * 0.5f);
+        const float gearLight = surfaceLight(setPillX + leftCtrlW * 0.5f, setPillY + topBarH * 0.5f);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), gearLight));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
         ImGui::Begin("##SettingsControlsPill", nullptr,
@@ -4154,7 +4155,7 @@ int main() {
             const float btnH = 30.0f;
             const float bx = (leftCtrlW - btnW) * 0.5f;
             const float by = (topBarH - btnH) * 0.5f;
-            glm::vec3 sAcc = renderer.getAccentAtScreenPos(glm::vec2(25.0f + bx, setPillY + by));
+            glm::vec3 sAcc = renderer.getAccentAtScreenPos(glm::vec2(setPillX + bx + btnW * 0.5f, setPillY + by + btnH * 0.5f));
             ImVec4 accCol(sAcc.r, sAcc.g, sAcc.b, 1.0f);
 
             ImGui::SetCursorPos(ImVec2(bx, by));
@@ -4177,7 +4178,7 @@ int main() {
             float setWinH = 382.0f;
             float startX = 18.0f + leftCtrlW + 10.0f;
             float curWinX = startX - (1.0f - setEase) * 20.0f;
-            float curWinY = setPillY;
+            float curWinY = topBarY + topBarH + 8.0f;
 
             ImGui::SetNextWindowPos(ImVec2(curWinX, curWinY), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(setWinW, setWinH), ImGuiCond_Always);
@@ -4353,7 +4354,7 @@ int main() {
             if (ImGui::IsMouseClicked(0)) {
                 ImVec2 m = io.MousePos;
                 bool inSetWin = (m.x >= curWinX && m.x <= curWinX + setWinW && m.y >= curWinY && m.y <= curWinY + setWinH);
-                bool inSetPill = (m.x >= 18.0f && m.x <= 18.0f + leftCtrlW && m.y >= setPillY && m.y <= setPillY + topBarH);
+                bool inSetPill = (m.x >= setPillX && m.x <= setPillX + leftCtrlW && m.y >= setPillY && m.y <= setPillY + topBarH);
                 if (!inSetWin && !inSetPill) {
                     g_showSettingsWindow = false;
                     lastActiveTime = now;
