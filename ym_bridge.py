@@ -4,10 +4,11 @@ import re
 import json
 import base64
 import shutil
+import tempfile
 import threading
 import urllib.parse
 import urllib.request
-import concurrent.futures
+from collections import OrderedDict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import socket
 
@@ -74,6 +75,73 @@ BRIDGE_KEY = load_bridge_key()
 # Клиент yandex_music не потокобезопасен при переавторизации:
 # все замены g_client выполняются под этим замком.
 CLIENT_LOCK = threading.RLock()
+THUMBNAIL_LOCK = threading.Lock()
+THUMBNAIL_URLS = OrderedDict()
+THUMBNAIL_LIMIT = 512
+THUMBNAIL_MAX_BYTES = 512 * 1024
+
+
+def remember_thumbnail(track_id, track):
+    if not re.fullmatch(r"[0-9]{1,20}", track_id):
+        return False
+    items = [track] + (track.albums[:1] if track.albums else [])
+    for item in items:
+        if not getattr(item, "cover_uri", None):
+            continue
+        try:
+            url = item.get_cover_url("100x100")
+            if not url.startswith("https://"):
+                url = "https://" + url
+            host = urllib.parse.urlsplit(url).hostname
+            if host not in ("avatars.yandex.net", "avatars.mds.yandex.net"):
+                continue
+        except (AttributeError, ValueError, TypeError):
+            continue
+        with THUMBNAIL_LOCK:
+            THUMBNAIL_URLS[track_id] = url
+            THUMBNAIL_URLS.move_to_end(track_id)
+            if len(THUMBNAIL_URLS) > THUMBNAIL_LIMIT:
+                THUMBNAIL_URLS.popitem(last=False)
+        break
+    # A cached image can still be available when the catalog omits its cover.
+    return True
+
+
+def fetch_thumbnail(track_id):
+    if not re.fullmatch(r"[0-9]{1,20}", track_id):
+        return ""
+    filename = os.path.join(COVERS_DIR, "ym_thumb_" + track_id + ".jpg")
+    try:
+        if 100 < os.path.getsize(filename) <= THUMBNAIL_MAX_BYTES:
+            return filename
+    except OSError:
+        pass
+    with THUMBNAIL_LOCK:
+        url = THUMBNAIL_URLS.get(track_id)
+    if not url:
+        return ""
+
+    temporary = None
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=3.5) as response:
+            data = response.read(THUMBNAIL_MAX_BYTES + 1)
+        if not 100 < len(data) <= THUMBNAIL_MAX_BYTES:
+            return ""
+        with tempfile.NamedTemporaryFile(dir=COVERS_DIR, delete=False) as output:
+            temporary = output.name
+            output.write(data)
+        os.replace(temporary, filename)
+        temporary = None
+        return filename
+    except OSError:
+        return ""
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 g_client = None
 g_is_authenticated = False
@@ -570,40 +638,6 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 if res and res.tracks and res.tracks.results:
                     raw_tracks = res.tracks.results[:30]
 
-                    def get_thumb_for_track(t):
-                        tid = str(t.id)
-                        t_path = os.path.join(COVERS_DIR, f"ym_thumb_{tid}.jpg")
-                        if os.path.exists(t_path) and os.path.getsize(t_path) > 100:
-                            return tid, os.path.abspath(t_path)
-                        u = None
-                        if getattr(t, 'cover_uri', None):
-                            try:
-                                u = t.get_cover_url('100x100')
-                            except Exception:
-                                pass
-                        if not u and getattr(t, 'albums', None) and len(t.albums) > 0 and getattr(t.albums[0], 'cover_uri', None):
-                            try:
-                                u = t.albums[0].get_cover_url('100x100')
-                            except Exception:
-                                pass
-                        if u:
-                            try:
-                                full_u = 'https://' + u if not u.startswith('http') else u
-                                req = urllib.request.Request(full_u, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
-                                data = urllib.request.urlopen(req, timeout=4.0).read()
-                                if data and len(data) > 100:
-                                    with open(t_path, "wb") as f:
-                                        f.write(data)
-                                    return tid, os.path.abspath(t_path)
-                            except Exception:
-                                pass
-                        return tid, ""
-
-                    thumbs_map = {}
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                        for tid, tp in ex.map(get_thumb_for_track, raw_tracks):
-                            thumbs_map[tid] = tp
-
                     for t in raw_tracks:
                         tid = str(t.id)
                         artists = [a.name for a in t.artists if a.name] if t.artists else []
@@ -617,12 +651,38 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                             "artist": artist_str,
                             "album": album_str,
                             "duration": duration_sec,
-                            "thumb_path": thumbs_map.get(tid, ""),
+                            "has_thumbnail": remember_thumbnail(tid, t),
                         })
 
                 self.send_json(results)
             except Exception as e:
                 self.send_json({"status": "error", "message": str(e)}, 500)
+            return
+
+        if path == "/thumbnail":
+            track_id = query.get("id", [""])[0]
+            self.send_json({"thumb_path": fetch_thumbnail(track_id)})
+            return
+
+        if path == "/lyrics":
+            track_id = query.get("id", [""])[0]
+            if not re.fullmatch(r"[0-9]{1,20}", track_id):
+                self.send_json({"lyrics": ""}, 400)
+                return
+            with CLIENT_LOCK:
+                client = g_client if g_is_authenticated else None
+            if client is not None:
+                for lyrics_format in ("LRC", "TEXT"):
+                    try:
+                        info = client.tracks_lyrics(track_id, format_=lyrics_format, timeout=3)
+                        if info and info.download_url:
+                            lyrics = client.request.retrieve(info.download_url, timeout=3).decode("utf-8-sig")
+                            if lyrics.strip():
+                                self.send_json({"lyrics": lyrics})
+                                return
+                    except Exception:
+                        continue
+            self.send_json({"lyrics": ""})
             return
 
         if path == "/tag":

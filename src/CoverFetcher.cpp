@@ -284,6 +284,40 @@ static bool isPureAscii(const std::string& s) {
     return true;
 }
 
+fs::path CoverFetcher::cacheEmbeddedCover(std::span<const uint8_t> bytes) {
+    if (bytes.empty()) return {};
+    uint64_t hash = 14695981039346656037ULL;
+    for (const uint8_t byte : bytes) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    }
+    const auto path = getCoverCacheDir() / ("embedded_" + fnvHex(hash) + "_" + std::to_string(bytes.size()) + ".jpg");
+    std::error_code error;
+    if (fs::file_size(path, error) == bytes.size() && !error) return path;
+
+    auto temporary = path;
+    temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (out && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return path;
+
+    fs::remove(temporary, error);
+    if (fs::file_size(path, error) == bytes.size() && !error) return path;
+    return {};
+}
+
+fs::path CoverFetcher::cacheEmbeddedCover(const std::wstring& imagePath) {
+    std::ifstream in(fs::path(imagePath), std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return {};
+    const auto size = in.tellg();
+    if (size <= 0 || size > 20 * 1024 * 1024) return {};
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), size)) return {};
+    return cacheEmbeddedCover(bytes);
+}
+
 std::string CoverFetcher::computeTrackCoverHash(const std::string& artist, const std::string& title) {
     // Хэшируем ВСЕ байты UTF-8 (а не только ASCII alnum), иначе все
     // кириллические исполнители/названия схлопываются в один и тот же хэш.
@@ -360,14 +394,15 @@ void CoverFetcher::workerLoop() {
             m_queue.pop_front();
         }
 
-        std::vector<uint8_t> imgBytes;
-        bool ok = fetchCoverOnline(req, imgBytes);
+        const auto cachePath = getCachedCoverPath(req.artist, req.title);
+        bool fileUpdated = false;
+        const bool ok = fetchCoverOnline(req, cachePath, fileUpdated);
 
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             m_inFlight.erase(req.widePath);
-            if (ok && !imgBytes.empty()) {
-                m_completed.push_back({req.widePath, std::move(imgBytes)});
+            if (ok) {
+                m_completed.push_back({std::move(req.widePath), cachePath.wstring(), req.forceRefresh, fileUpdated});
             }
         }
 
@@ -375,22 +410,11 @@ void CoverFetcher::workerLoop() {
     }
 }
 
-bool CoverFetcher::fetchCoverOnline(const RequestItem& req, std::vector<uint8_t>& outImage) {
-    fs::path cachePath = getCachedCoverPath(req.artist, req.title);
-    std::error_code ec;
-
-    if (!req.forceRefresh && fs::exists(cachePath, ec)) {
-        std::ifstream f(cachePath, std::ios::binary | std::ios::ate);
-        if (f.is_open()) {
-            auto sz = f.tellg();
-            if (sz > 500 && sz < 20 * 1024 * 1024) {
-                f.seekg(0, std::ios::beg);
-                outImage.resize(static_cast<size_t>(sz));
-                if (f.read(reinterpret_cast<char*>(outImage.data()), sz)) {
-                    return true;
-                }
-            }
-        }
+bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cachePath, bool& fileUpdated) {
+    if (!req.forceRefresh) {
+        std::error_code error;
+        const auto size = fs::file_size(cachePath, error);
+        if (!error && size > 500 && size < 20 * 1024 * 1024) return true;
     }
 
     std::string cleanArtist = cleanTrackQuery(req.artist);
@@ -405,30 +429,17 @@ bool CoverFetcher::fetchCoverOnline(const RequestItem& req, std::vector<uint8_t>
 
     std::string artworkUrl;
 
-    // 1. Поиск через iTunes Search API (высокое качество до 1000x1000 / 600x600)
-    if (searchItunes(query, artworkUrl)) {
-        if (downloadBinaryFromUrl(artworkUrl, outImage)) {
-            // Сохраняем в кэш
-            std::ofstream out(cachePath, std::ios::binary);
-            if (out.is_open()) {
-                out.write(reinterpret_cast<const char*>(outImage.data()), outImage.size());
-            }
-            return true;
-        }
-    }
-
-    // 2. Запасной поиск через Deezer API
-    if (searchDeezer(query, artworkUrl)) {
-        if (downloadBinaryFromUrl(artworkUrl, outImage)) {
-            std::ofstream out(cachePath, std::ios::binary);
-            if (out.is_open()) {
-                out.write(reinterpret_cast<const char*>(outImage.data()), outImage.size());
-            }
-            return true;
-        }
-    }
-
-    return false;
+    const auto cacheImage = [&] {
+        std::vector<uint8_t> data;
+        if (!downloadBinaryFromUrl(artworkUrl, data) || data.empty()) return false;
+        std::ofstream out(cachePath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+        fileUpdated = static_cast<bool>(out);
+        return fileUpdated;
+    };
+    return (searchItunes(query, artworkUrl) && cacheImage()) ||
+           (searchDeezer(query, artworkUrl) && cacheImage());
 }
 
 bool CoverFetcher::searchItunes(const std::string& query, std::string& outArtworkUrl) {

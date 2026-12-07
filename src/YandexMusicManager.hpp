@@ -11,8 +11,13 @@ struct YmTrack {
     std::string artist;
     std::string album;
     int duration = 0;
-    std::string coverUrl;
-    std::string thumbPath;
+    std::wstring thumbnailKey;
+};
+
+struct YmSearchResult {
+    std::vector<YmTrack> tracks;
+    std::string error;
+    bool pending = false;
 };
 
 struct YmCompletedDownload {
@@ -23,6 +28,7 @@ struct YmCompletedDownload {
     std::string artist;
     std::string album;
     int duration = 0;
+    std::string error;
 };
 
 class YandexMusicManager {
@@ -42,9 +48,10 @@ public:
 
     // Онлайн-поиск
     void searchAsync(const std::string& query);
-    bool isSearching() const;
-    std::vector<YmTrack> getSearchResults();
+    std::shared_ptr<const YmSearchResult> getSearchResult();
     void clearSearchResults();
+    std::wstring fetchThumbnailPath(const std::wstring& trackId);
+    std::string fetchDownloadedLyrics(const std::wstring& path);
 
     // Скачивание трека
     void downloadTrackAsync(const YmTrack& track);

@@ -362,6 +362,11 @@ void SmtcManager::postAction(MediaAction action) {
     }
 }
 
+bool SmtcManager::hasPendingAction() {
+    std::lock_guard<std::mutex> lock(m_actionMutex);
+    return !m_actionQueue.empty();
+}
+
 MediaAction SmtcManager::pollAction() {
     std::lock_guard<std::mutex> lock(m_actionMutex);
     if (m_actionQueue.empty()) return MediaAction::None;

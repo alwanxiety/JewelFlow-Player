@@ -29,6 +29,7 @@ public:
     void updatePlaybackState(bool isPlaying);
 
     void postAction(MediaAction action);
+    bool hasPendingAction();
     MediaAction pollAction();
 
     LRESULT handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, bool& handled);

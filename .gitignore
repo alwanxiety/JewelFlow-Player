@@ -29,6 +29,7 @@ lyrics_cache/
 scratch/
 playlist.txt
 settings.cfg
+library-index.sqlite*
 jewelflow.log
 *.log
 

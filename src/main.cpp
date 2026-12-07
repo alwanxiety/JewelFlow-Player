@@ -25,9 +25,11 @@
 #include <vector>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <array>
 #include <random>
 #include <iomanip>
 #include <sstream>
@@ -35,14 +37,22 @@
 #include <cstdio>
 #include <cstdint>
 #include <cfloat>
+#include <functional>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include <future>
 #include <stdexcept>
+#include <utility>
 
 #include "AudioEngine.hpp"
+#include "Animation.hpp"
 #include "Metadata.hpp"
+#include "LibraryLoader.hpp"
 #include "LyricsFetcher.hpp"
+#include "LyricsLayout.hpp"
 #include "CoverFetcher.hpp"
+#include "CoverTextureCache.hpp"
 #include "Renderer.hpp"
 #include "SmtcManager.hpp"
 #include "YandexMusicManager.hpp"
@@ -59,6 +69,7 @@ static bool g_showHotkeysDialog = false;
 static bool g_showYmAuthModal = false;
 static char g_ymTokenInput[4096] = {0};
 static std::string g_ymLastSearchQuery;
+static std::string g_ymSubmittedQuery;
 static double g_ymLastSearchTypingTime = 0.0;
 
 // ------------------ РЕДАКТОР ТРЕКА (ОБЛОЖКА / ТЕКСТ) ------------------
@@ -89,7 +100,7 @@ static std::string g_editorFetchedDisplay;
 static bool g_editorLyricsApplyPending = false;
 static int g_editorLyricsApplyIndex = -1;
 static std::wstring g_editorLyricsApplyTrackPath;
-static std::string g_editorLyricsApplyText;
+static bool g_editorLyricsApplyHasText = false;
 // Плавное появление/исчезновение окна редактора.
 static float g_editorAnim = 0.0f;
 static bool g_editorClosing = false;
@@ -99,10 +110,13 @@ static bool g_editorResumePending = false;
 static int g_editorResumeTrack = -1;
 static float g_editorResumePos = 0.0f;
 static bool g_editorResumePaused = false;
+static std::wstring g_editorWritePath;
+static std::function<void()> g_editorWriteJob;
 
 static constexpr float kSpacing = 0.21f;
 static constexpr float kShelfStartX = -1.20f;
-static constexpr size_t kMaxCachedTextures = 48;
+static constexpr size_t kMaxCachedBadges = 48;
+static constexpr int kMaxBadgeUploadsPerFrame = 4;
 
 static std::vector<TrackData> g_playlist;
 static std::vector<float> g_hoverWeights;
@@ -111,7 +125,14 @@ static std::vector<int> g_activeHover;
 static int g_lastHoverIndex = -1;
 static std::vector<int> g_visibleIndices;
 static std::deque<std::wstring> g_pendingLoadQueue;
-// LRU-порядок индексов треков, для которых уже созданы GL-текстуры.
+static std::unordered_map<std::wstring, int> g_trackPaths; // -1 while metadata is loading.
+static std::unordered_map<std::string, int> g_yandexTrackIndices;
+static std::unordered_map<std::wstring, YmCompletedDownload> g_waitingDownloads;
+static LibraryLoader g_libraryLoader;
+static PlaylistWriter g_playlistWriter;
+static double g_playlistSaveAt = 0.0;
+static CoverTextureCache g_coverTextures;
+// Очередь индексов треков с текстурой подписи.
 static std::deque<int> g_texOrder;
 // Параллельно g_playlist: 1 = текстуры трека уже учтены в g_texOrder.
 static std::vector<uint8_t> g_texTracked;
@@ -119,15 +140,27 @@ static std::vector<uint8_t> g_texTracked;
 static std::vector<uint32_t> g_keepStamp;
 static uint32_t g_keepGen = 0;
 static int g_pendingRestoreTrack = -1;
+static std::wstring g_pendingRestorePath;
+static bool g_hasSavedTrackPath = false;
 static bool g_searchDirty = true;
 
 static int g_selectedTrack = -1;
 static int g_activePlayingTrack = -1;
+struct PendingPlayback {
+    std::wstring path;
+    bool paused = false;
+    bool crossfade = true;
+    bool stopOnFailure = false;
+    float seekSeconds = 0.0f;
+    bool inspect = false;
+};
+static PendingPlayback g_pendingPlayback;
 static float g_shelfScroll = 0.0f;
 static float g_targetScroll = 0.0f;
 static bool g_isShuffle = false;
 static char g_searchQuery[256] = {0};
 static std::string g_lastSearchQuery;
+static std::wstring g_localSearchKey;
 
 enum class SearchSource {
     Local,
@@ -135,19 +168,33 @@ enum class SearchSource {
 };
 static SearchSource g_searchSource = SearchSource::Local;
 static SearchSource g_lastSearchSource = SearchSource::Local;
-static std::unordered_map<std::string, GLuint> s_ymThumbTextures;
+static CoverTextureCache g_yandexThumbnails([](const std::wstring& key) {
+    const auto path = key.starts_with(L"ym:") ? YandexMusicManager::instance().fetchThumbnailPath(key.substr(3)) : key;
+    return path.empty() ? PreparedCover{} : MetadataParser::prepareCoverFromFile(path, false, 128);
+}, 8 * 1024 * 1024);
+
+static void resetYandexSearch() {
+    g_ymLastSearchQuery.clear();
+    g_ymSubmittedQuery.clear();
+    YandexMusicManager::instance().clearSearchResults();
+}
+
+static void submitYandexSearch() {
+    g_ymLastSearchQuery = g_searchQuery;
+    g_ymSubmittedQuery = g_searchQuery;
+    YandexMusicManager::instance().searchAsync(g_ymSubmittedQuery);
+}
 
 // Состояние 3D-разворота бокса задней стороной (режим Lyrics / Караоке)
 static bool g_lyricsInspectMode = false;
 static bool g_inspectShowFront = false;
 static float g_inspectProgress = 0.0f;
 static float g_inspectFrontFlip = 0.0f;
-static float g_karaokeScrollY = 0.0f;
-static int g_lastLyricsTrackIdx = -1;
 static double g_lastScrollTime = 0.0;
 static AAMode g_savedAAMode = AAMode::MSAA;
 static bool g_savedReflections = true;
 static bool g_savedParallax = false;
+static bool g_lightTheme = false;
 static bool g_boldInterfaceFont = false;
 static int g_monitorRefreshRate = 60;
 
@@ -155,8 +202,8 @@ static int g_monitorRefreshRate = 60;
 static bool g_showDebugOverlay = false;
 static bool g_debugOverlayFirstOpen = true;
 
-// 1. Аппаратный замер GPU через кольцевой буфер GL_TIME_ELAPSED (0% CPU оверхед, совпадает с Диспетчером задач 3D)
-static constexpr int kGpuQueryCount = 4;
+// Read completed GPU timers without waiting on an in-flight frame.
+static constexpr int kGpuQueryCount = 8;
 static GLuint g_gpuQueries[kGpuQueryCount] = {0};
 static bool g_gpuQueryInFlight[kGpuQueryCount] = {false};
 static int g_gpuQueryWriteIdx = 0;
@@ -176,6 +223,34 @@ static float g_telemetryFrameMs = 0.0f;
 static float g_telemetryCpuPercent = 0.0f;
 static float g_telemetryGpuPercent = 0.0f;
 static float g_telemetryRamMb = 0.0f;
+
+struct TimingSamples {
+    std::array<float, 240> values{};
+    size_t next = 0;
+    size_t count = 0;
+    float p95 = 0.0f;
+    float p99 = 0.0f;
+
+    void add(float milliseconds) {
+        values[next] = milliseconds;
+        next = (next + 1) % values.size();
+        count = std::min(count + 1, values.size());
+    }
+
+    void update() {
+        if (count == 0) return;
+        auto sorted = values;
+        std::sort(sorted.begin(), sorted.begin() + count);
+        p95 = sorted[(count * 95 + 99) / 100 - 1];
+        p99 = sorted[(count * 99 + 99) / 100 - 1];
+    }
+
+    void reset() { next = count = 0; p95 = p99 = 0.0f; }
+};
+
+static TimingSamples g_frameIntervals;
+static TimingSamples g_cpuTimings;
+static TimingSamples g_gpuTimings;
 
 static inline uint64_t fileTimeToUint64(const FILETIME& ft) {
     ULARGE_INTEGER u;
@@ -282,7 +357,6 @@ struct RouletteState {
 static int g_contextMenuTrack = -1;
 static bool g_showSettingsWindow = false;
 static float g_settingsAnimProgress = 0.0f;
-static float g_settingsGearRotation = 0.0f;
 static WNDPROC g_origWndProc = nullptr;
 
 static std::mt19937& getRng() {
@@ -353,21 +427,27 @@ static fs::path getSavedSettingsPath() {
     return getExeDir() / L"settings.cfg";
 }
 
+static std::string g_notice;
+static double g_noticeUntil = 0.0;
+
+static void showNotice(std::string message) {
+    g_notice = std::move(message);
+    g_noticeUntil = glfwGetTime() + 5.0;
+}
+
 static void savePlaylistToDisk() {
-    std::ofstream out(getSavedPlaylistPath(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return;
+    std::vector<std::wstring> paths;
+    paths.reserve(g_playlist.size() + g_pendingLoadQueue.size());
     for (const auto& t : g_playlist) {
-        std::string utf8Line = MetadataParser::wideToUtf8(t.widePath);
-        if (!utf8Line.empty()) {
-            out << utf8Line << "\n";
-        }
+        paths.push_back(t.widePath);
     }
     for (const auto& wp : g_pendingLoadQueue) {
-        std::string utf8Line = MetadataParser::wideToUtf8(wp);
-        if (!utf8Line.empty()) {
-            out << utf8Line << "\n";
-        }
+        const auto known = g_trackPaths.find(wp);
+        if (known == g_trackPaths.end() || known->second >= 0) continue;
+        paths.push_back(wp);
     }
+    g_playlistWriter.save(getSavedPlaylistPath(), std::move(paths));
+    g_playlistSaveAt = 0.0;
 }
 
 static void saveSettingsToDisk(const AudioEngine& audio) {
@@ -377,11 +457,15 @@ static void saveSettingsToDisk(const AudioEngine& audio) {
     out << "shuffle=" << (g_isShuffle ? 1 : 0) << "\n";
     out << "loop=" << static_cast<int>(audio.getLoopMode()) << "\n";
     out << "lastTrack=" << g_activePlayingTrack << "\n";
+    const std::wstring& lastPath = g_activePlayingTrack >= 0
+        ? g_playlist[g_activePlayingTrack].widePath : g_pendingRestorePath;
+    out << "lastTrackPath=" << MetadataParser::wideToUtf8(lastPath) << "\n";
     out << "aa=" << static_cast<int>(g_savedAAMode) << "\n";
     out << "debug=" << (g_showDebugOverlay ? 1 : 0) << "\n";
     out << "reflections=" << (g_savedReflections ? 1 : 0) << "\n";
     out << "boldFont=" << (g_boldInterfaceFont ? 1 : 0) << "\n";
     out << "parallax=" << (g_savedParallax ? 1 : 0) << "\n";
+    out << "lightTheme=" << (g_lightTheme ? 1 : 0) << "\n";
     out << "crossfade=" << (audio.isCrossfadeEnabled() ? 1 : 0) << "\n";
     out << "audioEnhance=" << (audio.isAudioEnhanceEnabled() ? 1 : 0) << "\n";
 }
@@ -391,6 +475,7 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
     if (!in.is_open()) return;
     std::string line;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         auto eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string key = line.substr(0, eq);
@@ -403,6 +488,9 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
                 audio.setLoopMode(static_cast<LoopMode>(lm));
             } else if (key == "lastTrack") {
                 g_pendingRestoreTrack = std::stoi(val);
+            } else if (key == "lastTrackPath") {
+                g_pendingRestorePath = MetadataParser::utf8ToWide(val);
+                g_hasSavedTrackPath = true;
             } else if (key == "aa") {
                 int aa = std::clamp(std::stoi(val), 0, 2);
                 g_savedAAMode = static_cast<AAMode>(aa);
@@ -414,6 +502,8 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
                 g_boldInterfaceFont = (std::stoi(val) != 0);
             } else if (key == "parallax") {
                 g_savedParallax = (std::stoi(val) != 0);
+            } else if (key == "lightTheme") {
+                g_lightTheme = (val == "1");
             } else if (key == "crossfade") {
                 audio.setCrossfadeEnabled(std::stoi(val) != 0);
             } else if (key == "audioEnhance" || key == "crystalizer" || key == "limiter") {
@@ -428,108 +518,207 @@ static void triggerAutoLyricsForTrack(int trackIdx, const AudioEngine& audio) {
     if (trackIdx < 0 || trackIdx >= static_cast<int>(g_playlist.size())) return;
     const auto& tr = g_playlist[trackIdx];
     int durSec = (trackIdx == g_activePlayingTrack) ? static_cast<int>(std::round(audio.getDuration())) : 0;
-    g_lyricsFetcher.requestLyrics(tr.widePath, tr.title, tr.artist, durSec, tr.embeddedLyrics);
-    if (g_lastLyricsTrackIdx != trackIdx) {
-        g_lastLyricsTrackIdx = trackIdx;
-        g_karaokeScrollY = 0.0f;
-    }
+    g_lyricsFetcher.requestLyrics(tr.widePath, tr.title, tr.artist, durSec, tr.hasEmbeddedLyrics);
 }
 
-static void playTrackAndFetchLyrics(int trackIdx, AudioEngine& audio, float& discFlightProgress, bool startPaused = false, bool useCrossfade = true, float customFadeDuration = -1.0f) {
-    if (trackIdx < 0 || trackIdx >= static_cast<int>(g_playlist.size())) return;
-    g_activePlayingTrack = trackIdx;
-    g_selectedTrack = trackIdx;
-
-    discFlightProgress = startPaused ? 1.0f : 0.0f;
-    const auto& tr = g_playlist[trackIdx];
-    AppLog("[main] playTrackAndFetchLyrics: idx=" + std::to_string(trackIdx) + " ('" + tr.title + "' by '" + tr.artist + "') path=" + MetadataParser::wideToUtf8(tr.widePath));
-    bool played = audio.playFile(tr.widePath, startPaused, useCrossfade, customFadeDuration);
-    AppLog("[main] audio.playFile returned: " + std::string(played ? "SUCCESS" : "FAILED"));
-    triggerAutoLyricsForTrack(trackIdx, audio);
-
-    SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
-    SmtcManager::instance().updatePlaybackState(!startPaused);
-}
-
-static bool isSupportedAudioExt(const fs::path& p) {
-    std::wstring ext = p.extension().wstring();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-    return (ext == L".mp3" || ext == L".flac" || ext == L".wav" || ext == L".ogg" || ext == L".m4a");
-}
-
-static bool isTrackAlreadyKnown(const std::wstring& path) {
-    for (const auto& t : g_playlist) {
-        if (t.widePath == path) return true;
-    }
-    for (const auto& q : g_pendingLoadQueue) {
-        if (q == path) return true;
-    }
-    return false;
-}
-
-static bool addTrackImmediate(const std::wstring& path) {
-    std::error_code ec;
-    if (!fs::exists(path, ec)) return false;
-    for (const auto& t : g_playlist) {
-        if (t.widePath == path) return false;
-    }
-    g_playlist.push_back(MetadataParser::parse(path, static_cast<int>(g_playlist.size())));
-    if (!g_playlist.back().hasRealCover) {
-        g_coverFetcher.requestCover(g_playlist.back().widePath, g_playlist.back().artist, g_playlist.back().title, g_playlist.back().album);
-    }
-    g_hoverWeights.push_back(0.0f);
-    g_texTracked.push_back(0);
-
-    g_searchDirty = true;
+static bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused = false,
+                                 bool useCrossfade = true, float seekSeconds = 0.0f, bool stopOnFailure = false) {
+    if (trackIdx < 0 || trackIdx >= static_cast<int>(g_playlist.size())) return false;
+    const auto& path = g_playlist[trackIdx].widePath;
+    if (path == g_editorWritePath) return false;
+    if (!audio.requestFile(path)) return false;
+    g_pendingPlayback = {path, startPaused, useCrossfade, stopOnFailure, seekSeconds};
+    if (g_pendingRestorePath != path) g_pendingRestorePath.clear();
     return true;
 }
 
-// ------------------ ЛЕНИВЫЙ КЭШ GL-ТЕКСТУР (LRU) ------------------
-// Парсинг метаданных больше не загружает обложки в VRAM: текстуры создаются
-// только для видимых на полке кейсов и вытесняются по LRU. Это убирает
-// линейный рост видеопамяти от размера медиатеки.
-static void ensureTrackTextures(int idx) {
-    if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return;
-    auto& tr = g_playlist[idx];
+static void stopPlayback(AudioEngine& audio, bool keepDuration = false) {
+    g_pendingPlayback = {};
+    audio.stop(keepDuration);
+}
 
-    if (tr.coverTex == 0) {
-        if (!tr.coverImagePath.empty()) {
-            glm::vec3 acc = tr.accentColor;
-            tr.coverTex = MetadataParser::uploadTextureFromFile(tr.coverImagePath, &acc);
-            if (tr.coverTex != 0) {
-                tr.accentColor = acc;
-            }
-        }
-        if (tr.coverTex == 0) {
-            tr.coverTex = MetadataParser::createFallbackCoverTexture(tr.accentColor);
-        }
-    }
-
-    if (tr.badgeTex == 0) {
-        tr.badgeTex = MetadataParser::createCoverBottomBadgeGDI(
-            MetadataParser::utf8ToWide(tr.artist),
-            MetadataParser::utf8ToWide(tr.title),
-            tr.accentColor);
-    }
-
-    // Учёт в LRU — только при первом появлении текстур, а не каждый кадр.
-    if (idx >= static_cast<int>(g_texTracked.size())) {
-        g_texTracked.resize(idx + 1, 0);
-    }
-    if (!g_texTracked[idx] && (tr.coverTex != 0 || tr.badgeTex != 0)) {
-        g_texTracked[idx] = 1;
-
-        auto it = std::find(g_texOrder.begin(), g_texOrder.end(), idx);
-        if (it != g_texOrder.end()) g_texOrder.erase(it);
-        g_texOrder.push_back(idx);
+static void togglePlayback(AudioEngine& audio, int fallbackTrack) {
+    if (!g_pendingPlayback.path.empty()) {
+        g_pendingPlayback.paused = !g_pendingPlayback.paused;
+        if (g_pendingPlayback.paused) audio.pause();
+    } else if (audio.isLoaded()) {
+        audio.togglePlayPause();
+    } else {
+        requestTrackPlayback(g_activePlayingTrack >= 0 ? g_activePlayingTrack : fallbackTrack, audio,
+                             false, false);
     }
 }
 
-static void trimTextureCache() {
-    if (g_texOrder.size() <= kMaxCachedTextures) return;
+static bool applyPendingPlayback(AudioEngine& audio, float& discFlightProgress) {
+    if (g_pendingPlayback.path.empty()) return false;
+    const auto known = g_trackPaths.find(g_pendingPlayback.path);
+    if (known == g_trackPaths.end() || known->second < 0) {
+        audio.cancelPendingFile();
+        g_pendingPlayback = {};
+        return false;
+    }
+    const auto result = audio.finishFile(g_pendingPlayback.paused, g_pendingPlayback.crossfade);
+    if (result == TrackLoad::Pending) return false;
+    const auto request = std::exchange(g_pendingPlayback, PendingPlayback{});
+    const int trackIdx = known->second;
+    const auto& tr = g_playlist[trackIdx];
+    g_pendingRestorePath.clear();
+    if (result == TrackLoad::Failed) {
+        if (request.stopOnFailure) stopPlayback(audio, true);
+        showNotice("Не удалось открыть трек: " + tr.title);
+        return true;
+    }
+
+    g_activePlayingTrack = trackIdx;
+    g_selectedTrack = trackIdx;
+    if (request.inspect) {
+        g_lyricsInspectMode = true;
+        g_inspectShowFront = false;
+    }
+    discFlightProgress = request.paused ? 1.0f : 0.0f;
+    if (request.seekSeconds > 0.05f && audio.getDuration() > 0.01f) {
+        audio.seekTo(std::clamp(request.seekSeconds / audio.getDuration(), 0.0f, 0.999f));
+    }
+    triggerAutoLyricsForTrack(trackIdx, audio);
+
+    SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
+    SmtcManager::instance().updatePlaybackState(!request.paused);
+    return true;
+}
+
+static std::wstring normalizedTrackPath(const std::wstring& path) {
+    return fs::path(path).lexically_normal().make_preferred().wstring();
+}
+
+static void indexTrack(const TrackData& track, int index) {
+    g_trackPaths[track.widePath] = index;
+    const auto slash = track.widePath.find_last_of(L"/\\");
+    std::wstring_view filename(track.widePath);
+    if (slash != std::wstring::npos) filename.remove_prefix(slash + 1);
+    const auto dot = filename.rfind(L'.');
+    if (filename.starts_with(L"ym_") && dot != std::wstring_view::npos && dot > 3) {
+        g_yandexTrackIndices.try_emplace(MetadataParser::wideToUtf8(std::wstring(filename.substr(3, dot - 3))), index);
+    }
+}
+
+static void reindexPlaylist() {
+    g_yandexTrackIndices.clear();
+    for (size_t i = 0; i < g_playlist.size(); ++i) indexTrack(g_playlist[i], static_cast<int>(i));
+}
+
+static void appendTrack(TrackData track) {
+    const int index = static_cast<int>(g_playlist.size());
+    indexTrack(track, index);
+    if (!track.hasRealCover) {
+        track.accentColor = MetadataParser::fallbackAccent(index);
+        g_coverFetcher.requestCover(track.widePath, track.artist, track.title, track.album);
+    }
+    if (!g_searchDirty && (g_lastSearchSource == SearchSource::Yandex ||
+                          track.searchKeyLower.find(g_localSearchKey) != std::wstring::npos)) {
+        g_visibleIndices.push_back(index);
+    }
+    g_playlist.push_back(std::move(track));
+    g_hoverWeights.push_back(0.0f);
+    g_texTracked.push_back(0);
+}
+
+static void invalidateTrackBadge(int idx) {
+    auto& tr = g_playlist[idx];
+    if (tr.badgeTex) {
+        glDeleteTextures(1, &tr.badgeTex);
+        tr.badgeTex = 0;
+    }
+    if (!g_texTracked[idx]) return;
+    g_texTracked[idx] = 0;
+    g_texOrder.erase(std::remove(g_texOrder.begin(), g_texOrder.end(), idx), g_texOrder.end());
+}
+
+static void updateTrackAccent(int idx) {
+    auto& tr = g_playlist[idx];
+    if (!tr.coverImagePath.empty()) {
+        const auto accent = g_coverTextures.accentFor(tr.coverImagePath);
+        if (accent && *accent != tr.accentColor) {
+            tr.accentColor = *accent;
+        }
+    }
+}
+
+class BadgeRasterWorker {
+public:
+    struct Job {
+        int index;
+        std::wstring path;
+        std::string artist;
+        std::string title;
+        PreparedCover mask;
+    };
+
+    bool update(const std::vector<int>& wanted) {
+        std::vector<Job> completed;
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_busy) return true;
+            completed.swap(m_completed);
+        }
+        for (auto& job : completed) {
+            if (std::find(wanted.begin(), wanted.end(), job.index) == wanted.end()) continue;
+            auto& track = g_playlist[job.index];
+            if (track.badgeTex || track.widePath != job.path ||
+                track.artist != job.artist || track.title != job.title) continue;
+            track.badgeTex = MetadataParser::uploadCoverBadge(job.mask);
+            if (!track.badgeTex) continue;
+            g_texTracked[job.index] = 1;
+            g_texOrder.push_back(job.index);
+        }
+        std::vector<Job> batch;
+        for (int index : wanted) {
+            const auto& track = g_playlist[index];
+            if (track.badgeTex) continue;
+            batch.push_back({index, track.widePath, track.artist, track.title, {}});
+            if (batch.size() == kMaxBadgeUploadsPerFrame) break;
+        }
+        if (batch.empty()) return false;
+        {
+            std::lock_guard lock(m_mutex);
+            m_jobs = std::move(batch);
+            m_busy = true;
+        }
+        m_ready.notify_one();
+        return true;
+    }
+
+private:
+    void run(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            std::vector<Job> batch;
+            {
+                std::unique_lock lock(m_mutex);
+                if (!m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) return;
+                batch.swap(m_jobs);
+            }
+            for (auto& job : batch) {
+                job.mask = MetadataParser::rasterizeCoverBadge(
+                    MetadataParser::utf8ToWide(job.artist), MetadataParser::utf8ToWide(job.title));
+            }
+            std::lock_guard lock(m_mutex);
+            m_completed = std::move(batch);
+            m_busy = false;
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable_any m_ready;
+    std::vector<Job> m_jobs;
+    std::vector<Job> m_completed;
+    bool m_busy = false;
+    std::jthread m_worker{[this](std::stop_token stop) { run(stop); }};
+};
+
+static void trimBadgeCache() {
+    if (g_texOrder.size() <= kMaxCachedBadges) return;
 
     for (auto it = g_texOrder.begin();
-         it != g_texOrder.end() && g_texOrder.size() > kMaxCachedTextures; ) {
+         it != g_texOrder.end() && g_texOrder.size() > kMaxCachedBadges; ) {
         const int idx = *it;
         const bool keep = (idx >= 0 && idx < static_cast<int>(g_keepStamp.size()) &&
                            g_keepStamp[idx] == g_keepGen);
@@ -544,10 +733,6 @@ static void trimTextureCache() {
         if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) continue;
 
         auto& tr = g_playlist[idx];
-        if (tr.coverTex) {
-            glDeleteTextures(1, &tr.coverTex);
-            tr.coverTex = 0;
-        }
         if (tr.badgeTex) {
             glDeleteTextures(1, &tr.badgeTex);
             tr.badgeTex = 0;
@@ -556,9 +741,8 @@ static void trimTextureCache() {
     }
 }
 
-// Гарантирует текстуры для всех кейсов, которые Renderer нарисует в этом кадре
-// (тот же frustum culling + запас в 2 слота), плюс активный/выбранный/рулетка.
-static void ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rouletteIdx) {
+// Запрашивает обложки на один кадр вперёд. Активные боксы обслуживаются первыми.
+static bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rouletteIdx) {
     ++g_keepGen;
     if (g_keepGen == 0) {
         std::fill(g_keepStamp.begin(), g_keepStamp.end(), 0u);
@@ -568,12 +752,22 @@ static void ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, 
         g_keepStamp.resize(g_playlist.size(), 0u);
     }
 
+    static std::vector<int> wantedTracks;
+    static std::vector<std::wstring_view> wantedPaths;
+    wantedTracks.clear();
+    wantedPaths.clear();
     auto touch = [&](int idx) {
         if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return;
         if (g_keepStamp[idx] == g_keepGen) return;
         g_keepStamp[idx] = g_keepGen;
-        ensureTrackTextures(idx);
+        wantedTracks.push_back(idx);
+        wantedPaths.push_back(g_playlist[idx].coverImagePath);
     };
+
+    touch(activeIdx);
+    touch(selectedIdx);
+    touch(rouletteIdx);
+    if (activeIdx < 0) touch(0);
 
     if (!g_visibleIndices.empty() && w > 0 && h > 0) {
         const float aspect = static_cast<float>(w) / static_cast<float>(h);
@@ -591,47 +785,35 @@ static void ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, 
         }
     }
 
-    touch(activeIdx);
-    touch(selectedIdx);
-    touch(rouletteIdx);
-    // Обложка в нижнем док-баре, когда ещё ничего не играет
-    if (g_activePlayingTrack < 0 && !g_playlist.empty()) touch(0);
-
-    trimTextureCache();
+    if (g_showTrackEditor && !g_editorCoverPath.empty()) {
+        wantedPaths.insert(wantedPaths.begin(), g_editorCoverPath);
+    }
+    g_coverTextures.update(wantedPaths);
+    if (g_showTrackEditor) {
+        g_editorCoverTex = g_coverTextures.textureFor(std::wstring_view(g_editorCoverPath));
+        const auto [width, height] = g_coverTextures.sourceSize(g_editorCoverPath);
+        g_editorCoverW = width;
+        g_editorCoverH = height;
+    }
+    for (const int idx : wantedTracks) updateTrackAccent(idx);
+    static BadgeRasterWorker badgeWorker;
+    const bool badgesPending = badgeWorker.update(wantedTracks);
+    trimBadgeCache();
+    return g_coverTextures.hasPendingWork() || badgesPending;
 }
 
 // Пришла новая обложка из сети: обновляем только метаданные и путь к файлу.
 // Сама текстура будет загружена лениво, когда трек попадёт в видимую область.
 static void applyFetchedCover(const CoverResult& item, double now, double& lastActiveTime) {
+    if (item.fileUpdated) g_coverTextures.invalidate(item.cachePath);
     for (size_t i = 0; i < g_playlist.size(); ++i) {
         auto& tr = g_playlist[i];
-        if (tr.widePath != item.widePath || tr.hasRealCover) continue;
+        if (tr.widePath != item.widePath || (tr.hasRealCover && !item.forceRefresh)) continue;
 
         const int idx = static_cast<int>(i);
-        glm::vec3 acc = tr.accentColor;
-        MetadataParser::computeAccentFromMemory(item.imageData.data(),
-                                                static_cast<int>(item.imageData.size()),
-                                                &acc);
-        tr.accentColor = acc;
         tr.hasRealCover = true;
-        tr.coverImagePath = CoverFetcher::getCachedCoverPath(tr.artist, tr.title).wstring();
+        tr.coverImagePath = item.cachePath;
 
-
-        // Перед выгрузкой убираем запись из LRU, чтобы ensureTrackTextures()
-        // добавил трек заново уже с реальной обложкой.
-        g_texOrder.erase(std::remove(g_texOrder.begin(), g_texOrder.end(), idx), g_texOrder.end());
-        if (idx >= 0 && idx < static_cast<int>(g_texTracked.size())) {
-            g_texTracked[idx] = 0;
-        }
-
-        if (tr.coverTex) {
-            glDeleteTextures(1, &tr.coverTex);
-            tr.coverTex = 0;
-        }
-        if (tr.badgeTex) {
-            glDeleteTextures(1, &tr.badgeTex);
-            tr.badgeTex = 0;
-        }
 
         if (g_activePlayingTrack == idx) {
             SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
@@ -651,10 +833,7 @@ static void setEditorStatusLocked(const std::string& text, bool ok) {
 }
 
 static void clearEditorCoverPreview() {
-    if (g_editorCoverTex) {
-        glDeleteTextures(1, &g_editorCoverTex);
-        g_editorCoverTex = 0;
-    }
+    g_editorCoverTex = 0;
     g_editorCoverPath.clear();
     g_editorCoverW = 0;
     g_editorCoverH = 0;
@@ -664,14 +843,7 @@ static void loadEditorCoverPreview(const std::wstring& path) {
     clearEditorCoverPreview();
     std::error_code ec;
     if (path.empty() || !fs::exists(path, ec)) return;
-    int imgW = 0, imgH = 0;
-    MetadataParser::getImageDimensions(path, &imgW, &imgH);
-    GLuint tex = MetadataParser::uploadTextureFromFile(path, nullptr);
-    if (tex == 0) return;
     g_editorCoverPath = path;
-    g_editorCoverTex = tex;
-    g_editorCoverW = imgW;
-    g_editorCoverH = imgH;
 }
 
 static std::wstring chooseEditorImageFile(HWND hwnd) {
@@ -688,6 +860,11 @@ static std::wstring chooseEditorImageFile(HWND hwnd) {
     return L"";
 }
 
+static std::wstring g_editorLyricsToRead;
+static std::future<std::string> g_editorEmbeddedRead;
+static uint64_t g_editorReadGeneration = 0;
+static uint64_t g_editorReadingGeneration = 0;
+
 static void openTrackEditor(int idx) {
     if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return;
     g_trackEditorIndex = idx;
@@ -695,11 +872,13 @@ static void openTrackEditor(int idx) {
 
     const auto& tr = g_playlist[idx];
     std::string current;
-    LyricsResult cached = g_lyricsFetcher.getLyrics(tr.widePath);
-    if (cached.status == LyricsStatus::FoundSynced || cached.status == LyricsStatus::FoundPlain) {
-        current = cached.plainText;
-    } else if (!tr.embeddedLyrics.empty()) {
-        current = tr.embeddedLyrics;
+    ++g_editorReadGeneration;
+    g_editorLyricsToRead.clear();
+    const auto cached = g_lyricsFetcher.getLyrics(tr.widePath);
+    if (cached->status == LyricsStatus::FoundSynced || cached->status == LyricsStatus::FoundPlain) {
+        current = cached->plainText;
+    } else if (tr.hasEmbeddedLyrics) {
+        g_editorLyricsToRead = tr.widePath;
     }
     if (current.empty()) {
         g_editorLyrics[0] = '\0';
@@ -784,12 +963,18 @@ static void startEditorUrlFetch(const std::string& url, int trackIdx) {
 }
 
 static void stopPlaybackForEditorTagging(int trackIdx, AudioEngine& audio) {
-    if (trackIdx < 0 || trackIdx != g_activePlayingTrack || !audio.isLoaded()) return;
+    const auto& path = g_playlist[trackIdx].widePath;
+    g_editorWritePath = path;
+    if (g_pendingPlayback.path == path) {
+        g_pendingPlayback = {};
+        audio.cancelPendingFile();
+    }
+    if (trackIdx != g_activePlayingTrack || !audio.isLoaded()) return;
     g_editorResumePending = false;
     g_editorResumeTrack = trackIdx;
     g_editorResumePos = audio.getPlaybackPosition();
     g_editorResumePaused = !audio.isPlaying();
-    audio.stop();
+    stopPlayback(audio);
     g_activePlayingTrack = -1;
     g_selectedTrack = trackIdx;
 }
@@ -801,24 +986,6 @@ static void startEditorCoverEmbed(int trackIdx, AudioEngine& audio) {
         return;
     }
     const auto& tr = g_playlist[trackIdx];
-    std::error_code ec;
-    const fs::path cachePath = CoverFetcher::getCachedCoverPath(tr.artist, tr.title);
-    try {
-        fs::create_directories(cachePath.parent_path(), ec);
-        ec.clear();
-        if (!fs::equivalent(fs::path(g_editorCoverPath), cachePath, ec)) {
-            ec.clear();
-            fs::copy_file(fs::path(g_editorCoverPath), cachePath,
-                          fs::copy_options::overwrite_existing, ec);
-        }
-        ec.clear();
-        if (ec || !fs::exists(cachePath, ec)) {
-            throw std::runtime_error("не удалось скопировать изображение в кэш обложек");
-        }
-    } catch (const std::exception& e) {
-        setEditorStatusLocked(std::string("Не удалось подготовить обложку: ") + e.what(), false);
-        return;
-    }
 
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
@@ -829,18 +996,24 @@ static void startEditorCoverEmbed(int trackIdx, AudioEngine& audio) {
 
     stopPlaybackForEditorTagging(trackIdx, audio);
 
-    const std::wstring coverPath = cachePath.wstring();
+    const std::wstring coverPath = g_editorCoverPath;
     const std::wstring audioPath = tr.widePath;
-    YandexMusicManager::instance().tagLocalFileAsync(
-        tr.widePath, coverPath, L"",
+    g_editorWriteJob = [trackIdx, coverPath, audioPath] {
+        YandexMusicManager::instance().tagLocalFileAsync(
+        audioPath, coverPath, L"",
         [trackIdx, coverPath, audioPath](bool ok, const std::string& message) {
+            std::wstring appliedCover = coverPath;
+            if (ok) {
+                const auto cached = CoverFetcher::cacheEmbeddedCover(coverPath);
+                if (!cached.empty()) appliedCover = cached.wstring();
+            }
             std::lock_guard<std::mutex> lock(g_editorMutex);
             g_editorBusy = false;
             g_editorStatusOk = ok;
             g_editorResumePending = true;
             if (ok) {
                 g_editorCoverApplyPending = true;
-                g_editorCoverApplyPath = coverPath;
+                g_editorCoverApplyPath = std::move(appliedCover);
                 g_editorCoverApplyIndex = trackIdx;
                 g_editorCoverApplyTrackPath = audioPath;
                 g_editorStatus = "Обложка вшита в метаданные";
@@ -848,7 +1021,8 @@ static void startEditorCoverEmbed(int trackIdx, AudioEngine& audio) {
                 g_editorStatus = "Не удалось вшить обложку: " +
                                  (message.empty() ? std::string("нет ответа от моста") : message);
             }
-        });
+            });
+    };
 }
 
 static void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
@@ -902,8 +1076,9 @@ static void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
 
     const std::wstring tempWide = tempPath.wstring();
     const std::wstring audioPath = tr.widePath;
-    YandexMusicManager::instance().tagLocalFileAsync(
-        tr.widePath, L"", tempWide,
+    g_editorWriteJob = [trackIdx, tempWide, audioPath, embedText] {
+        YandexMusicManager::instance().tagLocalFileAsync(
+        audioPath, L"", tempWide,
         [trackIdx, tempWide, audioPath, embedText](bool ok, const std::string& message) {
             std::error_code removeEc;
             fs::remove(fs::path(tempWide), removeEc);
@@ -915,17 +1090,43 @@ static void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
                 g_editorLyricsApplyPending = true;
                 g_editorLyricsApplyIndex = trackIdx;
                 g_editorLyricsApplyTrackPath = audioPath;
-                g_editorLyricsApplyText = embedText;
+                g_editorLyricsApplyHasText = !embedText.empty();
                 g_editorStatus = "Текст вшит в метаданные";
             } else {
                 g_editorStatus = "Не удалось вшить текст: " +
                                  (message.empty() ? std::string("нет ответа от моста") : message);
             }
-        });
+            });
+    };
 }
 
 // Применяет результаты фоновых задач редактора в главном потоке (OpenGL + UI).
-static void processEditorJobs(AudioEngine& audio, float& discFlightProgress) {
+static void processEditorJobs(AudioEngine& audio) {
+    if (g_editorEmbeddedRead.valid() &&
+        g_editorEmbeddedRead.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            const auto text = g_editorEmbeddedRead.get();
+            if (g_showTrackEditor && g_editorReadingGeneration == g_editorReadGeneration &&
+                g_editorLyrics[0] == '\0' && g_editorFetchedDisplay.empty()) {
+                strncpy_s(g_editorLyrics, sizeof(g_editorLyrics), text.c_str(), _TRUNCATE);
+            }
+        } catch (const std::exception&) {
+            // Metadata read failures leave the editable field available.
+        }
+    }
+    if (g_showTrackEditor && !g_editorEmbeddedRead.valid() && !g_editorLyricsToRead.empty()) {
+        g_editorReadingGeneration = g_editorReadGeneration;
+        g_editorEmbeddedRead = std::async(std::launch::async, MetadataParser::readEmbeddedLyrics,
+                                         std::move(g_editorLyricsToRead));
+        g_editorLyricsToRead.clear();
+    }
+    if (g_editorWriteJob && audio.fileLoaderIdle()) {
+        std::exchange(g_editorWriteJob, std::function<void()>{})();
+    }
+    if (!g_editorWritePath.empty()) {
+        std::lock_guard lock(g_editorMutex);
+        if (!g_editorBusy) g_editorWritePath.clear();
+    }
     bool fetchReady = false;
     int fetchTrack = -1;
     std::string fetchedText;
@@ -966,21 +1167,7 @@ static void processEditorJobs(AudioEngine& audio, float& discFlightProgress) {
         auto& tr = g_playlist[coverIdx];
         tr.coverImagePath = coverPath;
         tr.hasRealCover = true;
-        glm::vec3 accent = tr.accentColor;
-        MetadataParser::computeAccentFromFile(coverPath, &accent);
-        tr.accentColor = accent;
-
-        if (tr.coverTex) {
-            glDeleteTextures(1, &tr.coverTex);
-            tr.coverTex = 0;
-        }
-        if (tr.badgeTex) {
-            glDeleteTextures(1, &tr.badgeTex);
-            tr.badgeTex = 0;
-        }
-        g_texOrder.erase(std::remove(g_texOrder.begin(), g_texOrder.end(), coverIdx), g_texOrder.end());
-        if (coverIdx < static_cast<int>(g_texTracked.size())) g_texTracked[coverIdx] = 0;
-        ensureTrackTextures(coverIdx);
+        g_coverTextures.invalidate(coverPath);
 
         if (coverIdx == g_activePlayingTrack) {
             SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
@@ -993,20 +1180,20 @@ static void processEditorJobs(AudioEngine& audio, float& discFlightProgress) {
     bool lyricsReady = false;
     int lyricsIdx = -1;
     std::wstring lyricsAudioPath;
-    std::string lyricsText;
+    bool hasEmbeddedLyrics = false;
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
         if (g_editorLyricsApplyPending) {
             lyricsReady = true;
             lyricsIdx = g_editorLyricsApplyIndex;
             lyricsAudioPath = g_editorLyricsApplyTrackPath;
-            lyricsText = g_editorLyricsApplyText;
+            hasEmbeddedLyrics = g_editorLyricsApplyHasText;
             g_editorLyricsApplyPending = false;
         }
     }
     if (lyricsReady && lyricsIdx >= 0 && lyricsIdx < static_cast<int>(g_playlist.size()) &&
         g_playlist[lyricsIdx].widePath == lyricsAudioPath) {
-        g_playlist[lyricsIdx].embeddedLyrics = lyricsText;
+        g_playlist[lyricsIdx].hasEmbeddedLyrics = hasEmbeddedLyrics;
     }
 
     bool resumePlayback = false;
@@ -1025,60 +1212,108 @@ static void processEditorJobs(AudioEngine& audio, float& discFlightProgress) {
         }
     }
     if (resumePlayback && resumeIdx >= 0 && resumeIdx < static_cast<int>(g_playlist.size()) &&
-        g_activePlayingTrack == -1) {
-        playTrackAndFetchLyrics(resumeIdx, audio, discFlightProgress, resumePaused, false);
-        if (resumePos > 0.05f && audio.getDuration() > 0.01f) {
-            audio.seekTo(std::clamp(resumePos / audio.getDuration(), 0.0f, 0.999f));
-        }
+        g_activePlayingTrack == -1 && g_pendingPlayback.path.empty()) {
+        requestTrackPlayback(resumeIdx, audio, resumePaused, false, resumePos);
     }
 }
 
-static bool enqueueTrackForLoad(const std::wstring& path) {
-    std::error_code ec;
-    if (!fs::exists(path, ec) || isTrackAlreadyKnown(path)) return false;
-    g_pendingLoadQueue.push_back(path);
+static bool enqueueTrackForLoad(const std::wstring& path, bool fromSavedPlaylist = false) {
+    const auto normalized = normalizedTrackPath(path);
+    if (normalized.empty() || (!fromSavedPlaylist && !isSupportedAudioExt(normalized)) ||
+        !g_trackPaths.try_emplace(normalized, -1).second) return false;
+    g_pendingLoadQueue.push_back(normalized);
+    g_libraryLoader.addFile(normalized);
     return true;
 }
 
 static void addPathOrDirectory(const fs::path& p) {
-    std::error_code ec;
-    bool addedAny = false;
-    if (fs::is_directory(p, ec)) {
-        for (const auto& entry : fs::recursive_directory_iterator(p, fs::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_regular_file(ec) && isSupportedAudioExt(entry.path())) {
-                if (enqueueTrackForLoad(entry.path().wstring())) {
-                    addedAny = true;
-                }
-            }
-        }
-    } else if (fs::is_regular_file(p, ec) && isSupportedAudioExt(p)) {
-        if (enqueueTrackForLoad(p.wstring())) {
-            addedAny = true;
-        }
-    }
-    if (addedAny) {
-        savePlaylistToDisk();
-    }
+    g_libraryLoader.scan(p);
 }
 
 static void queuePlaylistFromDisk() {
     std::ifstream in(getSavedPlaylistPath(), std::ios::binary);
     if (!in.is_open()) return;
     std::string line;
+    int index = 0;
     while (std::getline(in, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
-            line.pop_back();
-        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         std::wstring wp = MetadataParser::utf8ToWide(line);
+        if (!g_hasSavedTrackPath && index == g_pendingRestoreTrack) {
+            g_pendingRestorePath = wp;
+        }
+        ++index;
         if (!wp.empty()) {
-            enqueueTrackForLoad(wp);
+            enqueueTrackForLoad(wp, true);
         }
     }
+    g_pendingRestorePath = normalizedTrackPath(g_pendingRestorePath);
 }
 
-static void rebuildVisibleIndicesIfNeeded() {
-    if (!g_searchDirty && g_lastSearchQuery == g_searchQuery && g_lastSearchSource == g_searchSource) return;
+static void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndices);
+
+static bool applyDownloadedMetadata(TrackData& track, const YmCompletedDownload& download) {
+    bool changed = false;
+    if (!download.title.empty() && (track.title.empty() || track.title.starts_with("ym_"))) {
+        track.title = download.title;
+        changed = true;
+    }
+    if (!download.artist.empty() && (track.artist.empty() || track.artist == "Unknown Artist")) {
+        track.artist = download.artist;
+        changed = true;
+    }
+    if (!download.album.empty() && track.album.empty()) {
+        track.album = download.album;
+        changed = true;
+    }
+    if (changed) {
+        track.searchKeyLower = MetadataParser::toLowerWide(
+            MetadataParser::utf8ToWide(track.title + " " + track.artist + " " + track.album));
+    }
+    if (!download.coverPath.empty() && !track.hasRealCover) {
+        track.hasRealCover = true;
+        track.coverImagePath = download.coverPath;
+        g_coverTextures.invalidate(download.coverPath);
+    }
+    return changed;
+}
+
+static bool pollLibraryLoader(AudioEngine& audio, double now) {
+    bool addedPaths = false;
+    for (const auto& path : g_libraryLoader.takeScannedPaths(64)) {
+        if (enqueueTrackForLoad(path)) addedPaths = true;
+    }
+    if (addedPaths) g_playlistSaveAt = now + 0.35;
+    if (g_playlistSaveAt > 0.0 && now >= g_playlistSaveAt) savePlaylistToDisk();
+
+    auto parsed = g_libraryLoader.takeParsedTracks(16);
+    for (auto& result : parsed) {
+        g_pendingLoadQueue.pop_front();
+        auto download = g_waitingDownloads.extract(result.path);
+        const auto known = g_trackPaths.find(result.path);
+        if (known == g_trackPaths.end() || known->second >= 0) continue;
+        if (!result.track) {
+            if (result.path == g_pendingRestorePath) g_pendingRestorePath.clear();
+            g_trackPaths.erase(known);
+            if (!download.empty()) showNotice("Не удалось открыть скачанный трек: " + download.mapped().title);
+            continue;
+        }
+        const int index = static_cast<int>(g_playlist.size());
+        if (!download.empty()) applyDownloadedMetadata(*result.track, download.mapped());
+        appendTrack(std::move(*result.track));
+        if (!download.empty()) {
+            requestTrackPlayback(index, audio);
+            focusTrackOnShelf(index, g_visibleIndices);
+            g_playlistSaveAt = now + 0.35;
+        } else if (result.path == g_pendingRestorePath && g_activePlayingTrack == -1 && g_pendingPlayback.path.empty()) {
+            requestTrackPlayback(index, audio, true);
+        }
+    }
+    return addedPaths || !parsed.empty();
+}
+
+static bool rebuildVisibleIndicesIfNeeded() {
+    if (!g_searchDirty && g_lastSearchQuery == g_searchQuery && g_lastSearchSource == g_searchSource) return false;
     g_lastSearchQuery = g_searchQuery;
     g_lastSearchSource = g_searchSource;
     g_searchDirty = false;
@@ -1090,14 +1325,15 @@ static void rebuildVisibleIndicesIfNeeded() {
             g_visibleIndices.push_back(static_cast<int>(i));
         }
     } else {
-        std::wstring wQuery = MetadataParser::toLowerWide(MetadataParser::utf8ToWide(g_searchQuery));
+        g_localSearchKey = MetadataParser::toLowerWide(MetadataParser::utf8ToWide(g_searchQuery));
         for (size_t i = 0; i < g_playlist.size(); ++i) {
-            if (wQuery.empty() || g_playlist[i].searchKeyLower.find(wQuery) != std::wstring::npos) {
+            if (g_playlist[i].searchKeyLower.find(g_localSearchKey) != std::wstring::npos) {
                 g_visibleIndices.push_back(static_cast<int>(i));
             }
         }
     }
 
+    return true;
 }
 
 static void openFileDialog(HWND hwnd) {
@@ -1146,7 +1382,10 @@ static void openFolderDialog(HWND hwnd) {
     }
 }
 
+static bool g_windowNeedsRedraw = false;
+
 static void dropCallback(GLFWwindow*, int count, const char** paths) {
+    g_windowNeedsRedraw = true;
     for (int i = 0; i < count; ++i) {
         std::wstring wp = MetadataParser::utf8ToWide(paths[i]);
         if (!wp.empty()) {
@@ -1168,8 +1407,6 @@ static void scrollCallback(GLFWwindow*, double xoffset, double yoffset) {
         g_lastScrollTime = glfwGetTime();
     }
 }
-
-// Любой ввод помечает кадр «грязным» и продлевает окно UI-анимаций.
 
 static std::string formatTime(float seconds) {
     if (seconds < 0.0f || std::isnan(seconds)) seconds = 0.0f;
@@ -1211,13 +1448,13 @@ static void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndic
     }
 }
 
-static void startRandomRoulette(const std::vector<int>& visibleIndices, AudioEngine& audio, float& discFlightProgress) {
+static void startRandomRoulette(const std::vector<int>& visibleIndices, AudioEngine& audio) {
     if (visibleIndices.empty()) return;
     g_lyricsInspectMode = false;
     int count = static_cast<int>(visibleIndices.size());
     if (count == 1) {
         int onlyIdx = visibleIndices[0];
-        playTrackAndFetchLyrics(onlyIdx, audio, discFlightProgress);
+        requestTrackPlayback(onlyIdx, audio);
         focusTrackOnShelf(onlyIdx, visibleIndices);
         return;
     }
@@ -1250,37 +1487,36 @@ static void startRandomRoulette(const std::vector<int>& visibleIndices, AudioEng
     g_roulette.currentTrack = visibleIndices[g_roulette.currentSlot];
 }
 
+static int playbackNavigationIndex() {
+    const auto pending = g_trackPaths.find(g_pendingPlayback.path);
+    return pending != g_trackPaths.end() && pending->second >= 0 ? pending->second : g_activePlayingTrack;
+}
+
 static int getNextTrackIndex(const std::vector<int>& activeList, bool allowWrap) {
     if (activeList.empty()) return -1;
+    const int current = playbackNavigationIndex();
     if (g_isShuffle && activeList.size() > 1) {
         std::uniform_int_distribution<size_t> dis(0, activeList.size() - 1);
-        int next = g_activePlayingTrack;
-        for (int tries = 0; tries < 8 && next == g_activePlayingTrack; ++tries) {
+        int next = current;
+        for (int tries = 0; tries < 8 && next == current; ++tries) {
             next = activeList[dis(getRng())];
         }
         return next;
     }
-    for (size_t i = 0; i < activeList.size(); ++i) {
-        if (activeList[i] == g_activePlayingTrack) {
-            if (i + 1 < activeList.size()) return activeList[i + 1];
-            return allowWrap ? activeList[0] : -1;
-        }
-    }
-    return activeList[0];
+    const auto track = std::lower_bound(activeList.begin(), activeList.end(), current);
+    if (track == activeList.end() || *track != current) return activeList.front();
+    return std::next(track) != activeList.end() ? *std::next(track) : (allowWrap ? activeList.front() : -1);
 }
 
 static int getPrevTrackIndex(const std::vector<int>& activeList) {
     if (activeList.empty()) return -1;
-    for (size_t i = 0; i < activeList.size(); ++i) {
-        if (activeList[i] == g_activePlayingTrack) {
-            if (i > 0) return activeList[i - 1];
-            return activeList.back();
-        }
-    }
-    return activeList[0];
+    const int current = playbackNavigationIndex();
+    const auto track = std::lower_bound(activeList.begin(), activeList.end(), current);
+    if (track == activeList.end() || *track != current) return activeList.front();
+    return track != activeList.begin() ? *std::prev(track) : activeList.back();
 }
 
-static void processMediaActions(AudioEngine& audio, float& discFlightProgress, double now, double& lastActiveTime) {
+static void processMediaActions(AudioEngine& audio, double now, double& lastActiveTime) {
     while (true) {
         MediaAction smtcAction = SmtcManager::instance().pollAction();
         if (smtcAction == MediaAction::None) break;
@@ -1294,44 +1530,39 @@ static void processMediaActions(AudioEngine& audio, float& discFlightProgress, d
         }
 
         if (smtcAction == MediaAction::TogglePlayPause) {
-            if (g_activePlayingTrack != -1) {
-                audio.togglePlayPause();
-            } else if (!listToUse->empty()) {
-                playTrackAndFetchLyrics((*listToUse)[0], audio, discFlightProgress);
-            }
+            togglePlayback(audio, listToUse->empty() ? -1 : listToUse->front());
         } else if (smtcAction == MediaAction::Play) {
-            if (g_activePlayingTrack != -1) {
-                if (!audio.isPlaying()) audio.togglePlayPause();
-            } else if (!listToUse->empty()) {
-                playTrackAndFetchLyrics((*listToUse)[0], audio, discFlightProgress);
+            if (!g_pendingPlayback.path.empty()) {
+                g_pendingPlayback.paused = false;
+            } else if (!audio.isPlaying()) {
+                togglePlayback(audio, listToUse->empty() ? -1 : listToUse->front());
             }
         } else if (smtcAction == MediaAction::Pause) {
-            if (audio.isPlaying()) audio.togglePlayPause();
+            g_pendingPlayback.paused = true;
+            audio.pause();
         } else if (smtcAction == MediaAction::NextTrack) {
             int nextIdx = getNextTrackIndex(*listToUse, true);
-            if (nextIdx >= 0) {
-                playTrackAndFetchLyrics(nextIdx, audio, discFlightProgress);
+            if (nextIdx >= 0 && requestTrackPlayback(nextIdx, audio)) {
                 focusTrackOnShelf(nextIdx, g_visibleIndices);
             }
         } else if (smtcAction == MediaAction::PrevTrack) {
-            if (audio.getPlaybackPosition() > 3.0f) {
+            if (g_pendingPlayback.path.empty() && audio.getPlaybackPosition() > 3.0f) {
                 audio.seekTo(0.0f);
             } else {
                 int prevIdx = getPrevTrackIndex(*listToUse);
-                if (prevIdx >= 0) {
-                    playTrackAndFetchLyrics(prevIdx, audio, discFlightProgress);
+                if (prevIdx >= 0 && requestTrackPlayback(prevIdx, audio)) {
                     focusTrackOnShelf(prevIdx, g_visibleIndices);
                 }
             }
         } else if (smtcAction == MediaAction::Stop) {
-            audio.stop();
+            stopPlayback(audio, true);
         }
         lastActiveTime = now;
     }
 }
 
-static void checkTrackEndAndAdvance(AudioEngine& audio, float& discFlightProgress, double now, double& lastActiveTime) {
-    if (g_activePlayingTrack == -1 || !audio.isLoaded() || !audio.isPlaying()) return;
+static void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveTime) {
+    if (!g_pendingPlayback.path.empty() || g_activePlayingTrack == -1 || !audio.isLoaded() || !audio.isPlaying()) return;
 
     LoopMode lm = audio.getLoopMode();
     float pos = audio.getPlaybackPosition();
@@ -1351,7 +1582,7 @@ static void checkTrackEndAndAdvance(AudioEngine& audio, float& discFlightProgres
         bool useFadeIn = audio.isCrossfadeEnabled();
 
         if (lm == LoopMode::Track) {
-            playTrackAndFetchLyrics(g_activePlayingTrack, audio, discFlightProgress, false, useFadeIn);
+            if (!requestTrackPlayback(g_activePlayingTrack, audio, false, useFadeIn, 0.0f, true)) stopPlayback(audio, true);
         } else {
             bool allowWrap = (lm == LoopMode::All);
             std::vector<int> fallbackIndices;
@@ -1363,10 +1594,13 @@ static void checkTrackEndAndAdvance(AudioEngine& audio, float& discFlightProgres
             }
             int nextIdx = getNextTrackIndex(*listToUse, allowWrap);
             if (nextIdx >= 0 && nextIdx < static_cast<int>(g_playlist.size())) {
-                playTrackAndFetchLyrics(nextIdx, audio, discFlightProgress, false, useFadeIn);
-                focusTrackOnShelf(nextIdx, g_visibleIndices);
+                if (requestTrackPlayback(nextIdx, audio, false, useFadeIn, 0.0f, true)) {
+                    focusTrackOnShelf(nextIdx, g_visibleIndices);
+                } else {
+                    stopPlayback(audio, true);
+                }
             } else {
-                audio.stop();
+                stopPlayback(audio, true);
             }
         }
         lastActiveTime = now;
@@ -1382,7 +1616,7 @@ static void syncSmtcPlaybackState(AudioEngine& audio) {
     }
 }
 
-static bool CustomScrubber(const char* label, float* value, float max_val, float width, float height, const ImVec4& accentColor, bool seekOnRelease = false, bool* outIsDragging = nullptr) {
+static bool CustomScrubber(const char* label, float* value, float max_val, float width, float height, const ImVec4& accentColor, bool seekOnRelease = false, bool* outIsDragging = nullptr, float lightSurface = 0.0f) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -1416,7 +1650,7 @@ static bool CustomScrubber(const char* label, float* value, float max_val, float
     drawList->AddRectFilled(
         ImVec2(bb.Min.x, trackY),
         ImVec2(bb.Max.x, trackY + trackH),
-        ImColor(255, 255, 255, 45),
+        ImColor(ImLerp(ImVec4(1, 1, 1, 45.0f / 255.0f), ImVec4(0.14f, 0.17f, 0.23f, 0.35f), lightSurface)),
         trackH * 0.5f
     );
 
@@ -1434,8 +1668,12 @@ static bool CustomScrubber(const char* label, float* value, float max_val, float
     drawList->AddCircleFilled(
         ImVec2(bb.Min.x + fillW, trackY + trackH * 0.5f),
         thumbR,
-        ImColor(255, 255, 255, static_cast<int>(accentColor.w * 255.0f))
+        ImColor(1.0f, 1.0f, 1.0f, accentColor.w)
     );
+    if (lightSurface > 0.0f) {
+        drawList->AddCircle(ImVec2(bb.Min.x + fillW, trackY + trackH * 0.5f), thumbR,
+                            ImColor(0.16f, 0.16f, 0.16f, 0.38f * lightSurface * accentColor.w));
+    }
 
     if (seekOnRelease) {
         return ImGui::IsItemDeactivated();
@@ -1444,6 +1682,21 @@ static bool CustomScrubber(const char* label, float* value, float max_val, float
 }
 
 enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Minimize, Maximize, Restore, CloseWin };
+
+static void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU32 color) {
+    // ImGui's convex-fill AA fringe expects clockwise vertices in screen coordinates.
+    if ((b.x - a.x) * (c.y - a.y) < (b.y - a.y) * (c.x - a.x)) std::swap(b, c);
+    drawList->AddTriangleFilled(a, b, c, color);
+}
+
+static void showItemTooltip(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, g_lightTheme ? ImVec4(0.96f, 0.96f, 0.96f, 0.97f) : ImVec4(0.08f, 0.09f, 0.12f, 0.97f));
+    ImGui::PushStyleColor(ImGuiCol_Text, g_lightTheme ? ImVec4(0.14f, 0.16f, 0.20f, 1) : ImVec4(0.95f, 0.96f, 0.98f, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f, 6.0f));
+    ImGui::SetTooltip("%s", text);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+}
 
 struct ButtonAnimState {
     float hover = 0.0f;
@@ -1455,6 +1708,14 @@ struct ButtonAnimState {
     float muteAnim = 0.0f;
     bool prevActive = false;
 };
+struct ControlAnimationFrame {
+    float dt = 0.0f;
+    float hoverWeight = 0.0f;
+    float pressWeight = 0.0f;
+    float toggleWeight = 0.0f;
+};
+
+static ControlAnimationFrame g_controlAnimation;
 static std::unordered_map<ImGuiID, ButtonAnimState> s_btnAnimMap;
 
 struct ToggleAnimState {
@@ -1488,7 +1749,6 @@ static bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, flo
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
-    float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.05f);
 
     ToggleAnimState& st = s_toggleAnimMap[id];
     if (!st.initialized) {
@@ -1500,9 +1760,9 @@ static bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, flo
     float targetHover = hovered ? 1.0f : 0.0f;
     float targetPress = held ? 1.0f : 0.0f;
 
-    st.progress += (targetProg - st.progress) * std::clamp(dt * 22.0f, 0.0f, 1.0f);
-    st.hover += (targetHover - st.hover) * std::clamp(dt * 18.0f, 0.0f, 1.0f);
-    st.press += (targetPress - st.press) * std::clamp(dt * 25.0f, 0.0f, 1.0f);
+    st.progress = Animation::follow(st.progress, targetProg, g_controlAnimation.toggleWeight);
+    st.hover = Animation::follow(st.hover, targetHover, g_controlAnimation.hoverWeight);
+    st.press = Animation::follow(st.press, targetPress, g_controlAnimation.pressWeight);
 
     ImDrawList* dl = window->DrawList;
     float r = h * 0.5f;
@@ -1591,7 +1851,7 @@ static bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, flo
     return pressed;
 }
 
-static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f) {
+static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -1604,8 +1864,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
     bool hovered = false, held = false;
     bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held);
 
-    float dt = ImGui::GetIO().DeltaTime;
-    if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
+    const float dt = g_controlAnimation.dt;
     double now = ImGui::GetTime();
 
     ButtonAnimState& st = s_btnAnimMap[id];
@@ -1613,8 +1872,8 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
     float targetPress = held ? 1.0f : 0.0f;
 
     // Лаконичные, быстрые и аккуратные переходы
-    st.hover += (targetHover - st.hover) * std::min(1.0f, 18.0f * dt);
-    st.press += (targetPress - st.press) * std::min(1.0f, 25.0f * dt);
+    st.hover = Animation::follow(st.hover, targetHover, g_controlAnimation.hoverWeight);
+    st.press = Animation::follow(st.press, targetPress, g_controlAnimation.pressWeight);
     st.clickBounce = std::max(0.0f, st.clickBounce - 13.0f * dt);
     st.repeatAnim = std::max(0.0f, st.repeatAnim - 4.5f * dt);
     st.diceToss = std::max(0.0f, st.diceToss - 3.8f * dt);
@@ -1682,7 +1941,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             iconAngle = std::sin(static_cast<float>(now) * 6.0f) * 0.06f;
         }
     } else if (icon == IconType::Settings) {
-        iconAngle = g_settingsGearRotation + st.hover * 0.15f;
+        iconAngle = Animation::smoothStep(g_settingsAnimProgress) * 3.14159265f + st.hover * 0.15f;
     } else if (icon == IconType::CloseWin) {
         iconAngle = st.hover * 0.785398f; // Аккуратный поворот на 45 градусов
     }
@@ -1702,15 +1961,19 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
     ImVec2 curMax(c.x + size.x * 0.5f * scale, c.y + size.y * 0.5f * scale);
 
     if (primary) {
-        ImVec4 bg = held ? ImVec4(0.88f, 0.90f, 0.95f, alpha)
-                  : (hovered ? ImVec4(1.0f, 1.0f, 1.0f, alpha) : ImVec4(0.95f, 0.96f, 0.98f, 0.95f * alpha));
+        const ImVec4 idle = ImLerp(ImVec4(0.95f, 0.96f, 0.98f, 0.95f * alpha),
+                                   ImVec4(0.77f, 0.77f, 0.77f, alpha), lightSurface);
+        const ImVec4 hover = ImLerp(ImVec4(1, 1, 1, alpha), ImVec4(0.84f, 0.84f, 0.84f, alpha), lightSurface);
+        const ImVec4 press = ImLerp(ImVec4(0.88f, 0.90f, 0.95f, alpha), ImVec4(0.69f, 0.69f, 0.69f, alpha), lightSurface);
+        const ImVec4 bg = ImLerp(ImLerp(idle, hover, st.hover), press, st.press);
         dl->AddCircleFilled(c, size.y * 0.5f * scale, ImColor(bg), 32);
     } else {
         float bgAlpha = held ? 0.32f : (hovered ? 0.22f : (activeState ? 0.16f : 0.08f * st.hover));
         ImVec4 bg = isCloseBtn && (hovered || held)
             ? (held ? ImVec4(0.82f, 0.18f, 0.24f, 0.95f * alpha) : ImVec4(0.92f, 0.24f, 0.30f, 0.88f * alpha))
             : (activeState ? ImVec4(accent.x, accent.y, accent.z, bgAlpha * alpha * 1.55f)
-                           : ImVec4(1.0f, 1.0f, 1.0f, bgAlpha * alpha));
+                           : ImLerp(ImVec4(1.0f, 1.0f, 1.0f, bgAlpha * alpha),
+                                    ImVec4(0.10f, 0.13f, 0.18f, bgAlpha * alpha), lightSurface));
         if (bgAlpha > 0.005f || isCloseBtn) {
             dl->AddRectFilled(curMin, curMax, ImColor(bg), size.y * 0.42f * scale);
         }
@@ -1718,10 +1981,12 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
     ImU32 fg = primary
         ? ImColor(ImVec4(0.07f, 0.08f, 0.11f, alpha))
-        : (activeState ? ImColor(ImVec4(accent.x, accent.y, accent.z, alpha))
+        : (activeState ? ImColor(ImLerp(ImVec4(accent.x, accent.y, accent.z, alpha),
+                                        ImVec4(accent.x * 0.68f, accent.y * 0.68f, accent.z * 0.68f, alpha), lightSurface))
                        : (isCloseBtn && (hovered || held)
                            ? ImColor(ImVec4(1.0f, 1.0f, 1.0f, alpha))
-                           : ImColor(ImVec4(0.92f, 0.94f, 0.98f, (hovered ? 1.0f : 0.80f) * alpha))));
+                           : ImColor(ImLerp(ImVec4(0.92f, 0.94f, 0.98f, (hovered ? 1.0f : 0.80f) * alpha),
+                                            ImVec4(0.12f, 0.15f, 0.21f, alpha), lightSurface))));
 
     auto xform = [&](const ImVec2& pt) -> ImVec2 {
         if (std::abs(iconAngle) < 0.001f && std::abs(scale - 1.0f) < 0.001f) {
@@ -1760,7 +2025,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
     switch (icon) {
         case IconType::Play: {
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x - 3.5f, c.y - 6.5f)),
                 xform(ImVec2(c.x - 3.5f, c.y + 6.5f)),
                 xform(ImVec2(c.x + 6.5f, c.y)),
@@ -1775,7 +2040,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
         }
         case IconType::Prev: {
             drawTransformedRect(ImVec2(c.x - 6.5f, c.y - 5.5f), ImVec2(c.x - 4.5f, c.y + 5.5f), fg, 1.0f);
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x + 5.5f, c.y - 5.5f)),
                 xform(ImVec2(c.x + 5.5f, c.y + 5.5f)),
                 xform(ImVec2(c.x - 2.0f, c.y)),
@@ -1784,7 +2049,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             break;
         }
         case IconType::Next: {
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x - 5.5f, c.y - 5.5f)),
                 xform(ImVec2(c.x - 5.5f, c.y + 5.5f)),
                 xform(ImVec2(c.x + 2.0f, c.y)),
@@ -1806,7 +2071,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             // Стрелки на концах перекрестий
             float topArrX = c.x + 4.5f + dart;
             float topArrY = c.y - 4.0f - flex;
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(topArrX - 3.2f, topArrY - 2.8f)),
                 xform(ImVec2(topArrX + 2.4f, topArrY)),
                 xform(ImVec2(topArrX - 3.2f, topArrY + 2.8f)),
@@ -1815,7 +2080,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
             float botArrX = c.x + 4.5f + dart;
             float botArrY = c.y + 4.0f + flex;
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(botArrX - 3.2f, botArrY - 2.8f)),
                 xform(ImVec2(botArrX + 2.4f, botArrY)),
                 xform(ImVec2(botArrX - 3.2f, botArrY + 2.8f)),
@@ -1840,7 +2105,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             // Стрелка сверху, указывающая направо (по часовой стрелке)
             float topX = c.x + 4.0f + shift;
             float topY = c.y - 4.5f;
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(topX - 3.5f * arrowScale, topY - 3.0f * arrowScale)),
                 xform(ImVec2(topX + 1.2f * arrowScale, topY)),
                 xform(ImVec2(topX - 3.5f * arrowScale, topY + 3.0f * arrowScale)),
@@ -1850,7 +2115,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             // Стрелка снизу, указывающая налево
             float botX = c.x - 4.0f - shift;
             float botY = c.y + 4.5f;
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(botX + 3.5f * arrowScale, botY - 3.0f * arrowScale)),
                 xform(ImVec2(botX - 1.2f * arrowScale, botY)),
                 xform(ImVec2(botX + 3.5f * arrowScale, botY + 3.0f * arrowScale)),
@@ -1865,13 +2130,13 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
             // Корпус динамика (базовый прямоугольник + конус рупора)
             drawTransformedRect(ImVec2(c.x - 6.5f + recoil, c.y - 2.5f), ImVec2(c.x - 3.2f + recoil, c.y + 2.5f), fg, 0.8f);
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
                 xform(ImVec2(c.x - 0.5f + recoil, c.y - 5.5f)),
                 xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
                 fg
             );
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
                 xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
                 xform(ImVec2(c.x - 3.2f + recoil, c.y + 2.5f)),
@@ -1918,13 +2183,13 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
             // Корпус динамика
             drawTransformedRect(ImVec2(c.x - 6.5f + recoil, c.y - 2.5f), ImVec2(c.x - 3.2f + recoil, c.y + 2.5f), fg, 0.8f);
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
                 xform(ImVec2(c.x - 0.5f + recoil, c.y - 5.5f)),
                 xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
                 fg
             );
-            dl->AddTriangleFilled(
+            drawTriangle(dl,
                 xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
                 xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
                 xform(ImVec2(c.x - 3.2f + recoil, c.y + 2.5f)),
@@ -2022,15 +2287,8 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 }
 
 static int findTrackByYmId(const std::string& ymId) {
-    if (ymId.empty()) return -1;
-    std::string needle = "ym_" + ymId + ".mp3";
-    std::wstring wNeedle = MetadataParser::utf8ToWide(needle);
-    for (size_t i = 0; i < g_playlist.size(); ++i) {
-        if (g_playlist[i].widePath.find(wNeedle) != std::wstring::npos) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+    const auto found = g_yandexTrackIndices.find(ymId);
+    return found == g_yandexTrackIndices.end() ? -1 : found->second;
 }
 
 
@@ -2106,16 +2364,16 @@ static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenti
     if (hovered) {
         if (isAuthenticated) {
             std::string tip = "Яндекс Музыка: " + (userName.empty() ? std::string("Подключено") : userName) + "\nНажмите для управления аккаунтом";
-            ImGui::SetTooltip("%s", tip.c_str());
+            showItemTooltip(tip.c_str());
         } else {
-            ImGui::SetTooltip("Яндекс Музыка: Не авторизован\nНажмите для входа в аккаунт");
+            showItemTooltip("Яндекс Музыка: Не авторизован\nНажмите для входа в аккаунт");
         }
     }
 
     return pressed;
 }
 
-static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, float itemH) {
+static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, float itemH, float lightSurface) {
     bool changed = false;
     const float halfW = 72.0f;
     const float totalW = halfW * 2.0f; // 144.0f
@@ -2151,15 +2409,16 @@ static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, f
 
     static float s_toggleAnim = 0.0f;
     float targetAnim = (source == SearchSource::Yandex) ? 1.0f : 0.0f;
-    float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.05f);
-    s_toggleAnim += (targetAnim - s_toggleAnim) * std::clamp(dt * 22.0f, 0.0f, 1.0f);
+    s_toggleAnim = Animation::follow(s_toggleAnim, targetAnim, g_controlAnimation.toggleWeight);
 
     float rounding = itemH * 0.44f;
     ImVec2 pMax(p.x + totalW, p.y + itemH);
 
     // Фоновая подложка капсулы переключателя
-    dl->AddRectFilled(p, pMax, ImColor(0.06f, 0.07f, 0.10f, 0.90f), rounding);
-    dl->AddRect(p, pMax, ImColor(1.0f, 1.0f, 1.0f, 0.12f), rounding, 0, 1.0f);
+    dl->AddRectFilled(p, pMax, ImColor(ImLerp(ImVec4(0.06f, 0.07f, 0.10f, 0.90f),
+                                            ImVec4(0.98f, 0.985f, 0.99f, 0.76f), lightSurface)), rounding);
+    dl->AddRect(p, pMax, ImColor(ImLerp(ImVec4(1, 1, 1, 0.12f),
+                                      ImVec4(0.18f, 0.21f, 0.26f, 0.23f), lightSurface)), rounding, 0, 1.0f);
 
     // Скользящая акцентная плашка переключателя
     const float pad = 2.0f;
@@ -2197,24 +2456,15 @@ static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, f
     float activeRatio1 = 1.0f - s_toggleAnim;
     float activeRatio2 = s_toggleAnim;
 
-    ImVec4 whiteCol(1.0f, 1.0f, 1.0f, 1.0f);
+    const ImVec4 activeCol = ImLerp(ImVec4(1, 1, 1, 1), ImVec4(0.10f, 0.12f, 0.17f, 1), lightSurface);
+    const ImVec4 inactiveInk(0.27f, 0.30f, 0.36f, 1);
     ImVec4 mutedCol(0.60f, 0.65f, 0.75f, 0.85f);
     if (hoverLeft && source != SearchSource::Local) mutedCol = ImVec4(0.80f, 0.85f, 0.95f, 0.95f);
-    ImVec4 col1 = ImVec4(
-        mutedCol.x + (whiteCol.x - mutedCol.x) * activeRatio1,
-        mutedCol.y + (whiteCol.y - mutedCol.y) * activeRatio1,
-        mutedCol.z + (whiteCol.z - mutedCol.z) * activeRatio1,
-        mutedCol.w + (whiteCol.w - mutedCol.w) * activeRatio1
-    );
+    const ImVec4 col1 = ImLerp(ImLerp(mutedCol, inactiveInk, lightSurface), activeCol, activeRatio1);
 
     ImVec4 mutedCol2(0.60f, 0.65f, 0.75f, 0.85f);
     if (hoverRight && source != SearchSource::Yandex) mutedCol2 = ImVec4(0.80f, 0.85f, 0.95f, 0.95f);
-    ImVec4 col2 = ImVec4(
-        mutedCol2.x + (whiteCol.x - mutedCol2.x) * activeRatio2,
-        mutedCol2.y + (whiteCol.y - mutedCol2.y) * activeRatio2,
-        mutedCol2.z + (whiteCol.z - mutedCol2.z) * activeRatio2,
-        mutedCol2.w + (whiteCol.w - mutedCol2.w) * activeRatio2
-    );
+    const ImVec4 col2 = ImLerp(ImLerp(mutedCol2, inactiveInk, lightSurface), activeCol, activeRatio2);
 
     dl->AddText(font, 14.0f, tPos1, ImColor(col1), label1);
     dl->AddText(font, 14.0f, tPos2, ImColor(col2), label2);
@@ -2223,8 +2473,11 @@ static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, f
 }
 
 // ------------------ РЕНДЕР ДЕБАГ-МОНИТОРА ПРОИЗВОДИТЕЛЬНОСТИ ------------------
-static void renderDebugOverlay(bool isActivelyAnimating, const glm::vec3& accentColor, int windowW, int windowH) {
+enum class FrameRate { Paused = 4, Standard = 30, Panel = 60, Active = 120 };
+
+static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor, int windowW, int windowH) {
     if (!g_showDebugOverlay) return;
+    const bool isActivelyAnimating = frameRate == FrameRate::Active;
 
     if (g_debugOverlayFirstOpen) {
         const float x = (std::max)(16.0f, static_cast<float>(windowW) - 258.0f);
@@ -2263,7 +2516,7 @@ static void renderDebugOverlay(bool isActivelyAnimating, const glm::vec3& accent
         char value[64];
         auto row = [](const char* label, const ImVec4& col, const char* text) {
             ImGui::TextColored(ImVec4(0.55f, 0.60f, 0.72f, 1.0f), "%s", label);
-            ImGui::SameLine(74.0f);
+            ImGui::SameLine(100.0f);
             ImGui::TextColored(col, "%s", text);
         };
 
@@ -2281,13 +2534,27 @@ static void renderDebugOverlay(bool isActivelyAnimating, const glm::vec3& accent
         std::snprintf(value, sizeof(value), "%.1f %%", g_telemetryGpuPercent);
         row("GPU", g_telemetryGpuPercent < 2.0f ? good : (g_telemetryGpuPercent < 8.0f ? warn : bad), value);
 
+        const auto percentileRow = [&](const char* label, const TimingSamples& timing) {
+            if (timing.p95 <= 0.0f) return;
+            std::snprintf(value, sizeof(value), "%.2f / %.2f ms", timing.p95, timing.p99);
+            row(label, neutral, value);
+        };
+        percentileRow("Frame p95/99", g_frameIntervals);
+        percentileRow("CPU p95/99", g_cpuTimings);
+        percentileRow("GPU p95/99", g_gpuTimings);
+
         std::snprintf(value, sizeof(value), "%.1f MB", g_telemetryRamMb);
         row("RAM", neutral, value);
 
-        const char* mode = isActivelyAnimating
-            ? "120 FPS · active"
-            : ((g_lyricsInspectMode || g_showSettingsWindow) ? "60 FPS · panel" : "30 FPS · idle");
-        row("MODE", isActivelyAnimating ? good : ImVec4(0.55f, 0.70f, 0.95f, 1.0f), mode);
+        const char* label = "";
+        switch (frameRate) {
+            case FrameRate::Active: label = "active"; break;
+            case FrameRate::Panel: label = "panel"; break;
+            case FrameRate::Standard: label = "standard"; break;
+            case FrameRate::Paused: label = "paused"; break;
+        }
+        std::snprintf(value, sizeof(value), "%d FPS · %s", static_cast<int>(frameRate), label);
+        row("MODE", isActivelyAnimating ? good : ImVec4(0.55f, 0.70f, 0.95f, 1.0f), value);
 
         ImGui::Separator();
         ImGui::TextColored(ImVec4(0.42f, 0.47f, 0.58f, 1.0f), "F3 — close");
@@ -2310,6 +2577,9 @@ struct ScreenBlur {
     int h = 0;
     int sw[3] = {0, 0, 0};
     int sh[3] = {0, 0, 0};
+    bool reusable = false;
+    int activeTrack = -1;
+    bool playing = false;
 
     void destroy() {
         if (captureFBO) glDeleteFramebuffers(1, &captureFBO);
@@ -2328,6 +2598,7 @@ struct ScreenBlur {
         }
         w = 0;
         h = 0;
+        reusable = false;
     }
 
     bool makeTarget(GLuint* tex, GLuint* fbo, int tw, int th) {
@@ -2376,13 +2647,14 @@ struct ScreenBlur {
         glBlitFramebuffer(0, 0, rw, rh, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     }
 
-    void captureAndBlur() {
-        if (!captureFBO) return;
-
+    void disableBlitClipping() {
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_BLEND);
+    }
 
+    void capture() {
+        disableBlitClipping();
         // Захватываем уже готовый фон: 3D-сцену + весь UI без редактора.
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, captureFBO);
@@ -2393,9 +2665,13 @@ struct ScreenBlur {
         blit(smallFBO[0], sw[0], sh[0], smallFBO[1], sw[1], sh[1]);
         blit(smallFBO[1], sw[1], sh[1], smallFBO[2], sw[2], sh[2]);
 
-        // Вверх: 1/16 -> 1/8 -> 1/4 -> full.
+        // Вверх: 1/16 -> 1/8 -> 1/4. Последний уровень можно использовать повторно.
         blit(smallFBO[2], sw[2], sh[2], smallFBO[1], sw[1], sh[1]);
         blit(smallFBO[1], sw[1], sh[1], smallFBO[0], sw[0], sh[0]);
+    }
+
+    void present() {
+        disableBlitClipping();
         blit(smallFBO[0], sw[0], sh[0], 0, w, h);
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2475,6 +2751,9 @@ int main() {
     applyWindows11FrameStyle(hwnd);
     SmtcManager::instance().init(hwnd);
     YandexMusicManager::instance().init(getExeDir());
+    g_lyricsFetcher.setDownloadedLyricsProvider([](const std::wstring& path) {
+        return YandexMusicManager::instance().fetchDownloadedLyrics(path);
+    });
 
     if (GLFWmonitor* primary = glfwGetPrimaryMonitor()) {
         if (const GLFWvidmode* mode = glfwGetVideoMode(primary)) {
@@ -2489,6 +2768,8 @@ int main() {
     glfwSwapInterval(1);
     glfwSetDropCallback(window, dropCallback);
     glfwSetScrollCallback(window, scrollCallback);
+    glfwSetWindowRefreshCallback(window, [](GLFWwindow*) { g_windowNeedsRedraw = true; });
+    glfwSetFramebufferSizeCallback(window, [](GLFWwindow*, int, int) { g_windowNeedsRedraw = true; });
     gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
     glEnable(GL_MULTISAMPLE);
 
@@ -2583,6 +2864,10 @@ int main() {
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
+    if (ImGui_ImplOpenGL3_CreateDeviceObjects()) {
+        // The GL texture keeps the bitmap. Keep font sources for a possible rebuild.
+        io.Fonts->ClearTexData();
+    }
 
     io.GetClipboardTextFn = AppGetClipboardText;
     io.SetClipboardTextFn = AppSetClipboardText;
@@ -2592,12 +2877,14 @@ int main() {
 
     Renderer renderer;
     renderer.init();
+    g_coverTextures.init();
 
-    queuePlaylistFromDisk();
     loadSettingsFromDisk(audio);
+    queuePlaylistFromDisk();
     renderer.setAAMode(g_savedAAMode);
     renderer.setReflectionsEnabled(g_savedReflections);
     renderer.setParallaxEnabled(g_savedParallax);
+    float themeProgress = g_lightTheme ? 1.0f : 0.0f;
 
     // Инициализация аппаратных таймеров OpenGL для дебаг-монитора (0% CPU оверхед)
     if (GLAD_GL_VERSION_3_3 && glGenQueries != nullptr) {
@@ -2625,95 +2912,62 @@ int main() {
     double lastMouseX = -1.0, lastMouseY = -1.0;
     double lastActiveTime = glfwGetTime();
     double lastTime = glfwGetTime();
+    double lastPresentedFrameStart = 0.0;
+    FrameRate previousFrameRate = FrameRate::Paused;
+    bool wasMeasuring = false;
+    enum class FileDialog { None, Tracks, Folder, EditorCover };
+    FileDialog fileDialog = FileDialog::None;
 
     glm::vec3 currentThemeAccent(0.95f, 0.26f, 0.42f);
 
-    auto handleCompletedDownload = [&](const std::wstring& localPath, const std::wstring& coverPath,
-                                       const std::string& title, const std::string& artist,
-                                       const std::string& album, int duration, double now) {
-        AppLog("[main] handleCompletedDownload invoked: localPath=" + MetadataParser::wideToUtf8(localPath) +
-               ", title='" + title + "', artist='" + artist + "', coverPath=" + MetadataParser::wideToUtf8(coverPath));
-        if (!localPath.empty() && !title.empty()) {
-            g_lyricsFetcher.requestLyrics(localPath, title, artist, duration);
-        }
-        bool added = addTrackImmediate(localPath);
-        AppLog("[main] addTrackImmediate returned: " + std::string(added ? "true (added new)" : "false (already present or not found)"));
-        int newIdx = -1;
-        for (size_t i = 0; i < g_playlist.size(); ++i) {
-            if (g_playlist[i].widePath == localPath) {
-                newIdx = static_cast<int>(i);
-                break;
+    auto processDownloads = [&] {
+        for (auto& download : YandexMusicManager::instance().pollCompletedDownloads()) {
+            const auto path = normalizedTrackPath(download.localPath);
+            if (!download.error.empty() || path.empty()) {
+                showNotice("Не удалось скачать «" + download.title + "»: " + download.error);
+                continue;
             }
-        }
-        AppLog("[main] Found track index in playlist: " + std::to_string(newIdx));
-        if (newIdx >= 0) {
-            bool needRebadge = false;
-            if (!title.empty() && (g_playlist[newIdx].title.empty() || g_playlist[newIdx].title.rfind("ym_", 0) == 0)) {
-                g_playlist[newIdx].title = title;
-                needRebadge = true;
-            }
-            if (!artist.empty() && (g_playlist[newIdx].artist == "Unknown Artist" || g_playlist[newIdx].artist.empty())) {
-                g_playlist[newIdx].artist = artist;
-                needRebadge = true;
-            }
-            if (!album.empty() && g_playlist[newIdx].album.empty()) {
-                g_playlist[newIdx].album = album;
-                needRebadge = true;
-            }
-            if (!coverPath.empty() && fs::exists(coverPath)) {
-                if (g_playlist[newIdx].coverTex == 0 || !g_playlist[newIdx].hasRealCover) {
-                    std::ifstream cf(coverPath, std::ios::binary | std::ios::ate);
-                    if (cf.is_open()) {
-                        auto csz = cf.tellg();
-                        if (csz > 300 && csz < 20 * 1024 * 1024) {
-                            cf.seekg(0, std::ios::beg);
-                            std::vector<uint8_t> cbuf(static_cast<size_t>(csz));
-                            if (cf.read(reinterpret_cast<char*>(cbuf.data()), csz)) {
-                                glm::vec3 acc = g_playlist[newIdx].accentColor;
-                                GLuint ctex = MetadataParser::uploadTextureFromMemory(cbuf.data(), static_cast<int>(cbuf.size()), &acc);
-                                if (ctex != 0) {
-                                    if (g_playlist[newIdx].coverTex) glDeleteTextures(1, &g_playlist[newIdx].coverTex);
-                                    g_playlist[newIdx].coverTex = ctex;
-                                    g_playlist[newIdx].hasRealCover = true;
-                                    g_playlist[newIdx].accentColor = acc;
-                                    g_playlist[newIdx].coverImagePath = coverPath;
-                                    needRebadge = true;
-                                }
-                            }
-                        }
-                    }
+            const auto known = g_trackPaths.find(path);
+            if (known != g_trackPaths.end() && known->second >= 0) {
+                const int index = known->second;
+                if (applyDownloadedMetadata(g_playlist[index], download)) {
+                    invalidateTrackBadge(index);
+                    g_searchDirty = true;
+                    rebuildVisibleIndicesIfNeeded();
                 }
+                if (requestTrackPlayback(index, audio)) focusTrackOnShelf(index, g_visibleIndices);
+            } else if (known != g_trackPaths.end() || enqueueTrackForLoad(path)) {
+                g_waitingDownloads.insert_or_assign(path, std::move(download));
             }
-            if (needRebadge) {
-                std::wstring wArtist = MetadataParser::utf8ToWide(g_playlist[newIdx].artist);
-                std::wstring wTitle = MetadataParser::utf8ToWide(g_playlist[newIdx].title);
-                std::wstring wAlbum = MetadataParser::utf8ToWide(g_playlist[newIdx].album);
-                g_playlist[newIdx].searchKeyLower = MetadataParser::toLowerWide(wTitle + L" " + wArtist + L" " + wAlbum);
-                if (g_playlist[newIdx].badgeTex != 0) {
-                    glDeleteTextures(1, &g_playlist[newIdx].badgeTex);
-                }
-                g_playlist[newIdx].badgeTex = MetadataParser::createCoverBottomBadgeGDI(wArtist, wTitle, g_playlist[newIdx].accentColor);
-            }
-            // Регистрируем уже созданные текстуры в LRU-кэше.
-            ensureTrackTextures(newIdx);
-
-            g_searchDirty = true;
-            rebuildVisibleIndicesIfNeeded();
-            AppLog("[main] Launching playback for track at index " + std::to_string(newIdx));
-            playTrackAndFetchLyrics(newIdx, audio, discFlightProgress);
-            focusTrackOnShelf(newIdx, g_visibleIndices);
         }
-        if (added) {
-            savePlaylistToDisk();
-        }
-        lastActiveTime = now;
     };
 
     while (!glfwWindowShouldClose(window)) {
+        if (fileDialog != FileDialog::None) {
+            switch (std::exchange(fileDialog, FileDialog::None)) {
+                case FileDialog::Tracks: openFileDialog(hwnd); break;
+                case FileDialog::Folder: openFolderDialog(hwnd); break;
+                case FileDialog::EditorCover: {
+                    const auto image = chooseEditorImageFile(hwnd);
+                    if (!image.empty()) {
+                        loadEditorCoverPreview(image);
+                        setEditorStatusLocked("Обложка выбрана — нажмите «Вшить обложку»", true);
+                    }
+                    break;
+                }
+                case FileDialog::None: break;
+            }
+            // Time spent in a native file picker is outside the rendering loop.
+            lastActiveTime = glfwGetTime();
+            lastTime = lastActiveTime;
+            lastPresentedFrameStart = 0.0;
+            wasMeasuring = false;
+        }
         double frameStart = glfwGetTime();
 
         bool isMinimized = IsIconic(hwnd) || (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0);
         if (isMinimized) {
+            lastPresentedFrameStart = 0.0;
             // Окно свёрнуто: ожидаем события SMTC / клики по кнопкам панели задач или таймаут 80 мс.
             // При клике в шторке Windows вызов PostMessage(hwnd, WM_NULL) мгновенно будит поток (0 мс задержки).
             glfwWaitEventsTimeout(0.08);
@@ -2724,35 +2978,23 @@ int main() {
             for (const auto& item : g_coverFetcher.pollCompleted()) {
                 applyFetchedCover(item, now, lastActiveTime);
             }
-            processEditorJobs(audio, discFlightProgress);
+            processEditorJobs(audio);
 
             // 2. Очередь загрузки треков в фоне
-            if (!g_pendingLoadQueue.empty()) {
-                lastActiveTime = now;
-                for (int k = 0; k < 2 && !g_pendingLoadQueue.empty(); ++k) {
-                    std::wstring nextPath = g_pendingLoadQueue.front();
-                    g_pendingLoadQueue.pop_front();
-                    addTrackImmediate(nextPath);
-                }
-                if (g_pendingLoadQueue.empty() && g_pendingRestoreTrack >= 0 &&
-                    g_pendingRestoreTrack < static_cast<int>(g_playlist.size()) && g_activePlayingTrack == -1) {
-                    playTrackAndFetchLyrics(g_pendingRestoreTrack, audio, discFlightProgress, true);
-                    g_pendingRestoreTrack = -1;
-                }
-            }
+            if (pollLibraryLoader(audio, now)) lastActiveTime = now;
 
             // 2.5. Приём завершённых онлайн-скачиваний из Яндекс Музыки
-            for (const auto& dl : YandexMusicManager::instance().pollCompletedDownloads()) {
-                handleCompletedDownload(dl.localPath, dl.coverPath, dl.title, dl.artist, dl.album, dl.duration, now);
-            }
+            processDownloads();
 
             rebuildVisibleIndicesIfNeeded();
 
             // 3. Обработка команд SMTC (Play, Pause, Next, Prev, Stop)
-            processMediaActions(audio, discFlightProgress, now, lastActiveTime);
+            processMediaActions(audio, now, lastActiveTime);
+            if (applyPendingPlayback(audio, discFlightProgress)) lastActiveTime = now;
+            audio.update();
 
             // 4. Автоматическое переключение на следующий трек при завершении
-            checkTrackEndAndAdvance(audio, discFlightProgress, now, lastActiveTime);
+            checkTrackEndAndAdvance(audio, now, lastActiveTime);
 
             // 5. Синхронизация статуса воспроизведения с SMTC и миниатюрой
             syncSmtcPlaybackState(audio);
@@ -2761,61 +3003,67 @@ int main() {
         }
 
         glfwPollEvents();
+        g_windowNeedsRedraw = false;
 
         double now = glfwGetTime();
         float dt = std::clamp(static_cast<float>(now - lastTime), 0.0001f, 0.05f);
         lastTime = now;
+        if (!ImGui::GetCurrentContext()->InputEventsQueue.empty()) lastActiveTime = now;
+        g_controlAnimation = {
+            dt,
+            Animation::followWeight(20.0f, dt),
+            Animation::followWeight(28.0f, dt),
+            Animation::followWeight(24.0f, dt)
+        };
+        const float targetSettings = g_showSettingsWindow ? 1.0f : 0.0f;
+        const float settingsDuration = g_showSettingsWindow ? 0.20f : 0.16f;
+        g_settingsAnimProgress = Animation::advance(g_settingsAnimProgress, targetSettings, dt / settingsDuration);
 
         // Мгновенная обработка команд SMTC и панели задач в активном режиме
-        processMediaActions(audio, discFlightProgress, now, lastActiveTime);
+        processMediaActions(audio, now, lastActiveTime);
 
         // Приём завершённых онлайн-скачиваний из Яндекс Музыки
-        for (const auto& dl : YandexMusicManager::instance().pollCompletedDownloads()) {
-            handleCompletedDownload(dl.localPath, dl.coverPath, dl.title, dl.artist, dl.album, dl.duration, now);
-        }
+        processDownloads();
 
         // Асинхронный поиск в Яндекс Музыке с дебаунсом 280 мс
         if (g_searchSource == SearchSource::Yandex) {
-            std::string curQuery = g_searchQuery;
+            const std::string_view curQuery = g_searchQuery;
             if (curQuery != g_ymLastSearchQuery) {
+                resetYandexSearch();
                 g_ymLastSearchTypingTime = now;
                 g_ymLastSearchQuery = curQuery;
             }
-            if (curQuery.length() >= 2) {
-                static std::string s_lastSearchedQuery;
-                if (now - g_ymLastSearchTypingTime > 0.28 && s_lastSearchedQuery != curQuery) {
-                    s_lastSearchedQuery = curQuery;
-                    YandexMusicManager::instance().searchAsync(curQuery);
-                }
-            } else if (curQuery.empty()) {
-                YandexMusicManager::instance().clearSearchResults();
+            if (curQuery.length() >= 2 && now - g_ymLastSearchTypingTime > 0.28 && g_ymSubmittedQuery != curQuery) {
+                submitYandexSearch();
             }
         }
 
-        if (!g_pendingLoadQueue.empty()) {
-            lastActiveTime = now;
-            for (int k = 0; k < 2 && !g_pendingLoadQueue.empty(); ++k) {
-                std::wstring nextPath = g_pendingLoadQueue.front();
-                g_pendingLoadQueue.pop_front();
-                addTrackImmediate(nextPath);
-            }
-            if (g_pendingLoadQueue.empty() && g_pendingRestoreTrack >= 0 &&
-                g_pendingRestoreTrack < static_cast<int>(g_playlist.size()) && g_activePlayingTrack == -1) {
-                playTrackAndFetchLyrics(g_pendingRestoreTrack, audio, discFlightProgress, true);
-                g_pendingRestoreTrack = -1;
-            }
-        }
+        const bool libraryChanged = pollLibraryLoader(audio, now);
+        if (libraryChanged) lastActiveTime = now;
 
         // Приём завершённых фоновых загрузок обложек из сети (ленивая загрузка в VRAM)
         for (const auto& item : g_coverFetcher.pollCompleted()) {
             applyFetchedCover(item, now, lastActiveTime);
         }
-        processEditorJobs(audio, discFlightProgress);
+        processEditorJobs(audio);
+        if (applyPendingPlayback(audio, discFlightProgress)) lastActiveTime = now;
 
         int w = 1280, h = 720;
         glfwGetFramebufferSize(window, &w, &h);
         if (w <= 0 || h <= 0) continue;
         renderer.resize(w, h);
+        const float themeTarget = g_lightTheme ? 1.0f : 0.0f;
+        const bool themeMoving = themeProgress != themeTarget;
+        themeProgress = Animation::advance(themeProgress, themeTarget, dt / 0.58f);
+        const float themeEase = Animation::smootherStep(themeProgress);
+        renderer.setThemeProgress(themeEase);
+        if (themeMoving) lastActiveTime = now;
+        const auto surfaceLight = [&](float x, float y) {
+            if (themeEase == 0.0f || themeEase == 1.0f) return themeEase;
+            const float distance = std::hypot(x - w * 0.5f, y - h * 0.5f) / std::hypot(w * 0.5f, h * 0.5f);
+            const float radius = -0.14f + 1.28f * themeEase;
+            return 1.0f - Animation::smoothStep(std::clamp((distance - radius + 0.14f) / 0.28f, 0.0f, 1.0f));
+        };
 
         double mouseX = 0.0, mouseY = 0.0;
         glfwGetCursorPos(window, &mouseX, &mouseY);
@@ -2835,32 +3083,20 @@ int main() {
         bool parallaxActive = !g_lyricsInspectMode && !isMinimized && (mouseX >= 0 && mouseX <= w && mouseY >= 0 && mouseY <= h);
         renderer.updateParallax(normMouseX, normMouseY, dt, parallaxActive);
 
-        rebuildVisibleIndicesIfNeeded();
+        const bool visibleTracksChanged = rebuildVisibleIndicesIfNeeded();
 
         // Плавная анимация 3D-разворота бокса (Lyrics / Караоке на задней стороне)
         float targetInspect = (g_lyricsInspectMode && !g_playlist.empty()) ? 1.0f : 0.0f;
-        if (std::abs(targetInspect - g_inspectProgress) > 0.001f) {
-            float speed = g_lyricsInspectMode ? 2.4f : 2.8f;
-            if (g_inspectProgress < targetInspect) {
-                g_inspectProgress = std::min(1.0f, g_inspectProgress + dt * speed);
-            } else {
-                g_inspectProgress = std::max(0.0f, g_inspectProgress - dt * speed);
-            }
+        if (g_inspectProgress != targetInspect) {
+            const float duration = targetInspect == 1.0f ? 0.38f : 0.32f;
+            g_inspectProgress = Animation::advance(g_inspectProgress, targetInspect, dt / duration);
             lastActiveTime = now;
-        } else {
-            g_inspectProgress = targetInspect;
         }
 
         float targetFrontFlip = g_inspectShowFront ? 1.0f : 0.0f;
-        if (std::abs(targetFrontFlip - g_inspectFrontFlip) > 0.001f) {
-            if (g_inspectFrontFlip < targetFrontFlip) {
-                g_inspectFrontFlip = std::min(1.0f, g_inspectFrontFlip + dt * 3.2f);
-            } else {
-                g_inspectFrontFlip = std::max(0.0f, g_inspectFrontFlip - dt * 3.2f);
-            }
+        if (g_inspectFrontFlip != targetFrontFlip) {
+            g_inspectFrontFlip = Animation::advance(g_inspectFrontFlip, targetFrontFlip, dt / 0.30f);
             lastActiveTime = now;
-        } else {
-            g_inspectFrontFlip = targetFrontFlip;
         }
 
         if (g_roulette.active) {
@@ -2871,7 +3107,7 @@ int main() {
             } else {
                 g_roulette.stepTimer += dt;
                 if (g_roulette.stepTimer >= g_roulette.stepDuration) {
-                    g_roulette.stepTimer = 0.0f;
+                    g_roulette.stepTimer -= g_roulette.stepDuration;
                     g_roulette.stepsRemaining--;
 
                     if (g_roulette.stepsRemaining <= 0) {
@@ -2882,7 +3118,7 @@ int main() {
                         g_roulette.currentTrack = winTrack;
 
                         if (winTrack >= 0 && winTrack < static_cast<int>(g_playlist.size())) {
-                            playTrackAndFetchLyrics(winTrack, audio, discFlightProgress);
+                            requestTrackPlayback(winTrack, audio);
                         }
                     } else {
                         if (g_roulette.stepsRemaining == 1) {
@@ -2932,20 +3168,16 @@ int main() {
             g_targetScroll = std::clamp(g_targetScroll, -overscroll, maxScroll + overscroll);
 
             // Мягкий возврат (rubber band / spring back) при выходе за пределы крайних обложек
-            if (g_targetScroll < 0.0f) {
-                float returnAlpha = 1.0f - std::exp(-10.0f * dt);
-                g_targetScroll += (0.0f - g_targetScroll) * returnAlpha;
-            } else if (g_targetScroll > maxScroll) {
-                float returnAlpha = 1.0f - std::exp(-10.0f * dt);
-                g_targetScroll += (maxScroll - g_targetScroll) * returnAlpha;
+            const float scrollBoundary = std::clamp(g_targetScroll, 0.0f, maxScroll);
+            if (g_targetScroll != scrollBoundary) {
+                g_targetScroll = Animation::follow(g_targetScroll, scrollBoundary,
+                                                   Animation::followWeight(10.0f, dt), 0.0005f);
             }
 
             float diffScroll = g_targetScroll - g_shelfScroll;
             if (std::abs(diffScroll) > 0.0001f) {
-                // Высокоточная экспоненциальная интерполяция: абсолютно бархатный ход полки при любой скорости вращения колеса,
-                // нулевой рывок (zero jerk), отсутствие ступенчатости и полная независимость от частоты кадров
-                float alpha = 1.0f - std::exp(-13.5f * dt);
-                g_shelfScroll += diffScroll * alpha;
+                g_shelfScroll = Animation::follow(g_shelfScroll, g_targetScroll,
+                                                  Animation::followWeight(13.5f, dt), 0.0001f);
                 isScrolling = true;
                 lastActiveTime = now;
             } else {
@@ -2961,7 +3193,7 @@ int main() {
         } else if (io.WantCaptureMouse || g_visibleIndices.empty() || mouseY < 75.0 || g_inspectProgress > 0.1f) {
             hoverIndex = -1;
             cachedPickIndex = -1;
-        } else if (mouseMoved || isScrolling || !g_pendingLoadQueue.empty()) {
+        } else if (mouseMoved || isScrolling || libraryChanged || visibleTracksChanged) {
             // Во время пролистывания полки обложки непрерывно реагируют на курсор:
             // Луч проверяется каждый кадр движения, обеспечивая живой тактильный отклик
             cachedPickIndex = renderer.pickTrack(mouseX, mouseY, g_visibleIndices, g_hoverWeights, g_shelfScroll);
@@ -2983,11 +3215,14 @@ int main() {
             }
             g_lastHoverIndex = hoverIndex;
         }
-        if (hoverIndex >= 0 &&
+        if (hoverIndex >= 0 && hoverIndex < static_cast<int>(g_hoverWeights.size()) &&
+            g_hoverWeights[hoverIndex] < 1.0f &&
             std::find(g_activeHover.begin(), g_activeHover.end(), hoverIndex) == g_activeHover.end()) {
             g_activeHover.push_back(hoverIndex);
         }
 
+        const float shelfHoverWeight = g_activeHover.empty() ? 0.0f
+            : Animation::followWeight(g_roulette.active ? 18.0f : 14.0f, dt);
         for (size_t k = 0; k < g_activeHover.size(); ) {
             const int idx = g_activeHover[k];
             if (idx < 0 || idx >= static_cast<int>(g_hoverWeights.size())) {
@@ -2998,22 +3233,11 @@ int main() {
 
             float& w = g_hoverWeights[idx];
             const float targetW = (idx == hoverIndex) ? 1.0f : 0.0f;
-            if (w == targetW) {
-                // Вес достиг цели — снимаем с анимации, сцена снова кэшируется.
-                g_activeHover[k] = g_activeHover.back();
-                g_activeHover.pop_back();
-                continue;
-            }
-
-            const float diffW = targetW - w;
-            if (std::abs(diffW) > 0.001f) {
-                const float speed = g_roulette.active ? 18.0f : 14.0f;
-                const float alpha = 1.0f - std::exp(-speed * dt);
-                w += diffW * alpha;
+            w = Animation::follow(w, targetW, shelfHoverWeight);
+            if (w != targetW) {
                 lastActiveTime = now;
                 ++k;
             } else {
-                w = targetW;
                 g_activeHover[k] = g_activeHover.back();
                 g_activeHover.pop_back();
             }
@@ -3028,7 +3252,7 @@ int main() {
             discFlightProgress = 0.0f;
         }
 
-        checkTrackEndAndAdvance(audio, discFlightProgress, now, lastActiveTime);
+        checkTrackEndAndAdvance(audio, now, lastActiveTime);
 
         int accentSourceIdx = g_roulette.active ? g_roulette.currentTrack : g_activePlayingTrack;
         glm::vec3 targetAccent = (accentSourceIdx >= 0 && accentSourceIdx < static_cast<int>(g_playlist.size()))
@@ -3037,7 +3261,9 @@ int main() {
         currentThemeAccent = renderer.getCurrentAccent();
 
         float targetHud = (!g_playlist.empty()) ? 1.0f : 0.0f;
-        hudAlpha += (targetHud - hudAlpha) * std::min(1.0f, 9.0f * dt);
+        if (hudAlpha != targetHud) {
+            hudAlpha = Animation::follow(hudAlpha, targetHud, Animation::followWeight(14.0f, dt));
+        }
 
         // ------------------ АДАПТИВНАЯ ЧАСТОТА КАДРОВ ------------------
         const bool isActivelyAnimating = (now - lastActiveTime < 0.75) ||
@@ -3045,23 +3271,23 @@ int main() {
                                          renderer.isAccentTransitioning() ||
                                          isScrolling ||
                                          g_roulette.active ||
-                                         (g_settingsAnimProgress > 0.001f && g_settingsAnimProgress < 0.999f) ||
-                                         (std::abs(targetInspect - g_inspectProgress) > 0.001f) ||
-                                         (std::abs(targetFrontFlip - g_inspectFrontFlip) > 0.001f) ||
+                                         g_settingsAnimProgress != targetSettings ||
+                                         (g_showTrackEditor && g_editorAnim != (g_editorClosing ? 0.0f : 1.0f)) ||
                                          (discFlightProgress < 1.0f && g_selectedTrack != -1) ||
                                          !g_pendingLoadQueue.empty();
 
         // ------------------ ЗАМЕР GPU И СБОР ТЕЛЕМЕТРИИ ------------------
-        if (g_gpuQueriesInitialized) {
+        if (g_gpuQueriesInitialized && g_showDebugOverlay) {
             // Собираем завершённые замеры GPU из кольцевого буфера без ожидания процессора
             for (int i = 0; i < kGpuQueryCount; ++i) {
-                if (g_gpuQueryInFlight[i] && i != g_gpuQueryWriteIdx) {
+                if (g_gpuQueryInFlight[i]) {
                     GLint available = 0;
                     glGetQueryObjectiv(g_gpuQueries[i], GL_QUERY_RESULT_AVAILABLE, &available);
                     if (available) {
                         GLuint64 elapsedNs = 0;
                         glGetQueryObjectui64v(g_gpuQueries[i], GL_QUERY_RESULT, &elapsedNs);
                         g_accumGpuTimeNs += elapsedNs;
+                        g_gpuTimings.add(static_cast<float>(elapsedNs) / 1.0e6f);
                         g_gpuQueryInFlight[i] = false;
                     }
                 }
@@ -3069,19 +3295,30 @@ int main() {
         }
 
         bool gpuQueryActive = false;
-        if (g_gpuQueriesInitialized) {
+        if (g_gpuQueriesInitialized && g_showDebugOverlay && !g_gpuQueryInFlight[g_gpuQueryWriteIdx]) {
             glBeginQuery(GL_TIME_ELAPSED, g_gpuQueries[g_gpuQueryWriteIdx]);
             g_gpuQueryInFlight[g_gpuQueryWriteIdx] = true;
             gpuQueryActive = true;
         }
 
         int rouletteHi = g_roulette.active ? g_roulette.currentTrack : -1;
-        ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
+        const bool visibleTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
 
-        renderer.renderShelf(g_playlist, g_visibleIndices, g_hoverWeights, g_shelfScroll,
-                             g_selectedTrack, g_activePlayingTrack, rouletteHi,
-                             discFlightProgress, g_inspectProgress, g_inspectFrontFlip,
-                             static_cast<float>(now), targetAccent);
+        const auto renderShelf = [&] {
+            renderer.renderShelf(g_playlist, g_coverTextures, g_visibleIndices, g_hoverWeights, g_shelfScroll,
+                                 g_selectedTrack, g_activePlayingTrack, rouletteHi,
+                                 discFlightProgress, g_inspectProgress, g_inspectFrontFlip,
+                                 static_cast<float>(now), targetAccent);
+        };
+        // A modal editor keeps the settled backdrop while its controls are rendered live.
+        const bool stableBackdrop = g_showTrackEditor && !g_editorClosing && g_editorAnim >= 1.0f && !themeMoving &&
+                                    !libraryChanged && !visibleTracksChanged && !visibleTexturesPending &&
+                                    !renderer.isAccentTransitioning() && !isScrolling;
+        const bool reuseBackdrop = stableBackdrop && g_screenBlur.reusable &&
+                                   g_screenBlur.w == w && g_screenBlur.h == h &&
+                                   g_screenBlur.activeTrack == g_activePlayingTrack &&
+                                   g_screenBlur.playing == audio.isPlaying();
+        if (!reuseBackdrop) renderShelf();
 
         io.FontDefault = (g_boldInterfaceFont && g_fontMainBold) ? g_fontMainBold : g_fontMain;
         ImGui_ImplOpenGL3_NewFrame();
@@ -3113,11 +3350,7 @@ int main() {
 
             // Воспроизведение / Пауза: Space
             if (ImGui::IsKeyPressed(ImGuiKey_Space)) {
-                if (g_activePlayingTrack != -1) {
-                    audio.togglePlayPause();
-                } else if (!g_visibleIndices.empty()) {
-                    playTrackAndFetchLyrics(g_visibleIndices[0], audio, discFlightProgress);
-                }
+                togglePlayback(audio, g_visibleIndices.empty() ? -1 : g_visibleIndices.front());
                 lastActiveTime = now;
             }
 
@@ -3127,8 +3360,7 @@ int main() {
                 (!ctrl && ImGui::IsKeyPressed(ImGuiKey_Period))) {
                 const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
                 int nextIdx = getNextTrackIndex(listToUse, true);
-                if (nextIdx >= 0) {
-                    playTrackAndFetchLyrics(nextIdx, audio, discFlightProgress);
+                if (nextIdx >= 0 && requestTrackPlayback(nextIdx, audio)) {
                     focusTrackOnShelf(nextIdx, g_visibleIndices);
                 }
                 lastActiveTime = now;
@@ -3138,13 +3370,12 @@ int main() {
             if ((ctrl && ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) ||
                 ImGui::IsKeyPressed(ImGuiKey_P) ||
                 (!ctrl && ImGui::IsKeyPressed(ImGuiKey_Comma))) {
-                if (audio.getPlaybackPosition() > 3.0f) {
+                if (g_pendingPlayback.path.empty() && audio.getPlaybackPosition() > 3.0f) {
                     audio.seekTo(0.0f);
                 } else {
                     const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
                     int prevIdx = getPrevTrackIndex(listToUse);
-                    if (prevIdx >= 0) {
-                        playTrackAndFetchLyrics(prevIdx, audio, discFlightProgress);
+                    if (prevIdx >= 0 && requestTrackPlayback(prevIdx, audio)) {
                         focusTrackOnShelf(prevIdx, g_visibleIndices);
                     }
                 }
@@ -3206,17 +3437,13 @@ int main() {
 
             // Рулетка случайного выбора: R (без Ctrl)
             if (!ctrl && ImGui::IsKeyPressed(ImGuiKey_R) && !g_visibleIndices.empty()) {
-                startRandomRoulette(g_visibleIndices, audio, discFlightProgress);
+                startRandomRoulette(g_visibleIndices, audio);
                 lastActiveTime = now;
             }
 
             // Добавить файлы (Ctrl+O) / папку (Ctrl+Shift+O)
             if (ctrl && ImGui::IsKeyPressed(ImGuiKey_O)) {
-                if (shift) {
-                    openFolderDialog(hwnd);
-                } else {
-                    openFileDialog(hwnd);
-                }
+                fileDialog = shift ? FileDialog::Folder : FileDialog::Tracks;
                 lastActiveTime = now;
             }
 
@@ -3235,26 +3462,28 @@ int main() {
                 } else if (g_searchQuery[0] != '\0') {
                     g_searchQuery[0] = '\0';
                     g_searchDirty = true;
-                    YandexMusicManager::instance().clearSearchResults();
+                    resetYandexSearch();
                 }
                 lastActiveTime = now;
             }
         }
 
         // ================== 1. ЗАДНЯЯ СТОРОНА 3D-БОКСА: АВТОПОИСК ТЕКСТА И РЕЖИМ КАРАОКЕ ==================
-        if (g_inspectProgress > 0.40f && !g_playlist.empty()) {
+        const float backAlpha = glm::smoothstep(0.60f, 1.0f, g_inspectProgress)
+                              * (1.0f - glm::smoothstep(0.0f, 0.16f, g_inspectFrontFlip));
+        if (backAlpha > 0.0f && !g_playlist.empty()) {
             const auto& curTrack = g_playlist[displayTrackIdx];
-            triggerAutoLyricsForTrack(displayTrackIdx, audio);
-
             glm::vec4 boxRect = renderer.getInspectBoxScreenRect();
             float boxW = boxRect.z - boxRect.x;
             float boxH = boxRect.w - boxRect.y;
 
-            // Плавное проявление контента задней стороны по мере разворота бокса
-            float backAlpha = std::clamp((g_inspectProgress - 0.40f) / 0.60f, 0.0f, 1.0f);
-
-            if (backAlpha > 0.02f && boxW > 120.0f && boxH > 120.0f) {
-                LyricsResult lyr = g_lyricsFetcher.getLyrics(curTrack.widePath);
+            if (boxW > 120.0f && boxH > 120.0f) {
+                auto lyricsSnapshot = g_lyricsFetcher.getLyrics(curTrack.widePath);
+                if (lyricsSnapshot->status == LyricsStatus::None) {
+                    triggerAutoLyricsForTrack(displayTrackIdx, audio);
+                    lyricsSnapshot = g_lyricsFetcher.getLyrics(curTrack.widePath);
+                }
+                const auto& lyr = *lyricsSnapshot;
 
                 // Определение масштаба: 0 = стандарт (оконный ~800p), 1 = средний (1080p), 2 = крупный (1440p QHD / 4K)
                 int scaleTier = 0;
@@ -3279,6 +3508,7 @@ int main() {
                 ImGui::SetNextWindowSize(ImVec2(boxW, boxH), ImGuiCond_Always);
 
                 ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f)); // Прозрачный — лежит прямо на 3D-грани бокса!
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
                 ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
                 ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.45f * backAlpha));
@@ -3332,6 +3562,9 @@ int main() {
                 float btnSz = (scaleTier == 2) ? 30.0f : ((scaleTier == 1) ? 26.0f : 24.0f);
                 float closeBtnX = boxW - btnSz - (scaleTier == 2 ? 16.0f : 12.0f);
                 float btnY = (scaleTier == 2) ? 12.0f : ((scaleTier == 1) ? 11.0f : 10.0f);
+                ImVec4 buttonText = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+                buttonText.w *= backAlpha;
+                ImGui::PushStyleColor(ImGuiCol_Text, buttonText);
                 ImGui::SetCursorPos(ImVec2(closeBtnX, btnY));
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.08f * backAlpha));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.22f, 0.28f, 0.85f * backAlpha));
@@ -3349,9 +3582,9 @@ int main() {
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.90f * backAlpha));
                 if (ImGui::Button("R##RetryLyrics", ImVec2(btnSz, btnSz))) {
                     int durSec = static_cast<int>(std::round(audio.getDuration()));
-                    g_lyricsFetcher.forceRefresh(curTrack.widePath, curTrack.title, curTrack.artist, durSec, curTrack.embeddedLyrics);
+                    g_lyricsFetcher.forceRefresh(curTrack.widePath, curTrack.title, curTrack.artist, durSec, curTrack.hasEmbeddedLyrics);
                 }
-                ImGui::PopStyleColor(3);
+                ImGui::PopStyleColor(4);
 
                 // Бейдж режима (KARAOKE • LRCLIB / TEXT • GENIUS)
                 std::string badgeStr = lyr.sourceBadge.empty() ? "LYRICS" : lyr.sourceBadge;
@@ -3467,8 +3700,31 @@ int main() {
 
                 ImGui::SetCursorPos(ImVec2(platePadX, contentTop));
 
+                static std::wstring lyricsScrollPath;
+                static LyricsStatus lyricsScrollStatus = LyricsStatus::None;
+                const bool lyricsReady = lyr.status == LyricsStatus::FoundPlain || lyr.status == LyricsStatus::FoundSynced;
+                if (lyricsScrollPath != curTrack.widePath || (lyricsReady && lyricsScrollStatus != lyr.status)) {
+                    lyricsScrollPath = curTrack.widePath;
+                    lyricsScrollStatus = lyr.status;
+                    ImGui::SetNextWindowScroll(ImVec2(0, 0));
+                }
                 ImGui::BeginChild("##LyricsScrollRegion", ImVec2(boxW - platePadX * 2.0f, contentH), false, ImGuiWindowFlags_NoScrollbar);
                 float regionW = ImGui::GetWindowWidth() - 16.0f;
+                static LyricsLayout lyricsLayout;
+                const bool syncedLyrics = lyr.status == LyricsStatus::FoundSynced;
+                float wrapWidth = regionW - (syncedLyrics ? 24.0f : 20.0f);
+                // Reuse layout across nearby widths while the back of the box is moving.
+                if (g_inspectProgress != targetInspect || g_inspectFrontFlip != targetFrontFlip) {
+                    wrapWidth = std::floor(wrapWidth / 24.0f) * 24.0f;
+                }
+                ImFont* regular = fontLyrics ? fontLyrics : ImGui::GetFont();
+                ImFont* activeFont = fontKaraoke ? fontKaraoke : ImGui::GetFont();
+                ImFont* headingFont = fontTitle ? fontTitle : ImGui::GetFont();
+                const float fontScale = ImGui::GetFontSize() / ImGui::GetFont()->FontSize;
+                if (!lyr.lines.empty()) {
+                    lyricsLayout.update(lyricsSnapshot, std::max(1.0f, std::floor(wrapWidth)), scaleTier,
+                                        regular, activeFont, headingFont, fontScale);
+                }
 
                 if (lyr.status == LyricsStatus::Loading) {
                     lastActiveTime = now;
@@ -3507,34 +3763,26 @@ int main() {
                 } else if (lyr.status == LyricsStatus::FoundSynced) {
                     // --- РЕЖИМ КАРАОКЕ С ТАЙМКОДАМИ И КЛИКОМ ДЛЯ ПЕРЕМОТКИ ---
                     float curSec = audio.getPlaybackPosition();
-                    int activeIdx = -1;
-                    for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
-                        if (curSec + 0.12f >= lyr.lines[i].timeSec) {
-                            activeIdx = i;
-                        } else {
-                            break;
-                        }
-                    }
+                    const auto nextLine = std::upper_bound(lyr.lines.begin(), lyr.lines.end(), curSec + 0.12f,
+                        [](float time, const LyricLine& line) { return time < line.timeSec; });
+                    const int activeIdx = static_cast<int>(nextLine - lyr.lines.begin()) - 1;
 
                     ImGui::Dummy(ImVec2(1.0f, contentH * 0.35f));
-                    float activeLineCenterY = 0.0f;
+                    const float originY = ImGui::GetCursorPosY();
+                    const ImVec2 origin = ImGui::GetCursorScreenPos();
+                    ImDrawList* cdl = ImGui::GetWindowDrawList();
+                    const auto [first, end] = lyricsLayout.visibleRows(cdl->GetClipRectMin().y - origin.y - 4.0f,
+                                                                     cdl->GetClipRectMax().y - origin.y + 4.0f, activeIdx);
 
-                    for (int i = 0; i < static_cast<int>(lyr.lines.size()); ++i) {
+                    for (int i = first; i < end; ++i) {
                         bool isCurrent = (i == activeIdx);
                         int dist = (activeIdx >= 0) ? std::abs(i - activeIdx) : i;
-
-                        ImFont* curFont = isCurrent ? fontKaraoke : fontLyrics;
-                        if (curFont) ImGui::PushFont(curFont);
-
+                        ImFont* curFont = isCurrent ? activeFont : regular;
                         const std::string& txt = lyr.lines[i].text;
-                        ImVec2 wrapSz = ImGui::CalcTextSize(txt.c_str(), nullptr, false, regionW - 24.0f);
-                        float extraRowPad = (scaleTier == 2) ? (isCurrent ? 28.0f : 20.0f) : ((scaleTier == 1) ? (isCurrent ? 24.0f : 16.0f) : (isCurrent ? 20.0f : 14.0f));
-                        float rowH = wrapSz.y + extraRowPad;
-
-                        float rowYStart = ImGui::GetCursorPosY();
-                        if (isCurrent) {
-                            activeLineCenterY = rowYStart + rowH * 0.5f;
-                        }
+                        const auto& row = lyricsLayout.row(i);
+                        const ImVec2 wrapSz = isCurrent ? row.activeText : row.text;
+                        const float rowH = isCurrent ? row.activeHeight : row.height;
+                        ImGui::SetCursorPosY(originY + lyricsLayout.offset(i, activeIdx));
 
                         ImGui::PushID(i);
                         ImVec2 rowScreenPos = ImGui::GetCursorScreenPos();
@@ -3547,7 +3795,6 @@ int main() {
                         bool lineHovered = ImGui::IsItemHovered();
                         ImGui::PopID();
 
-                        ImDrawList* cdl = ImGui::GetWindowDrawList();
                         if (isCurrent) {
                             float nextTime = (i + 1 < static_cast<int>(lyr.lines.size()))
                                 ? lyr.lines[i + 1].timeSec
@@ -3623,90 +3870,61 @@ int main() {
                             : ImVec4(0.88f, 0.92f, 0.98f, lineAlpha * backAlpha);
 
                         float textX = std::max(12.0f, (regionW - wrapSz.x) * 0.5f);
-                        float textY = rowYStart + (rowH - wrapSz.y) * 0.5f - (isCurrent ? 2.0f : 0.0f);
-
-                        // Напечатанный текст песни
-                        ImGui::SetCursorPos(ImVec2(textX, textY));
-                        ImGui::PushTextWrapPos(regionW - 12.0f);
-                        ImGui::TextColored(textCol, "%s", txt.c_str());
-                        ImGui::PopTextWrapPos();
-
-                        float rowGap = (scaleTier == 2) ? 6.0f : 4.0f;
-                        ImGui::SetCursorPosY(rowYStart + rowH + rowGap);
-
-                        if (curFont) ImGui::PopFont();
+                        const float textY = rowScreenPos.y + (rowH - wrapSz.y) * 0.5f - (isCurrent ? 2.0f : 0.0f);
+                        cdl->AddText(curFont, curFont->FontSize * fontScale, ImVec2(rowScreenPos.x + textX, textY),
+                                     ImColor(textCol), txt.data(), txt.data() + txt.size(), lyricsLayout.textWidth());
                     }
 
+                    ImGui::SetCursorPosY(originY + lyricsLayout.offset(static_cast<int>(lyr.lines.size()), activeIdx));
                     ImGui::Dummy(ImVec2(1.0f, contentH * 0.40f));
 
                     // Плавная автопрокрутка караоке к текущей строке (если пользователь не крутит колесо вручную)
                     if (activeIdx >= 0 && io.MouseWheel == 0.0f) {
-                        float targetScrollY = std::max(0.0f, activeLineCenterY - contentH * 0.45f);
-                        float curScrollY = ImGui::GetScrollY();
-                        float newScrollY = curScrollY + (targetScrollY - curScrollY) * std::min(1.0f, 7.5f * dt);
-                        ImGui::SetScrollY(newScrollY);
+                        const float activeLineCenterY = originY + lyricsLayout.offset(activeIdx, activeIdx) +
+                                                        lyricsLayout.row(activeIdx).activeHeight * 0.5f;
+                        const float targetScrollY = std::clamp(std::round(activeLineCenterY - contentH * 0.45f),
+                                                               0.0f, ImGui::GetScrollMaxY());
+                        const float curScrollY = ImGui::GetScrollY();
+                        if (curScrollY != targetScrollY) {
+                            float newScrollY = Animation::follow(curScrollY, targetScrollY,
+                                                                 Animation::followWeight(8.0f, dt), 1.0f);
+                            // ImGui округляет прокрутку до пикселя: короткий шаг иначе теряется.
+                            if (std::abs(newScrollY - curScrollY) < 0.5f) {
+                                newScrollY = Animation::advance(curScrollY, targetScrollY, 1.0f);
+                            }
+                            ImGui::SetScrollY(newScrollY);
+                        }
                     }
                 } else {
                     // --- ОБЫЧНЫЙ ТЕКСТ ПЕСНИ (GENIUS / LRCLIB PLAIN) ---
                     ImGui::Dummy(ImVec2(1.0f, 8.0f));
                     ImDrawList* cdl = ImGui::GetWindowDrawList();
-
-                    for (size_t i = 0; i < lyr.lines.size(); ++i) {
+                    const float originY = ImGui::GetCursorPosY();
+                    const ImVec2 origin = ImGui::GetCursorScreenPos();
+                    const auto [first, end] = lyricsLayout.visibleRows(cdl->GetClipRectMin().y - origin.y,
+                                                                     cdl->GetClipRectMax().y - origin.y, -1);
+                    for (int i = first; i < end; ++i) {
                         const std::string& txt = lyr.lines[i].text;
-                        if (txt.empty()) {
-                            ImGui::Dummy(ImVec2(1.0f, 14.0f));
-                            continue;
-                        }
-                        bool isSectionHeader = (txt.front() == '[' && txt.back() == ']');
-
-                        if (isSectionHeader) {
-                            // Секция-заголовок: крупный жирный шрифт + акцентная подчёркивающая линия
-                            ImGui::Dummy(ImVec2(1.0f, 10.0f));
-                            if (fontTitle) ImGui::PushFont(fontTitle);
-
-                            ImVec2 wrapSz = ImGui::CalcTextSize(txt.c_str(), nullptr, false, regionW - 20.0f);
-                            float textX = std::max(10.0f, (regionW - wrapSz.x) * 0.5f);
-
-                            ImGui::SetCursorPosX(textX);
-                            ImGui::PushTextWrapPos(regionW - 10.0f);
-                            ImGui::TextColored(ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, backAlpha), "%s", txt.c_str());
-                            ImGui::PopTextWrapPos();
-
-                            // Акцентная подчёркивающая линия под заголовком секции
-                            ImVec2 lineStart = ImGui::GetCursorScreenPos();
-                            float lineW = std::min(wrapSz.x + 24.0f, regionW - 20.0f);
-                            float lineX = lineStart.x + (regionW - lineW) * 0.5f - 8.0f;
-                            float lineThick = (scaleTier == 2) ? 2.0f : 1.5f;
-                            cdl->AddLine(
-                                ImVec2(lineX, lineStart.y + 3.0f),
-                                ImVec2(lineX + lineW, lineStart.y + 3.0f),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.50f * backAlpha),
-                                lineThick
-                            );
-                            ImGui::Dummy(ImVec2(1.0f, 8.0f));
-
-                            if (fontTitle) ImGui::PopFont();
-                        } else {
-                            // Обычная строка текста
-                            if (fontLyrics) ImGui::PushFont(fontLyrics);
-
-                            ImVec2 wrapSz = ImGui::CalcTextSize(txt.c_str(), nullptr, false, regionW - 20.0f);
-                            float textX = std::max(10.0f, (regionW - wrapSz.x) * 0.5f);
-                            float shadowY = ImGui::GetCursorPosY();
-
-                            // Основной текст
-                            ImGui::SetCursorPosX(textX);
-                            ImGui::SetCursorPosY(shadowY);
-                            ImGui::PushTextWrapPos(regionW - 10.0f);
-                            ImGui::TextColored(ImVec4(0.94f, 0.96f, 1.0f, 0.95f * backAlpha), "%s", txt.c_str());
-                            ImGui::PopTextWrapPos();
-
-                            float rowGap = (scaleTier == 2) ? 6.0f : 4.0f;
-                            ImGui::SetCursorPosY(shadowY + wrapSz.y + rowGap);
-
-                            if (fontLyrics) ImGui::PopFont();
+                        if (txt.empty()) continue;
+                        const auto& row = lyricsLayout.row(i);
+                        ImFont* font = row.heading ? headingFont : regular;
+                        const float centerX = origin.x + regionW * 0.5f;
+                        const float textX = centerX - row.text.x * 0.5f;
+                        const float textY = origin.y + row.offset + (row.heading ? 10.0f : 0.0f);
+                        const ImColor color = row.heading
+                            ? ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, backAlpha)
+                            : ImColor(0.94f, 0.96f, 1.0f, 0.95f * backAlpha);
+                        cdl->AddText(font, font->FontSize * fontScale, ImVec2(textX, textY), color,
+                                     txt.data(), txt.data() + txt.size(), lyricsLayout.textWidth());
+                        if (row.heading) {
+                            const float lineHalfWidth = std::min(row.text.x + 24.0f, regionW - 20.0f) * 0.5f;
+                            const float lineY = textY + row.text.y + 5.0f;
+                            cdl->AddLine(ImVec2(centerX - lineHalfWidth, lineY), ImVec2(centerX + lineHalfWidth, lineY),
+                                         ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.50f * backAlpha),
+                                         scaleTier == 2 ? 2.0f : 1.5f);
                         }
                     }
+                    ImGui::SetCursorPosY(originY + lyricsLayout.offset(static_cast<int>(lyr.lines.size()), -1));
                     ImGui::Dummy(ImVec2(1.0f, 20.0f));
                 }
 
@@ -3806,7 +4024,7 @@ int main() {
 
                 if (fontBase) ImGui::PopFont();
                 ImGui::End();
-                ImGui::PopStyleColor(6);
+                ImGui::PopStyleColor(7);
             }
         }
 
@@ -3814,15 +4032,17 @@ int main() {
         int bestHoverSlot = -1;
         float bestHoverWeight = 0.04f;
         if (g_inspectProgress < 0.1f) {
-            for (size_t slot = 0; slot < g_visibleIndices.size(); ++slot) {
-                int rIdx = g_visibleIndices[slot];
-                if (rIdx >= 0 && rIdx < static_cast<int>(g_hoverWeights.size())) {
-                    if (g_hoverWeights[rIdx] > bestHoverWeight) {
-                        bestHoverWeight = g_hoverWeights[rIdx];
-                        bestHoverSlot = static_cast<int>(slot);
-                    }
+            auto considerHover = [&](int index) {
+                if (index < 0 || index >= static_cast<int>(g_hoverWeights.size()) ||
+                    g_hoverWeights[index] <= bestHoverWeight) return;
+                const auto slot = std::lower_bound(g_visibleIndices.begin(), g_visibleIndices.end(), index);
+                if (slot != g_visibleIndices.end() && *slot == index) {
+                    bestHoverWeight = g_hoverWeights[index];
+                    bestHoverSlot = static_cast<int>(slot - g_visibleIndices.begin());
                 }
-            }
+            };
+            considerHover(hoverIndex);
+            for (int index : g_activeHover) considerHover(index);
         }
 
         if (bestHoverSlot != -1) {
@@ -3836,7 +4056,7 @@ int main() {
                 float bounce = std::sin(static_cast<float>(now) * 18.0f) * 4.0f;
                 ImVec2 tip(topAnchor.x, topAnchor.y - 10.0f + bounce);
                 ImU32 ptrCol = ImColor(ht.accentColor.r, ht.accentColor.g, ht.accentColor.b, 1.0f);
-                bgDl->AddTriangleFilled(
+                drawTriangle(bgDl,
                     ImVec2(tip.x - 11.0f, tip.y - 16.0f),
                     ImVec2(tip.x + 11.0f, tip.y - 16.0f),
                     tip,
@@ -3860,7 +4080,8 @@ int main() {
             ImGui::SetNextWindowPos(ImVec2(popX, popY), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(popupW, popupH), ImGuiCond_Always);
 
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.13f, 0.94f * alpha));
+            const float boxHintLight = surfaceLight(popX + popupW * 0.5f, popY + popupH * 0.5f);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.94f * alpha), ImVec4(0.97f, 0.97f, 0.97f, 0.94f * alpha), boxHintLight));
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(ht.accentColor.r, ht.accentColor.g, ht.accentColor.b, 0.65f * alpha));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
 
@@ -3873,10 +4094,10 @@ int main() {
             float startY = (popupH - totalTextH) * 0.5f;
 
             ImGui::SetCursorPos(ImVec2((popupW - tSz.x) * 0.5f, startY));
-            ImGui::TextColored(ImVec4(0.98f, 0.99f, 1.0f, alpha), "%s", titleText.c_str());
+            ImGui::TextColored(ImLerp(ImVec4(0.98f, 0.99f, 1.0f, alpha), ImVec4(0.16f, 0.18f, 0.22f, alpha), boxHintLight), "%s", titleText.c_str());
 
             ImGui::SetCursorPos(ImVec2((popupW - aSz.x) * 0.5f, startY + lineH + 2.0f));
-            ImGui::TextColored(ImVec4(0.68f, 0.74f, 0.84f, alpha), "%s", artistText.c_str());
+            ImGui::TextColored(ImLerp(ImVec4(0.68f, 0.74f, 0.84f, alpha), ImVec4(0.16f, 0.18f, 0.22f, alpha), boxHintLight), "%s", artistText.c_str());
 
             ImGui::End();
             ImGui::PopStyleVar();
@@ -3893,7 +4114,8 @@ int main() {
         const float leftCtrlW = 50.0f;
         ImGui::SetNextWindowPos(ImVec2(18.0f, topBarY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.14f, 0.88f));
+        const float rouletteLight = surfaceLight(18.0f + leftCtrlW * 0.5f, topBarY + topBarH * 0.5f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), rouletteLight));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
         ImGui::Begin("##RouletteControlsPill", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -3907,11 +4129,11 @@ int main() {
             ImVec4 accCol(rAcc.r, rAcc.g, rAcc.b, 1.0f);
 
             ImGui::SetCursorPos(ImVec2(bx, by));
-            if (IconButton("##TopRouletteBtn", IconType::Dice, ImVec2(btnW, btnH), g_roulette.active, accCol, 1.0f)) {
-                startRandomRoulette(g_visibleIndices, audio, discFlightProgress);
+            if (IconButton("##TopRouletteBtn", IconType::Dice, ImVec2(btnW, btnH), g_roulette.active, accCol, 1.0f, false, 0.0f, rouletteLight)) {
+                startRandomRoulette(g_visibleIndices, audio);
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Случайный трек");
+                showItemTooltip("Случайный трек");
             }
         }
         ImGui::End();
@@ -3921,7 +4143,8 @@ int main() {
         const float setPillY = topBarY + topBarH + 8.0f;
         ImGui::SetNextWindowPos(ImVec2(18.0f, setPillY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.14f, 0.88f));
+        const float gearLight = surfaceLight(18.0f + leftCtrlW * 0.5f, setPillY + topBarH * 0.5f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), gearLight));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
         ImGui::Begin("##SettingsControlsPill", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -3935,35 +4158,23 @@ int main() {
             ImVec4 accCol(sAcc.r, sAcc.g, sAcc.b, 1.0f);
 
             ImGui::SetCursorPos(ImVec2(bx, by));
-            if (IconButton("##TopSettingsBtn", IconType::Settings, ImVec2(btnW, btnH), g_showSettingsWindow, accCol, 1.0f)) {
+            if (IconButton("##TopSettingsBtn", IconType::Settings, ImVec2(btnW, btnH), g_showSettingsWindow, accCol, 1.0f, false, 0.0f, gearLight)) {
                 g_showSettingsWindow = !g_showSettingsWindow;
                 lastActiveTime = now;
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Настройки");
+                showItemTooltip("Настройки");
             }
         }
         ImGui::End();
         ImGui::PopStyleColor(2);
 
-        // Плавная анимация шестерёнки и появления окна настроек
-        {
-            float targetSetProg = g_showSettingsWindow ? 1.0f : 0.0f;
-            float setSpeed = g_showSettingsWindow ? 18.0f : 20.0f;
-            g_settingsAnimProgress += (targetSetProg - g_settingsAnimProgress) * std::min(1.0f, setSpeed * dt);
-            if (!g_showSettingsWindow && g_settingsAnimProgress < 0.005f) {
-                g_settingsAnimProgress = 0.0f;
-            }
-
-            float targetGear = g_showSettingsWindow ? 3.14159265f : 0.0f;
-            g_settingsGearRotation += (targetGear - g_settingsGearRotation) * std::min(1.0f, 18.0f * dt);
-        }
 
         // ------------------ ПЛАВНО ВСПЛЫВАЮЩЕЕ ОКНО НАСТРОЕК ------------------
         if (g_settingsAnimProgress > 0.005f) {
-            float setEase = 1.0f - std::pow(1.0f - g_settingsAnimProgress, 3.0f);
+            const float setEase = Animation::smoothStep(g_settingsAnimProgress);
             float setWinW = 380.0f;
-            float setWinH = 342.0f;
+            float setWinH = 382.0f;
             float startX = 18.0f + leftCtrlW + 10.0f;
             float curWinX = startX - (1.0f - setEase) * 20.0f;
             float curWinY = setPillY;
@@ -3977,9 +4188,13 @@ int main() {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 16.0f));
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 9.0f));
 
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.13f, 0.96f * setEase));
+            const float settingsLight = surfaceLight(curWinX + setWinW * 0.5f, curWinY + setWinH * 0.5f);
+            const ImVec4 settingsInk = ImLerp(ImVec4(0.85f, 0.88f, 0.95f, setEase), ImVec4(0.13f, 0.16f, 0.22f, setEase), settingsLight);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.96f * setEase),
+                                  ImVec4(0.96f, 0.97f, 0.98f, 0.74f * setEase),
+                                  settingsLight));
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.40f * setEase));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.97f, 1.0f, setEase));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.95f, 0.97f, 1.0f, setEase), settingsInk, settingsLight));
 
             ImGui::Begin("##PlayerSettingsFlyout", nullptr,
                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -3991,7 +4206,7 @@ int main() {
 
                 // Шапка настроек
                 ImGui::SetCursorPos(ImVec2(18.0f, 14.0f));
-                ImGui::TextColored(ImVec4(setAcc.r, setAcc.g, setAcc.b, setEase), "НАСТРОЙКИ");
+                ImGui::TextColored(ImLerp(ImVec4(setAcc.r, setAcc.g, setAcc.b, setEase), settingsInk, settingsLight), "НАСТРОЙКИ");
 
                 // Кнопка закрытия [X]
                 ImGui::SetCursorPos(ImVec2(setWinW - 32.0f, 10.0f));
@@ -4015,7 +4230,7 @@ int main() {
                 ImGui::SetCursorPosY(48.0f);
 
                 // 1. Сглаживание (Anti-aliasing)
-                ImGui::TextColored(ImVec4(0.85f, 0.88f, 0.95f, setEase), "Сглаживание сцены:");
+                ImGui::TextColored(settingsInk, "Сглаживание сцены:");
                 AAMode curAA = renderer.getAAMode();
                 const float segW = (setWinW - 36.0f - 12.0f) / 3.0f;
                 const float segH = 26.0f;
@@ -4023,10 +4238,10 @@ int main() {
                 auto renderSegBtn = [&](const char* label, const char* id, bool isSel, AAMode targetMode) {
                     ImVec4 btnBg = isSel
                         ? ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.85f * setEase)
-                        : ImVec4(1.0f, 1.0f, 1.0f, 0.07f * setEase);
+                        : ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.07f * setEase), ImVec4(0.12f, 0.15f, 0.20f, 0.12f * setEase), settingsLight);
                     ImVec4 textCol = isSel
                         ? ImVec4(1.0f, 1.0f, 1.0f, setEase)
-                        : ImVec4(0.78f, 0.82f, 0.90f, 0.85f * setEase);
+                        : ImLerp(ImVec4(0.78f, 0.82f, 0.90f, 0.85f * setEase), settingsInk, settingsLight);
 
                     ImGui::PushStyleColor(ImGuiCol_Button, btnBg);
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, isSel ? btnBg : ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.35f * setEase));
@@ -4052,10 +4267,20 @@ int main() {
 
                 ImGui::Spacing();
 
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(settingsInk, "Светлая тема:");
+                ImGui::SameLine(setWinW - 66.0f);
+                if (AnimatedToggle("##LightThemeToggle", &g_lightTheme, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                    g_screenBlur.reusable = false;
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
+                ImGui::Spacing();
+
                 // 2. Отражения под боксами
                 bool reflOn = renderer.isReflectionsEnabled();
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(ImVec4(0.85f, 0.88f, 0.95f, setEase), "Отражения под боксами:");
+                ImGui::TextColored(settingsInk, "Отражения под боксами:");
                 ImGui::SameLine(setWinW - 66.0f);
                 if (AnimatedToggle("##ReflToggle", &reflOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
                     renderer.setReflectionsEnabled(reflOn);
@@ -4069,7 +4294,7 @@ int main() {
                 // 3. Жирный шрифт интерфейса
                 bool boldOn = g_boldInterfaceFont;
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(ImVec4(0.85f, 0.88f, 0.95f, setEase), "Жирный шрифт интерфейса:");
+                ImGui::TextColored(settingsInk, "Жирный шрифт интерфейса:");
                 ImGui::SameLine(setWinW - 66.0f);
                 if (AnimatedToggle("##BoldToggle", &boldOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
                     g_boldInterfaceFont = boldOn;
@@ -4082,7 +4307,7 @@ int main() {
                 // 4. Параллакс камеры
                 bool parallaxOn = renderer.isParallaxEnabled();
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(ImVec4(0.85f, 0.88f, 0.95f, setEase), "Параллакс камеры:");
+                ImGui::TextColored(settingsInk, "Параллакс камеры:");
                 ImGui::SameLine(setWinW - 66.0f);
                 if (AnimatedToggle("##ParallaxToggle", &parallaxOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
                     renderer.setParallaxEnabled(parallaxOn);
@@ -4096,7 +4321,7 @@ int main() {
                 // 5. Плавный переход между треками
                 bool crossfadeOn = audio.isCrossfadeEnabled();
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(ImVec4(0.85f, 0.88f, 0.95f, setEase), "Плавный переход между треками:");
+                ImGui::TextColored(settingsInk, "Плавный переход между треками:");
                 ImGui::SameLine(setWinW - 66.0f);
                 if (AnimatedToggle("##CrossfadeToggle", &crossfadeOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
                     audio.setCrossfadeEnabled(crossfadeOn);
@@ -4109,7 +4334,7 @@ int main() {
                 // 6. Улучшение звука (Студийный Crystalizer + 32-bit Soft Limiter)
                 bool enhanceOn = audio.isAudioEnhanceEnabled();
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(ImVec4(0.85f, 0.88f, 0.95f, setEase), "Улучшение звука:");
+                ImGui::TextColored(settingsInk, "Улучшение звука:");
                 ImGui::SameLine(setWinW - 66.0f);
                 if (AnimatedToggle("##AudioEnhanceToggle", &enhanceOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
                     audio.setAudioEnhanceEnabled(enhanceOn);
@@ -4117,7 +4342,7 @@ int main() {
                     lastActiveTime = now;
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Студийный Crystalizer (воздух и прозрачность) + 32-bit Soft Limiter (защита от клиппинга)");
+                    showItemTooltip("Студийный Crystalizer (воздух и прозрачность) + 32-bit Soft Limiter (защита от клиппинга)");
                 }
             }
             ImGui::End();
@@ -4142,14 +4367,17 @@ int main() {
 
         glm::vec3 topBarAcc = renderer.getAccentAtScreenPos(glm::vec2(w * 0.5f, topBarY + topBarH * 0.5f));
 
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.14f, 0.90f));
+        const float topLight = surfaceLight(w * 0.5f, topBarY + topBarH * 0.5f);
+        const ImVec4 topInk(0.14f, 0.17f, 0.22f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.90f),
+                              ImVec4(0.82f + 0.14f * topBarAcc.r, 0.83f + 0.14f * topBarAcc.g, 0.85f + 0.14f * topBarAcc.b, 0.63f), topLight));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.99f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(0.52f, 0.56f, 0.65f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.95f, 0.96f, 0.99f, 1.0f), topInk, topLight));
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImLerp(ImVec4(0.52f, 0.56f, 0.65f, 1.0f), ImVec4(0.28f, 0.32f, 0.38f, 1.0f), topLight));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(topBarAcc.r * 0.8f, topBarAcc.g * 0.8f, topBarAcc.b * 0.8f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.08f), ImVec4(0.12f, 0.15f, 0.20f, 0.08f), topLight));
 
         float fontH = ImGui::GetFontSize();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, (itemH - fontH) * 0.5f));
@@ -4162,16 +4390,18 @@ int main() {
         ImVec4 accCol(topBarAcc.r, topBarAcc.g, topBarAcc.b, 1.0f);
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
         if (ImGui::Button("+ Файлы", ImVec2(74.0f, itemH))) {
-            openFileDialog(hwnd);
+            fileDialog = FileDialog::Tracks;
         }
+        ImGui::PopStyleColor();
         curX += 74.0f + 6.0f;
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.20f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.10f), ImVec4(0.12f, 0.15f, 0.20f, 0.10f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.20f), ImVec4(0.12f, 0.15f, 0.20f, 0.20f), topLight));
         if (ImGui::Button("+ Папка", ImVec2(74.0f, itemH))) {
-            openFolderDialog(hwnd);
+            fileDialog = FileDialog::Folder;
         }
         ImGui::PopStyleColor(2);
         curX += 74.0f + 8.0f;
@@ -4205,13 +4435,15 @@ int main() {
         if (ImGui::InputTextWithHint("##SearchInput", searchHint, g_searchQuery, sizeof(g_searchQuery), ImGuiInputTextFlags_EnterReturnsTrue)) {
             g_searchDirty = true;
             if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
-                YandexMusicManager::instance().searchAsync(g_searchQuery);
+                submitYandexSearch();
             }
         } else if (ImGui::IsItemEdited()) {
             g_searchDirty = true;
         }
 
         bool searchActive = ImGui::IsItemActive();
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_PopupBg),
+                                                    ImVec4(0.95f, 0.96f, 0.98f, 0.97f), topLight));
         if (ImGui::BeginPopupContextItem("##SearchInputCtx")) {
             if (ImGui::MenuItem("Вставить (Ctrl+V)")) {
                 std::string clip = AppGetClipboardUtf8Clean();
@@ -4219,7 +4451,7 @@ int main() {
                     strncpy_s(g_searchQuery, sizeof(g_searchQuery), clip.c_str(), _TRUNCATE);
                     g_searchDirty = true;
                     if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
-                        YandexMusicManager::instance().searchAsync(g_searchQuery);
+                        submitYandexSearch();
                     }
                 }
             }
@@ -4227,11 +4459,12 @@ int main() {
                 if (ImGui::MenuItem("Очистить")) {
                     g_searchQuery[0] = '\0';
                     g_searchDirty = true;
-                    YandexMusicManager::instance().clearSearchResults();
+                    resetYandexSearch();
                 }
             }
             ImGui::EndPopup();
         }
+        ImGui::PopStyleColor();
 
         if (searchActive && (ImGui::GetIO().KeyCtrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000)) &&
             (ImGui::IsKeyPressed(ImGuiKey_V) || (GetAsyncKeyState(0x56) & 0x0001))) {
@@ -4240,7 +4473,7 @@ int main() {
                 strncpy_s(g_searchQuery, sizeof(g_searchQuery), clip.c_str(), _TRUNCATE);
                 g_searchDirty = true;
                 if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
-                    YandexMusicManager::instance().searchAsync(g_searchQuery);
+                    submitYandexSearch();
                 }
             }
         }
@@ -4251,21 +4484,22 @@ int main() {
 
         if (hasClearBtn) {
             ImGui::SetCursorPos(ImVec2(curX, itemY));
-            if (IconButton("##ClearSearch", IconType::CloseWin, ImVec2(24.0f, itemH), false, ImVec4(1.0f, 1.0f, 1.0f, 0.75f), 1.0f)) {
+            if (IconButton("##ClearSearch", IconType::CloseWin, ImVec2(24.0f, itemH), false, ImVec4(1.0f, 1.0f, 1.0f, 0.75f), 1.0f, false, 0.0f, topLight)) {
                 g_searchQuery[0] = '\0';
                 g_searchDirty = true;
-                YandexMusicManager::instance().clearSearchResults();
+                resetYandexSearch();
             }
             curX += 24.0f + 6.0f;
         }
 
         // Переключатель источника поиска (Локально / Яндекс) — СПРАВА от строки поиска
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        if (DrawSearchSourceToggle(g_searchSource, accCol, itemH)) {
+        if (DrawSearchSourceToggle(g_searchSource, accCol, itemH, topLight)) {
             g_searchDirty = true;
             lastActiveTime = now;
+            resetYandexSearch();
             if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
-                YandexMusicManager::instance().searchAsync(g_searchQuery);
+                submitYandexSearch();
             }
         }
         curX += toggleW + 8.0f;
@@ -4277,24 +4511,32 @@ int main() {
         }
 
         ImGui::SetCursorPos(ImVec2(topBarW - countSz.x - 14.0f, (topBarH - countSz.y) * 0.5f));
-        ImGui::TextColored(ImVec4(0.65f, 0.70f, 0.80f, 1.0f), "%s", countStr.c_str());
+        ImGui::TextColored(ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1.0f), topInk, topLight), "%s", countStr.c_str());
 
         ImGui::End();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(8);
 
         // ------------------ ОНЛАЙН-РЕЗУЛЬТАТЫ ЯНДЕКС МУЗЫКИ (ВСПЛЫВАЮЩИЙ СПИСОК) ------------------
-        auto ymResults = YandexMusicManager::instance().getSearchResults();
-        bool isYmSearching = YandexMusicManager::instance().isSearching();
-
-        if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0' && (isYmSearching || !ymResults.empty())) {
+        bool yandexSearchPending = false;
+        static std::vector<std::wstring_view> visibleThumbnails;
+        visibleThumbnails.clear();
+        if (g_searchSource == SearchSource::Yandex && !g_ymSubmittedQuery.empty() && g_ymSubmittedQuery == g_searchQuery) {
+            auto& yandex = YandexMusicManager::instance();
+            const auto result = yandex.getSearchResult();
+            const auto& ymResults = result->tracks;
+            yandexSearchPending = result->pending;
+            const auto& searchError = result->error;
             float popupW = std::clamp(searchMax.x - searchMin.x + 160.0f, 540.0f, 720.0f);
             float popupH = std::clamp(64.0f + static_cast<float>(ymResults.size()) * 48.0f, 100.0f, 400.0f);
 
             ImGui::SetNextWindowPos(ImVec2(searchMin.x - 30.0f, searchMax.y + 8.0f), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(popupW, popupH), ImGuiCond_Always);
 
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.13f, 0.96f));
+            const float resultsLight = surfaceLight(searchMin.x - 30.0f + popupW * 0.5f, searchMax.y + 8.0f + popupH * 0.5f);
+            const auto resultsInk = [&](const ImVec4& dark) { return ImLerp(dark, ImVec4(0.17f, 0.19f, 0.23f, dark.w), resultsLight); };
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.96f), ImVec4(0.96f, 0.96f, 0.96f, 0.97f), resultsLight));
+            ImGui::PushStyleColor(ImGuiCol_Text, resultsInk(ImVec4(0.94f, 0.96f, 1, 1)));
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.40f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
@@ -4323,24 +4565,34 @@ int main() {
             }
 
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 26.0f);
-            ImGui::TextColored(ImVec4(0.98f, 0.99f, 1.0f, 1.0f), "Яндекс Музыка");
+            ImGui::TextColored(resultsInk(ImVec4(0.98f, 0.99f, 1.0f, 1.0f)), "Яндекс Музыка");
             ImGui::SameLine();
-            if (isYmSearching) {
+            if (yandexSearchPending) {
                 float pulse = 0.5f + 0.5f * sinf(static_cast<float>(glfwGetTime()) * 5.0f);
                 ImVec4 pulseCol = ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.6f + 0.4f * pulse);
-                ImGui::TextColored(pulseCol, "Поиск по каталогу...");
+                ImGui::TextColored(ImLerp(pulseCol, ImVec4(pulseCol.x * 0.59f, pulseCol.y * 0.59f, pulseCol.z * 0.59f, pulseCol.w), resultsLight), "Поиск по каталогу...");
+            } else if (!searchError.empty()) {
+                ImGui::TextColored(resultsInk(ImVec4(0.98f, 0.60f, 0.56f, 1.0f)), "Ошибка поиска");
+                ImGui::TextWrapped("%s", searchError.c_str());
+            } else if (ymResults.empty()) {
+                ImGui::TextColored(resultsInk(ImVec4(0.60f, 0.65f, 0.78f, 1)), "Ничего не найдено");
             } else {
-                ImGui::TextColored(ImVec4(0.60f, 0.65f, 0.78f, 1.0f), "(найдено: %d)", static_cast<int>(ymResults.size()));
+                ImGui::TextColored(resultsInk(ImVec4(0.60f, 0.65f, 0.78f, 1.0f)), "(найдено: %d)", static_cast<int>(ymResults.size()));
             }
 
             ImGui::SameLine(popupW - 140.0f);
-            ImGui::TextColored(ImVec4(0.48f, 0.52f, 0.64f, 0.90f), "[Esc] Закрыть");
+            ImGui::TextColored(resultsInk(ImVec4(0.48f, 0.52f, 0.64f, 0.90f)), "[Esc] Закрыть");
 
             ImGui::Separator();
             ImGui::Spacing();
 
             ImGui::BeginChild("##YmTrackListScroll", ImVec2(0, 0), false, ImGuiWindowFlags_AlwaysVerticalScrollbar);
-            for (const auto& t : ymResults) {
+            constexpr float rowH = 50.0f;
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(ymResults.size()), rowH + ImGui::GetStyle().ItemSpacing.y);
+            while (clipper.Step()) {
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto& t = ymResults[row];
                 int shelfIdx = findTrackByYmId(t.id);
                 bool onShelf = (shelfIdx >= 0);
                 bool isDownloading = YandexMusicManager::instance().isTrackDownloading(t.id);
@@ -4353,7 +4605,6 @@ int main() {
                 ImGui::PushID(rowId.c_str());
 
                 float availW = ImGui::GetContentRegionAvail().x;
-                float rowH = 50.0f;
                 ImVec2 rowPos = ImGui::GetCursorScreenPos();
 
                 bool rowClicked = ImGui::InvisibleButton("##RowClick", ImVec2(availW, rowH));
@@ -4369,30 +4620,12 @@ int main() {
                                     ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.32f), 8.0f, 0, 1.0f);
                 } else {
                     listDl->AddRectFilled(rowPos, ImVec2(rowPos.x + availW, rowPos.y + rowH),
-                                          ImColor(1.0f, 1.0f, 1.0f, 0.025f), 8.0f);
+                                          ImColor(ImLerp(ImVec4(1, 1, 1, 0.025f), ImVec4(0.12f, 0.14f, 0.17f, 0.055f), resultsLight)), 8.0f);
                 }
 
                 // Загрузка миниатюры обложки при наличии
-                GLuint thumbTex = 0;
-                if (!t.thumbPath.empty()) {
-                    auto it = s_ymThumbTextures.find(t.thumbPath);
-                    if (it != s_ymThumbTextures.end()) {
-                        thumbTex = it->second;
-                    } else {
-                        std::ifstream tf(t.thumbPath, std::ios::binary | std::ios::ate);
-                        if (tf.is_open()) {
-                            auto tsz = tf.tellg();
-                            if (tsz > 200 && tsz < 5 * 1024 * 1024) {
-                                tf.seekg(0, std::ios::beg);
-                                std::vector<uint8_t> tbuf(static_cast<size_t>(tsz));
-                                if (tf.read(reinterpret_cast<char*>(tbuf.data()), tsz)) {
-                                    thumbTex = MetadataParser::uploadTextureFromMemory(tbuf.data(), static_cast<int>(tbuf.size()), nullptr);
-                                    s_ymThumbTextures[t.thumbPath] = thumbTex;
-                                }
-                            }
-                        }
-                    }
-                }
+                if (!t.thumbnailKey.empty()) visibleThumbnails.emplace_back(t.thumbnailKey);
+                const GLuint thumbTex = g_yandexThumbnails.textureFor(std::wstring_view(t.thumbnailKey));
 
                 // Обложка трека (38x38 со скруглением)
                 ImVec2 thumbMin(rowPos.x + 8.0f, rowPos.y + (rowH - 38.0f) * 0.5f);
@@ -4413,14 +4646,14 @@ int main() {
                 float textLeft = rowPos.x + 56.0f;
                 if (g_fontMainBold) {
                     listDl->AddText(g_fontMainBold, 15.0f, ImVec2(textLeft, rowPos.y + 7.0f),
-                                    ImColor(0.96f, 0.98f, 1.0f, 1.0f), itemTitle.c_str());
+                                    ImColor(resultsInk(ImVec4(0.96f, 0.98f, 1.0f, 1.0f))), itemTitle.c_str());
                 } else {
                     listDl->AddText(ImVec2(textLeft, rowPos.y + 7.0f),
-                                    ImColor(0.96f, 0.98f, 1.0f, 1.0f), itemTitle.c_str());
+                                    ImColor(resultsInk(ImVec4(0.96f, 0.98f, 1.0f, 1.0f))), itemTitle.c_str());
                 }
 
                 listDl->AddText(ImVec2(textLeft, rowPos.y + 27.0f),
-                                ImColor(0.65f, 0.70f, 0.82f, 0.92f), itemArtist.c_str());
+                                ImColor(resultsInk(ImVec4(0.65f, 0.70f, 0.82f, 0.92f))), itemArtist.c_str());
 
                 // Длительность трека
                 ImVec2 durSz = ImGui::CalcTextSize(durStr.c_str());
@@ -4428,7 +4661,7 @@ int main() {
                 float btnW = 96.0f;
                 float durX = rowPos.x + availW - rightMargin - btnW - 14.0f - durSz.x;
                 listDl->AddText(ImVec2(durX, rowPos.y + (rowH - durSz.y) * 0.5f),
-                                ImColor(0.55f, 0.60f, 0.72f, 1.0f), durStr.c_str());
+                                ImColor(resultsInk(ImVec4(0.55f, 0.60f, 0.72f, 1.0f))), durStr.c_str());
 
                 // Кнопка статуса справа
                 ImVec2 btnMin(rowPos.x + availW - rightMargin - btnW, rowPos.y + (rowH - 28.0f) * 0.5f);
@@ -4440,41 +4673,46 @@ int main() {
                     const char* txt = "Загрузка...";
                     ImVec2 txtSz = ImGui::CalcTextSize(txt);
                     listDl->AddText(ImVec2(btnMin.x + (btnW - txtSz.x) * 0.5f, btnMin.y + (28.0f - txtSz.y) * 0.5f),
-                                    ImColor(1.0f, 1.0f, 1.0f, 1.0f), txt);
+                                    ImColor(resultsInk(ImVec4(1, 1, 1, 1))), txt);
                 } else if (onShelf) {
                     listDl->AddRectFilled(btnMin, btnMax, ImColor(0.18f, 0.75f, 0.40f, 0.25f), 14.0f);
                     listDl->AddRect(btnMin, btnMax, ImColor(0.25f, 0.85f, 0.45f, 0.50f), 14.0f, 0, 1.0f);
                     const char* txt = "На полке";
                     ImVec2 txtSz = ImGui::CalcTextSize(txt);
                     listDl->AddText(ImVec2(btnMin.x + (btnW - txtSz.x) * 0.5f, btnMin.y + (28.0f - txtSz.y) * 0.5f),
-                                    ImColor(0.40f, 0.95f, 0.55f, 1.0f), txt);
+                                    ImColor(ImLerp(ImVec4(0.40f, 0.95f, 0.55f, 1), ImVec4(0.10f, 0.38f, 0.20f, 1), resultsLight)), txt);
                 } else {
                     ImU32 btnBg = isRowHovered ? ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.35f)
-                                               : ImColor(1.0f, 1.0f, 1.0f, 0.08f);
+                                               : ImColor(ImLerp(ImVec4(1, 1, 1, 0.08f), ImVec4(0.12f, 0.14f, 0.17f, 0.09f), resultsLight));
                     listDl->AddRectFilled(btnMin, btnMax, btnBg, 14.0f);
                     listDl->AddRect(btnMin, btnMax, ImColor(1.0f, 1.0f, 1.0f, 0.16f), 14.0f, 0, 1.0f);
                     const char* txt = "Скачать";
                     ImVec2 txtSz = ImGui::CalcTextSize(txt);
                     listDl->AddText(ImVec2(btnMin.x + (btnW - txtSz.x) * 0.5f, btnMin.y + (28.0f - txtSz.y) * 0.5f),
-                                    ImColor(0.92f, 0.95f, 1.0f, 1.0f), txt);
+                                    ImColor(resultsInk(ImVec4(0.92f, 0.95f, 1.0f, 1.0f))), txt);
                 }
 
                 if (rowClicked) {
                     if (onShelf) {
-                        playTrackAndFetchLyrics(shelfIdx, audio, discFlightProgress);
-                        focusTrackOnShelf(shelfIdx, g_visibleIndices);
+                        if (requestTrackPlayback(shelfIdx, audio)) {
+                            focusTrackOnShelf(shelfIdx, g_visibleIndices);
+                        }
                     } else if (!isDownloading) {
                         YandexMusicManager::instance().downloadTrackAsync(t);
                     }
                 }
 
-                ImGui::PopID();
+                    ImGui::PopID();
+                }
             }
             ImGui::EndChild();
+            g_yandexThumbnails.update(visibleThumbnails);
 
             ImGui::End();
             ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor(2);
+            ImGui::PopStyleColor(3);
+        } else {
+            g_yandexThumbnails.update({});
         }
 
 
@@ -4482,7 +4720,8 @@ int main() {
         const float winCtrlW = 126.0f;
         ImGui::SetNextWindowPos(ImVec2(static_cast<float>(w) - winCtrlW - 18.0f, topBarY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(winCtrlW, topBarH), ImGuiCond_Always);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.14f, 0.88f));
+        const float windowLight = surfaceLight(w - 18.0f - winCtrlW * 0.5f, topBarY + topBarH * 0.5f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), windowLight));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
         ImGui::Begin("##WindowControlsPill", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -4495,18 +4734,18 @@ int main() {
             ImVec4 accCol(winBtnAcc.r, winBtnAcc.g, winBtnAcc.b, 1.0f);
 
             ImGui::SetCursorPos(ImVec2(9.0f, by));
-            if (IconButton("##WinMin", IconType::Minimize, ImVec2(btnW, btnH), false, accCol, 1.0f)) {
+            if (IconButton("##WinMin", IconType::Minimize, ImVec2(btnW, btnH), false, accCol, 1.0f, false, 0.0f, windowLight)) {
                 PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
             }
 
             bool isMax = (IsZoomed(hwnd) != FALSE);
             ImGui::SetCursorPos(ImVec2(9.0f + btnW + 6.0f, by));
-            if (IconButton("##WinMax", isMax ? IconType::Restore : IconType::Maximize, ImVec2(btnW, btnH), false, accCol, 1.0f)) {
+            if (IconButton("##WinMax", isMax ? IconType::Restore : IconType::Maximize, ImVec2(btnW, btnH), false, accCol, 1.0f, false, 0.0f, windowLight)) {
                 PostMessageW(hwnd, WM_SYSCOMMAND, isMax ? SC_RESTORE : SC_MAXIMIZE, 0);
             }
 
             ImGui::SetCursorPos(ImVec2(9.0f + (btnW + 6.0f) * 2.0f, by));
-            if (IconButton("##WinClose", IconType::CloseWin, ImVec2(btnW, btnH), false, accCol, 1.0f)) {
+            if (IconButton("##WinClose", IconType::CloseWin, ImVec2(btnW, btnH), false, accCol, 1.0f, false, 0.0f, windowLight)) {
                 PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
             }
         }
@@ -4578,7 +4817,11 @@ int main() {
             ImGui::SetNextWindowPos(ImVec2(dockX, dockY), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(dockW, dockH), ImGuiCond_Always);
 
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, barBgColor);
+            const ImVec4 lightBarBg(dockAccent.r * 0.14f + 0.82f, dockAccent.g * 0.14f + 0.83f,
+                                    dockAccent.b * 0.14f + 0.85f, 0.54f * hudAlpha);
+            const float dockLight = surfaceLight(w * 0.5f, dockY + dockH * 0.5f);
+            const ImVec4 dockInk(0.16f, 0.19f, 0.25f, hudAlpha);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(barBgColor, lightBarBg, dockLight));
             ImGui::PushStyleColor(ImGuiCol_Border, barBorderColor);
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, hudAlpha));
 
@@ -4603,11 +4846,11 @@ int main() {
                 triggerAutoLyricsForTrack(displayTrackIdx, audio);
                 focusTrackOnShelf(displayTrackIdx, g_visibleIndices);
             }
-            if (curTrack.coverTex != 0) {
+            if (const GLuint coverTexture = g_coverTextures.textureFor(curTrack)) {
                 ImVec2 pMin(winPos.x + coverX, winPos.y + coverY);
                 ImVec2 pMax(pMin.x + coverSz, pMin.y + coverSz);
                 dl->AddImageRounded(
-                    (ImTextureID)(intptr_t)curTrack.coverTex,
+                    (ImTextureID)(intptr_t)coverTexture,
                     pMin,
                     pMax,
                     ImVec2(0, 1),
@@ -4638,10 +4881,10 @@ int main() {
             std::string subLine = truncateUtf8(curTrack.artist, 20) + "  |  " + curTrack.formatBadge;
 
             ImGui::SetCursorPos(ImVec2(textX + eqWidth + 4.0f, textStartY));
-            ImGui::TextColored(ImVec4(0.98f, 0.99f, 1.0f, hudAlpha), "%s", safeTitle.c_str());
+            ImGui::TextColored(ImLerp(ImVec4(0.98f, 0.99f, 1.0f, hudAlpha), dockInk, dockLight), "%s", safeTitle.c_str());
 
             ImGui::SetCursorPos(ImVec2(textX, textStartY + lineH + 4.0f));
-            ImGui::TextColored(ImVec4(0.70f, 0.76f, 0.86f, hudAlpha), "%s", subLine.c_str());
+            ImGui::TextColored(ImLerp(ImVec4(0.70f, 0.76f, 0.86f, hudAlpha), dockInk, dockLight), "%s", subLine.c_str());
 
             // Центральные кнопки (Shuffle, Prev, Play/Pause, Next, Repeat, Roulette, Lyrics Back-of-Box)
             const float centerAxisX = dockW * 0.5f;
@@ -4653,20 +4896,19 @@ int main() {
             float bx = centerAxisX - totalBtnsW * 0.5f;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##ShuffleBtn", IconType::Shuffle, ImVec2(secBtnSz, secBtnSz), g_isShuffle, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha)) {
+            if (IconButton("##ShuffleBtn", IconType::Shuffle, ImVec2(secBtnSz, secBtnSz), g_isShuffle, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
                 g_isShuffle = !g_isShuffle;
             }
             bx += secBtnSz + btnGap;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##PrevBtn", IconType::Prev, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha)) {
-                if (audio.getPlaybackPosition() > 3.0f) {
+            if (IconButton("##PrevBtn", IconType::Prev, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
+                if (g_pendingPlayback.path.empty() && audio.getPlaybackPosition() > 3.0f) {
                     audio.seekTo(0.0f);
                 } else {
                     const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
                     int prevIdx = getPrevTrackIndex(listToUse);
-                    if (prevIdx >= 0) {
-                        playTrackAndFetchLyrics(prevIdx, audio, discFlightProgress);
+                    if (prevIdx >= 0 && requestTrackPlayback(prevIdx, audio)) {
                         focusTrackOnShelf(prevIdx, g_visibleIndices);
                     }
                 }
@@ -4675,21 +4917,16 @@ int main() {
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - mainBtnSz * 0.5f));
             IconType playIcon = audio.isPlaying() ? IconType::Pause : IconType::Play;
-            if (IconButton("##PlayPauseBtn", playIcon, ImVec2(mainBtnSz, mainBtnSz), false, getUICol(bx + mainBtnSz * 0.5f, row1CenterY), hudAlpha, true)) {
-                if (g_activePlayingTrack == -1 && !g_playlist.empty()) {
-                    playTrackAndFetchLyrics(displayTrackIdx, audio, discFlightProgress);
-                } else {
-                    audio.togglePlayPause();
-                }
+            if (IconButton("##PlayPauseBtn", playIcon, ImVec2(mainBtnSz, mainBtnSz), false, getUICol(bx + mainBtnSz * 0.5f, row1CenterY), hudAlpha, true, 0.0f, dockLight)) {
+                togglePlayback(audio, displayTrackIdx);
             }
             bx += mainBtnSz + btnGap;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##NextBtn", IconType::Next, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha)) {
+            if (IconButton("##NextBtn", IconType::Next, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
                 const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
                 int nextIdx = getNextTrackIndex(listToUse, true);
-                if (nextIdx >= 0) {
-                    playTrackAndFetchLyrics(nextIdx, audio, discFlightProgress);
+                if (nextIdx >= 0 && requestTrackPlayback(nextIdx, audio)) {
                     focusTrackOnShelf(nextIdx, g_visibleIndices);
                 }
             }
@@ -4698,7 +4935,7 @@ int main() {
             LoopMode lm = audio.getLoopMode();
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
             ImVec4 loopCol = getUICol(bx + secBtnSz * 0.5f, row1CenterY);
-            if (IconButton("##LoopBtn", IconType::Repeat, ImVec2(secBtnSz, secBtnSz), lm != LoopMode::None, loopCol, hudAlpha)) {
+            if (IconButton("##LoopBtn", IconType::Repeat, ImVec2(secBtnSz, secBtnSz), lm != LoopMode::None, loopCol, hudAlpha, false, 0.0f, dockLight)) {
                 if (lm == LoopMode::All) audio.setLoopMode(LoopMode::Track);
                 else if (lm == LoopMode::Track) audio.setLoopMode(LoopMode::None);
                 else audio.setLoopMode(LoopMode::All);
@@ -4712,7 +4949,7 @@ int main() {
 
             // Кнопка «Оборот бокса / Текст песни (Караоке)» в нижнем баре
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##LyricsFlipBtn", IconType::Lyrics, ImVec2(secBtnSz, secBtnSz), g_lyricsInspectMode, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha)) {
+            if (IconButton("##LyricsFlipBtn", IconType::Lyrics, ImVec2(secBtnSz, secBtnSz), g_lyricsInspectMode, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
                 g_lyricsInspectMode = !g_lyricsInspectMode;
                 g_inspectShowFront = false;
                 if (g_lyricsInspectMode) {
@@ -4741,15 +4978,15 @@ int main() {
             ImVec2 totTimeSz = ImGui::CalcTextSize(totTimeStr.c_str());
 
             ImGui::SetCursorPos(ImVec2(barX - curTimeSz.x - 10.0f, row2CenterY - curTimeSz.y * 0.5f));
-            ImGui::TextColored(getUICol(barX - curTimeSz.x * 0.5f, row2CenterY), "%s", curTimeStr.c_str());
+            ImGui::TextColored(ImLerp(getUICol(barX - curTimeSz.x * 0.5f, row2CenterY), dockInk, dockLight * 0.65f), "%s", curTimeStr.c_str());
 
             ImGui::SetCursorPos(ImVec2(barX, row2CenterY - barH * 0.5f));
-            if (CustomScrubber("##CenteredScrubber", &s_scrubTime, totSec, barW, barH, getUICol(barX + barW * 0.5f, row2CenterY), true, &s_isScrubbing)) {
+            if (CustomScrubber("##CenteredScrubber", &s_scrubTime, totSec, barW, barH, getUICol(barX + barW * 0.5f, row2CenterY), true, &s_isScrubbing, dockLight)) {
                 audio.seekTo((totSec > 0.0f) ? (s_scrubTime / totSec) : 0.0f);
             }
 
             ImGui::SetCursorPos(ImVec2(barX + barW + 10.0f, row2CenterY - totTimeSz.y * 0.5f));
-            ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.88f, hudAlpha), "%s", totTimeStr.c_str());
+            ImGui::TextColored(ImLerp(ImVec4(0.75f, 0.80f, 0.88f, hudAlpha), dockInk, dockLight), "%s", totTimeStr.c_str());
 
             const float rightCenterY = dockH * 0.5f;
             const float volBarW = 86.0f;
@@ -4764,13 +5001,13 @@ int main() {
             IconType volIcon = (audio.isMuted() || curVol <= 0.001f) ? IconType::Mute : IconType::Volume;
 
             ImGui::SetCursorPos(ImVec2(muteBtnX, rightCenterY - muteBtnSz * 0.5f));
-            if (IconButton("##MuteBtn", volIcon, ImVec2(muteBtnSz, muteBtnSz), audio.isMuted(), getUICol(muteBtnX + muteBtnSz * 0.5f, rightCenterY), hudAlpha, false, curVol)) {
+            if (IconButton("##MuteBtn", volIcon, ImVec2(muteBtnSz, muteBtnSz), audio.isMuted(), getUICol(muteBtnX + muteBtnSz * 0.5f, rightCenterY), hudAlpha, false, curVol, dockLight)) {
                 audio.toggleMute();
             }
 
             ImGui::SetCursorPos(ImVec2(volBarX, rightCenterY - volBarH * 0.5f));
             float vol = curVol;
-            if (CustomScrubber("##VolScrubber", &vol, 1.0f, volBarW, volBarH, getUICol(volBarX + volBarW * 0.5f, rightCenterY))) {
+            if (CustomScrubber("##VolScrubber", &vol, 1.0f, volBarW, volBarH, getUICol(volBarX + volBarW * 0.5f, rightCenterY), false, nullptr, dockLight)) {
                 audio.setVolume(vol);
             }
 
@@ -4782,7 +5019,7 @@ int main() {
         if (!io.WantCaptureMouse && !g_roulette.active && mouseY >= 72.0) {
             if (g_lyricsInspectMode) {
                 // Клик мимо центрального бокса в режиме осмотра плавно возвращает бокс на полку
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && mouseY < h - 110.0) {
+                if (g_inspectProgress > 0.0f && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && mouseY < h - 110.0) {
                     glm::vec4 br = renderer.getInspectBoxScreenRect();
                     if (mouseX < br.x - 20.0 || mouseX > br.z + 20.0 || mouseY < br.y - 50.0 || mouseY > br.w + 20.0) {
                         g_lyricsInspectMode = false;
@@ -4791,12 +5028,12 @@ int main() {
                 }
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hoverIndex != -1 && !g_playlist.empty()) {
                 int targetIdx = std::clamp(hoverIndex, 0, static_cast<int>(g_playlist.size()) - 1);
-                if (g_activePlayingTrack != targetIdx) {
-                    playTrackAndFetchLyrics(targetIdx, audio, discFlightProgress);
-                } else {
-                    audio.togglePlayPause();
+                if (playbackNavigationIndex() == targetIdx) {
+                    togglePlayback(audio, targetIdx);
+                    focusTrackOnShelf(targetIdx, g_visibleIndices);
+                } else if (requestTrackPlayback(targetIdx, audio)) {
+                    focusTrackOnShelf(targetIdx, g_visibleIndices);
                 }
-                focusTrackOnShelf(targetIdx, g_visibleIndices);
                 lastActiveTime = now;
             } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
                        glm::length(glm::vec2(io.MouseDelta.x, io.MouseDelta.y)) < 2.0f) {
@@ -4816,9 +5053,9 @@ int main() {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 7.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
 
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.08f, 0.09f, 0.13f, 0.97f));
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.97f), ImVec4(0.95f, 0.96f, 0.98f, 0.97f), themeEase));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.45f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.98f, 1.0f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.96f, 0.98f, 1.0f, 1.0f), ImVec4(0.13f, 0.16f, 0.22f, 1.0f), themeEase));
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.30f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.45f));
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.18f));
@@ -4828,21 +5065,25 @@ int main() {
             lastActiveTime = now;
             if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_playlist.size())) {
                 const auto& ct = g_playlist[g_contextMenuTrack];
-                ImGui::TextColored(ImVec4(ct.accentColor.r, ct.accentColor.g, ct.accentColor.b, 1.0f), "%s", truncateUtf8(ct.title, 26).c_str());
+                ImGui::TextColored(ImVec4(ct.accentColor.r * (1.0f - themeEase * 0.4f), ct.accentColor.g * (1.0f - themeEase * 0.4f), ct.accentColor.b * (1.0f - themeEase * 0.4f), 1.0f), "%s", truncateUtf8(ct.title, 26).c_str());
                 ImGui::Separator();
                 if (RoundedMenuItem("Воспроизвести", menuAccent)) {
-                    playTrackAndFetchLyrics(g_contextMenuTrack, audio, discFlightProgress);
-                    focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
+                    if (requestTrackPlayback(g_contextMenuTrack, audio)) {
+                        focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
+                    }
                 }
                 if (RoundedMenuItem("Текст песни", menuAccent)) {
-                    if (g_activePlayingTrack != g_contextMenuTrack) {
-                        playTrackAndFetchLyrics(g_contextMenuTrack, audio, discFlightProgress);
-                    } else {
+                    if (g_activePlayingTrack == g_contextMenuTrack) {
                         triggerAutoLyricsForTrack(g_contextMenuTrack, audio);
                     }
-                    g_lyricsInspectMode = true;
-                    g_inspectShowFront = false;
-                    focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
+                    if (g_activePlayingTrack == g_contextMenuTrack) {
+                        g_lyricsInspectMode = true;
+                        g_inspectShowFront = false;
+                        focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
+                    } else if (requestTrackPlayback(g_contextMenuTrack, audio)) {
+                        g_pendingPlayback.inspect = true;
+                        focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
+                    }
                 }
                 if (RoundedMenuItem("Показать в проводнике", menuAccent)) {
                     std::wstring param = L"/select,\"" + ct.widePath + L"\"";
@@ -4863,6 +5104,7 @@ int main() {
                     if (a.artist != b.artist) return a.artist < b.artist;
                     return a.title < b.title;
                 });
+                reindexPlaylist();
                 // После сортировки текстуры «переехали» вместе с треками:
                 // перестраиваем LRU-порядок под новые индексы.
                 g_activeHover.clear();
@@ -4871,7 +5113,7 @@ int main() {
                 g_texOrder.clear();
                 g_texTracked.assign(g_playlist.size(), 0);
                 for (size_t i = 0; i < g_playlist.size(); ++i) {
-                    if (g_playlist[i].coverTex || g_playlist[i].badgeTex) {
+                    if (g_playlist[i].badgeTex) {
                         g_texOrder.push_back(static_cast<int>(i));
                         g_texTracked[i] = 1;
                     }
@@ -4892,7 +5134,7 @@ int main() {
                 ImGui::Separator();
                 if (RoundedMenuItem("Удалить из коллекции", menuAccent)) {
                     if (g_activePlayingTrack == g_contextMenuTrack) {
-                        audio.stop();
+                        stopPlayback(audio);
                         g_activePlayingTrack = -1;
                         g_selectedTrack = -1;
                         g_lyricsInspectMode = false;
@@ -4909,8 +5151,10 @@ int main() {
                     if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_texTracked.size())) {
                         g_texTracked.erase(g_texTracked.begin() + g_contextMenuTrack);
                     }
+                    g_trackPaths.erase(g_playlist[g_contextMenuTrack].widePath);
                     MetadataParser::cleanup(g_playlist[g_contextMenuTrack]);
                     g_playlist.erase(g_playlist.begin() + g_contextMenuTrack);
+                    reindexPlaylist();
                     g_hoverWeights.erase(g_hoverWeights.begin() + g_contextMenuTrack);
                     g_activeHover.clear();
                     g_lastHoverIndex = -1;
@@ -4922,10 +5166,10 @@ int main() {
             } else {
                 ImGui::Separator();
                 if (RoundedMenuItem("+ Добавить файлы...", menuAccent)) {
-                    openFileDialog(hwnd);
+                    fileDialog = FileDialog::Tracks;
                 }
                 if (RoundedMenuItem("+ Добавить папку...", menuAccent)) {
-                    openFolderDialog(hwnd);
+                    fileDialog = FileDialog::Folder;
                 }
             }
             ImGui::EndPopup();
@@ -5244,9 +5488,18 @@ int main() {
         ImGui::PopStyleColor(2);
         ImGui::PopStyleVar(2);
 
-        // ------------------ РЕДАКТОР ТРЕКА: ОБЛОЖКА / ТЕКСТ ------------------
-        // isActivelyAnimating вычислен выше, до решения о пропуске кадра.
-        renderDebugOverlay(isActivelyAnimating, currentThemeAccent, w, h);
+        if (now < g_noticeUntil) {
+            const float maxWidth = std::max(64.0f, std::min(660.0f, static_cast<float>(w) - 56.0f));
+            const ImVec2 textSize = ImGui::CalcTextSize(g_notice.c_str(), nullptr, false, maxWidth);
+            const ImVec2 pos((w - textSize.x) * 0.5f, (std::max)(28.0f, h - textSize.y - 132.0f));
+            const float opacity = std::clamp(static_cast<float>(g_noticeUntil - now) * 4.0f, 0.0f, 1.0f);
+            auto* notice = ImGui::GetForegroundDrawList();
+            notice->AddRectFilled(ImVec2(pos.x - 14.0f, pos.y - 8.0f),
+                                  ImVec2(pos.x + textSize.x + 14.0f, pos.y + textSize.y + 8.0f),
+                                  ImColor(0.16f, 0.07f, 0.10f, 0.96f * opacity), 10.0f);
+            notice->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos,
+                            ImColor(1.0f, 0.86f, 0.86f, opacity), g_notice.c_str(), nullptr, maxWidth);
+        }
 
         static bool s_editorWasOpen = false;
         g_editorForegroundDrawLists.clear();
@@ -5255,16 +5508,11 @@ int main() {
         if (g_showTrackEditor) {
             const float editorTarget = g_editorClosing ? 0.0f : 1.0f;
             const float editorDuration = g_editorClosing ? 0.18f : 0.24f;
-            const float editorStep = dt / editorDuration;
-            if (g_editorAnim < editorTarget) {
-                g_editorAnim = (std::min)(editorTarget, g_editorAnim + editorStep);
-            } else if (g_editorAnim > editorTarget) {
-                g_editorAnim = (std::max)(editorTarget, g_editorAnim - editorStep);
-            }
+            g_editorAnim = Animation::advance(g_editorAnim, editorTarget, dt / editorDuration);
         } else {
             g_editorAnim = 0.0f;
         }
-        const float editorEased = g_editorAnim * g_editorAnim * (3.0f - 2.0f * g_editorAnim);
+        const float editorEased = Animation::smoothStep(g_editorAnim);
 
         if (g_showTrackEditor && !s_editorWasOpen) {
             ImGui::OpenPopup("Редактор трека##TrackEditor");
@@ -5280,10 +5528,12 @@ int main() {
         glm::vec3 calmEditorAccent = glm::mix(glm::vec3(editorLum), rawEditorAccent, 0.58f);
         calmEditorAccent = glm::mix(calmEditorAccent, glm::vec3(0.60f, 0.66f, 0.78f), 0.32f);
         glm::vec3 editorAccent = glm::mix(rawEditorAccent, calmEditorAccent, 0.90f);
-        ImVec4 editorAcc(editorAccent.r, editorAccent.g, editorAccent.b, 1.0f);
+        const auto editorInk = [&](const ImVec4& dark) { return ImLerp(dark, ImVec4(0.15f, 0.18f, 0.24f, dark.w), themeEase); };
+        const auto editorSurface = [&](const ImVec4& dark, const ImVec4& light) { return ImLerp(dark, light, themeEase); };
+        const ImVec4 editorAcc(editorAccent.r * (1.0f - themeEase * 0.40f), editorAccent.g * (1.0f - themeEase * 0.40f), editorAccent.b * (1.0f - themeEase * 0.40f), 1.0f);
 
-        const ImVec4 editorMuted(0.55f, 0.60f, 0.70f, 1.0f);
-        const ImVec4 editorMutedDim(0.47f, 0.52f, 0.62f, 0.92f);
+        const ImVec4 editorMuted = editorInk(ImVec4(0.55f, 0.60f, 0.70f, 1.0f));
+        const ImVec4 editorMutedDim = editorInk(ImVec4(0.47f, 0.52f, 0.62f, 0.92f));
         const float editorWinW = 920.0f;
         const float editorWinH = 610.0f;
         const float editorCardTop = 118.0f;
@@ -5305,9 +5555,10 @@ int main() {
         ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 26.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 8.0f));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.030f, 0.038f, 0.058f, 0.78f));
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, editorSurface(ImVec4(0.030f, 0.038f, 0.058f, 0.78f), ImVec4(0.95f, 0.96f, 0.98f, 0.93f)));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.20f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.96f, 1.0f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(0.94f, 0.96f, 1.0f, 1.0f)));
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), ImVec4(0.32f, 0.36f, 0.42f, 1.0f), themeEase));
 
         if (ImGui::BeginPopupModal("Редактор трека##TrackEditor", &g_showTrackEditor,
                                    ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -5341,7 +5592,7 @@ int main() {
                        ? std::string("Обложка и текст сохраняются прямо в метаданные файла")
                        : editorStatus);
             const ImVec4 editorSubtitleColor = editorBusy
-                ? ImVec4(0.90f, 0.93f, 1.0f, 1.0f)
+                ? editorInk(ImVec4(0.90f, 0.93f, 1.0f, 1.0f))
                 : (editorStatus.empty()
                        ? editorMutedDim
                        : (editorStatusOk ? ImVec4(0.46f, 0.82f, 0.60f, 1.0f)
@@ -5349,7 +5600,7 @@ int main() {
 
             ImGui::SetCursorPos(ImVec2(24.0f, 18.0f));
             if (g_fontTitleBold) ImGui::PushFont(g_fontTitleBold);
-            ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), "Редактор трека");
+            ImGui::TextColored(editorInk(ImVec4(0.92f, 0.94f, 0.98f, 1.0f)), "Редактор трека");
             if (g_fontTitleBold) ImGui::PopFont();
 
             ImGui::SetCursorPos(ImVec2(24.0f, 52.0f));
@@ -5378,11 +5629,11 @@ int main() {
             edl->AddRect(formatMin, formatMax,
                          ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.14f), 9.0f, 0, 1.0f);
             edl->AddText(ImVec2(formatMin.x + 11.0f, formatMin.y + (26.0f - formatTextSize.y) * 0.5f),
-                         ImColor(0.72f, 0.78f, 0.88f, 0.90f), editorFormat.c_str());
+                         ImColor(editorInk(ImVec4(0.72f, 0.78f, 0.88f, 0.90f))), editorFormat.c_str());
 
             ImGui::SetCursorPos(ImVec2(winSize.x - 46.0f, 20.0f));
             if (IconButton("##CloseTrackEditor", IconType::CloseWin, ImVec2(28.0f, 28.0f),
-                           false, ImVec4(1.0f, 1.0f, 1.0f, 0.78f), 1.0f) ||
+                           false, ImVec4(1.0f, 1.0f, 1.0f, 0.78f), 1.0f, false, 0.0f, themeEase) ||
                 ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 g_editorClosing = true;
             }
@@ -5401,7 +5652,7 @@ int main() {
                                   ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.08f), 8.0f);
                 dl->AddRect(p, p2,
                             ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.16f), 8.0f, 0, 1.0f);
-                const ImU32 ink = ImColor(0.86f, 0.91f, 1.0f, 0.92f);
+                const ImU32 ink = ImColor(editorInk(ImVec4(0.86f, 0.91f, 1.0f, 0.92f)));
                 if (cover) {
                     dl->AddRect(ImVec2(p.x + 7.0f, p.y + 8.0f), ImVec2(p.x + 17.0f, p.y + 17.0f),
                                 ink, 2.0f, 0, 1.3f);
@@ -5422,7 +5673,7 @@ int main() {
 
             const ImVec2 coverCardMin(winPos.x + 24.0f, winPos.y + editorCardTop);
             const ImVec2 coverCardMax(coverCardMin.x + editorLeftW, coverCardMin.y + editorCardH);
-            edl->AddRectFilled(coverCardMin, coverCardMax, ImColor(0.075f, 0.085f, 0.115f, 0.42f), 18.0f);
+            edl->AddRectFilled(coverCardMin, coverCardMax, ImColor(editorSurface(ImVec4(0.075f, 0.085f, 0.115f, 0.42f), ImVec4(1.0f, 1.0f, 1.0f, 0.62f))), 18.0f);
             edl->AddRect(coverCardMin, coverCardMax,
                          ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.09f), 18.0f, 0, 1.0f);
             edl->AddLine(ImVec2(coverCardMin.x + 14.0f, coverCardMin.y + 1.2f),
@@ -5442,7 +5693,7 @@ int main() {
                 drawEditorSectionIcon(cdl, ImVec2(cp.x + 18.0f, cp.y + 14.0f), true);
                 ImGui::SetCursorPos(ImVec2(50.0f, 16.0f));
                 if (g_fontMainBold) ImGui::PushFont(g_fontMainBold);
-                ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.97f, 1.0f), "ОБЛОЖКА");
+                ImGui::TextColored(editorInk(ImVec4(0.86f, 0.90f, 0.97f, 1.0f)), "ОБЛОЖКА");
                 if (g_fontMainBold) ImGui::PopFont();
                 ImGui::SetCursorPos(ImVec2(18.0f, 38.0f));
                 ImGui::TextColored(editorMutedDim, "JPG / PNG · лучше квадрат 1000×1000");
@@ -5518,18 +5769,14 @@ int main() {
                                       ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.14f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                                       ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.22f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.80f, 0.85f, 0.93f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(0.80f, 0.85f, 0.93f, 1.0f)));
                 if (ImGui::Button("Выбрать изображение…", ImVec2(286.0f, 36.0f))) {
-                    std::wstring chosen = chooseEditorImageFile(hwnd);
-                    if (!chosen.empty()) {
-                        loadEditorCoverPreview(chosen);
-                        setEditorStatusLocked("Обложка выбрана — нажмите «Вшить обложку»", true);
-                    }
+                    fileDialog = FileDialog::EditorCover;
                 }
                 ImGui::PopStyleColor(4);
 
                 ImGui::SetCursorPos(ImVec2(22.0f, 404.0f));
-                const bool canEmbedCover = !editorBusy && !g_editorCoverPath.empty();
+                const bool canEmbedCover = !editorBusy && g_editorCoverTex != 0;
                 if (!canEmbedCover) ImGui::BeginDisabled();
                 ImGui::PushStyleColor(ImGuiCol_Button,
                                       ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.48f));
@@ -5538,7 +5785,7 @@ int main() {
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                                       ImVec4(editorAccent.r * 0.72f, editorAccent.g * 0.72f,
                                              editorAccent.b * 0.72f, 0.38f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)));
                 if (ImGui::Button("Вшить обложку", ImVec2(286.0f, 38.0f))) {
                     startEditorCoverEmbed(g_trackEditorIndex, audio);
                     lastActiveTime = now;
@@ -5553,7 +5800,7 @@ int main() {
             // ---------- Правая колонка: текст ----------
             const ImVec2 textCardMin(winPos.x + editorRightX, winPos.y + editorCardTop);
             const ImVec2 textCardMax(textCardMin.x + editorRightW, textCardMin.y + editorCardH);
-            edl->AddRectFilled(textCardMin, textCardMax, ImColor(0.075f, 0.085f, 0.115f, 0.42f), 18.0f);
+            edl->AddRectFilled(textCardMin, textCardMax, ImColor(editorSurface(ImVec4(0.075f, 0.085f, 0.115f, 0.42f), ImVec4(1.0f, 1.0f, 1.0f, 0.62f))), 18.0f);
             edl->AddRect(textCardMin, textCardMax,
                          ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.09f), 18.0f, 0, 1.0f);
             edl->AddLine(ImVec2(textCardMin.x + 14.0f, textCardMin.y + 1.2f),
@@ -5574,14 +5821,14 @@ int main() {
                 drawEditorSectionIcon(cdl, ImVec2(cp.x + 18.0f, cp.y + 14.0f), false);
                 ImGui::SetCursorPos(ImVec2(50.0f, 16.0f));
                 if (g_fontMainBold) ImGui::PushFont(g_fontMainBold);
-                ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.97f, 1.0f), "ТЕКСТ ПЕСНИ");
+                ImGui::TextColored(editorInk(ImVec4(0.86f, 0.90f, 0.97f, 1.0f)), "ТЕКСТ ПЕСНИ");
                 if (g_fontMainBold) ImGui::PopFont();
                 ImGui::SetCursorPos(ImVec2(18.0f, 38.0f));
                 ImGui::TextColored(editorMutedDim, "Genius / LRCLIB или готовый текст / LRC");
 
                 ImGui::SetCursorPos(ImVec2(18.0f, 64.0f));
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.020f, 0.027f, 0.045f, 0.50f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, editorSurface(ImVec4(0.020f, 0.027f, 0.045f, 0.50f), ImVec4(0.83f, 0.86f, 0.90f, 0.62f)));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.060f));
                 ImGui::PushStyleColor(ImGuiCol_Border,
@@ -5640,7 +5887,7 @@ int main() {
                 ImGui::SetCursorPos(ImVec2(18.0f, 128.0f));
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 10.0f));
                 ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f);
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.020f, 0.027f, 0.045f, 0.50f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, editorSurface(ImVec4(0.020f, 0.027f, 0.045f, 0.50f), ImVec4(0.83f, 0.86f, 0.90f, 0.62f)));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.060f));
                 ImGui::PushStyleColor(ImGuiCol_Border,
@@ -5656,10 +5903,10 @@ int main() {
 
                 if (g_editorLyrics[0] == '\0' && !textAreaActive) {
                     cdl->AddText(ImVec2(textAreaMin.x + 12.0f, textAreaMin.y + 10.0f),
-                                 ImColor(0.50f, 0.56f, 0.69f, 0.60f),
+                                 ImColor(editorInk(ImVec4(0.50f, 0.56f, 0.69f, 0.60f))),
                                  "Вставьте текст песни сюда…");
                     cdl->AddText(ImVec2(textAreaMin.x + 12.0f, textAreaMin.y + 30.0f),
-                                 ImColor(0.42f, 0.48f, 0.61f, 0.55f),
+                                 ImColor(editorInk(ImVec4(0.42f, 0.48f, 0.61f, 0.55f))),
                                  "Обычный текст или LRC с таймкодами");
                 }
 
@@ -5674,7 +5921,7 @@ int main() {
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                                       ImVec4(editorAccent.r * 0.72f, editorAccent.g * 0.72f,
                                              editorAccent.b * 0.72f, 0.38f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)));
                 if (ImGui::Button("Вшить текст", ImVec2(200.0f, 38.0f))) {
                     startEditorLyricsEmbed(g_trackEditorIndex, audio);
                     lastActiveTime = now;
@@ -5688,7 +5935,7 @@ int main() {
                                       ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.14f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                                       ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.22f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.80f, 0.85f, 0.93f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(0.80f, 0.85f, 0.93f, 1.0f)));
                 if (ImGui::Button("Очистить", ImVec2(92.0f, 38.0f))) {
                     g_editorLyrics[0] = '\0';
                     g_editorFetchedDisplay.clear();
@@ -5698,7 +5945,7 @@ int main() {
                 ImGui::PopStyleColor(4);
 
                 cdl->AddText(ImVec2(cp.x + 318.0f - ImGui::CalcTextSize("в тег файла").x * 0.5f, cp.y + 420.0f),
-                             ImColor(0.44f, 0.50f, 0.62f, 0.60f),
+                             ImColor(editorInk(ImVec4(0.44f, 0.50f, 0.62f, 0.60f))),
                              "в тег файла");
             }
             ImGui::EndChild();
@@ -5713,11 +5960,25 @@ int main() {
             ImGui::EndPopup();
 
         }
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor(4);
         ImGui::PopStyleVar(5);
 
 
         syncSmtcPlaybackState(audio);
+
+        // UI actions can start animations after the scene has been drawn.
+        FrameRate frameRate = FrameRate::Paused;
+        const bool caseBobbing = !g_showTrackEditor && renderer.hasVisiblePlayingCase();
+        if (isActivelyAnimating || caseBobbing || now - lastActiveTime < 0.75 || fileDialog != FileDialog::None) {
+            frameRate = FrameRate::Active;
+        } else if (g_lyricsInspectMode || g_showSettingsWindow || g_showTrackEditor ||
+                   g_showYmAuthModal || io.WantTextInput || now < g_noticeUntil) {
+            frameRate = FrameRate::Panel;
+        } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || visibleTexturesPending ||
+                   yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
+            frameRate = FrameRate::Standard;
+        }
+        renderDebugOverlay(frameRate, currentThemeAccent, w, h);
 
         // Красивое размытие фона под редактором вместо стандартного затемнения.
         // Сначала выясняем, получится ли подготовить blur-текстуры, чтобы не
@@ -5751,11 +6012,15 @@ int main() {
             backgroundData.DisplaySize = mainDrawData->DisplaySize;
             backgroundData.FramebufferScale = mainDrawData->FramebufferScale;
             backgroundData.OwnerViewport = mainDrawData->OwnerViewport;
-            for (int i = 0; i < foregroundStart; ++i) {
-                backgroundData.AddDrawList(mainDrawData->CmdLists[i]);
+            if (!reuseBackdrop || editorFinishedClosing) {
+                for (int i = 0; i < foregroundStart; ++i) {
+                    backgroundData.AddDrawList(mainDrawData->CmdLists[i]);
+                }
             }
 
             if (editorFinishedClosing) {
+                if (reuseBackdrop) renderShelf();
+                g_screenBlur.reusable = false;
                 // Последний кадр закрытия: редактор уже не рисуем, сразу показываем чёткий фон.
                 if (backgroundData.CmdListsCount > 0) {
                     ImGui_ImplOpenGL3_RenderDrawData(&backgroundData);
@@ -5785,15 +6050,23 @@ int main() {
                     foregroundData.AddDrawList(mainDrawData->CmdLists[i]);
                 }
 
-                if (backgroundData.CmdListsCount > 0) {
-                    ImGui_ImplOpenGL3_RenderDrawData(&backgroundData);
+                if (!reuseBackdrop) {
+                    if (backgroundData.CmdListsCount > 0) {
+                        ImGui_ImplOpenGL3_RenderDrawData(&backgroundData);
+                    }
+                    g_screenBlur.capture();
+                    g_screenBlur.reusable = stableBackdrop && !g_editorClosing;
+                    g_screenBlur.activeTrack = g_activePlayingTrack;
+                    g_screenBlur.playing = audio.isPlaying();
                 }
-                g_screenBlur.captureAndBlur();
+                g_screenBlur.present();
                 if (foregroundData.CmdListsCount > 0) {
                     ImGui_ImplOpenGL3_RenderDrawData(&foregroundData);
                 }
             }
         } else {
+            if (reuseBackdrop) renderShelf();
+            g_screenBlur.reusable = false;
             ImGui_ImplOpenGL3_RenderDrawData(mainDrawData);
         }
 
@@ -5808,12 +6081,36 @@ int main() {
             g_gpuQueryWriteIdx = (g_gpuQueryWriteIdx + 1) % kGpuQueryCount;
         }
 
+        if (g_showDebugOverlay) {
+            if (!wasMeasuring) {
+                g_frameIntervals.reset();
+                g_cpuTimings.reset();
+                g_gpuTimings.reset();
+                lastPresentedFrameStart = 0.0;
+                g_lastTelemetrySampleTime = now;
+                g_telemetryFrameCounter = 0;
+                g_accumGpuTimeNs = 0;
+                g_prevWallTime = 0;
+            }
+            if (frameRate != previousFrameRate || lastPresentedFrameStart == 0.0) {
+                g_frameIntervals.reset();
+            } else {
+                g_frameIntervals.add(static_cast<float>(frameStart - lastPresentedFrameStart) * 1000.0f);
+            }
+            lastPresentedFrameStart = frameStart;
+            previousFrameRate = frameRate;
+            g_cpuTimings.add(static_cast<float>(glfwGetTime() - frameStart) * 1000.0f);
+            ++g_telemetryFrameCounter;
+        }
+        wasMeasuring = g_showDebugOverlay;
         glfwSwapBuffers(window);
 
         // Периодический расчет метрик для дебаг-монитора (каждые ~0.45 сек, точно как частота обновления Диспетчера задач)
-        g_telemetryFrameCounter++;
         double telemetryDt = now - g_lastTelemetrySampleTime;
-        if (telemetryDt >= 0.45 && g_telemetryFrameCounter > 0) {
+        if (g_showDebugOverlay && telemetryDt >= 0.45 && g_telemetryFrameCounter > 0) {
+            g_frameIntervals.update();
+            g_cpuTimings.update();
+            g_gpuTimings.update();
             // 1. Кадровая частота
             g_telemetryFps = static_cast<float>(g_telemetryFrameCounter / telemetryDt);
             g_telemetryFrameMs = static_cast<float>((telemetryDt / g_telemetryFrameCounter) * 1000.0);
@@ -5855,23 +6152,21 @@ int main() {
             g_lastTelemetrySampleTime = now;
         }
 
-        // Адаптивное управление частотой кадров (высокоточный энергоэффективный пейсинг):
-        // 1) В активном режиме (скролл, анимации, рулетка) ограничиваем кадры ровно 120 FPS
-        //    (при отключённом VSync в драйвере GPU видеокарта не молотит на 1500+ FPS, экономя ресурс и энергию).
-        // 1) Взаимодействие/анимации — 120 FPS.
-        // 2) В фокусе: 60 FPS в паузе, 30 FPS при воспроизведении.
-        // 3) В фоне — 1 FPS (GPU < 1%).
-        double targetFps = isActivelyAnimating
-            ? 120.0
-            : ((g_lyricsInspectMode || g_showSettingsWindow) ? 60.0 : 30.0);
-
-        double targetFrameTime = 1.0 / targetFps;
-        double elapsed = glfwGetTime() - frameStart;
-        if (elapsed < targetFrameTime) {
-            DWORD sleepMs = static_cast<DWORD>((targetFrameTime - elapsed) * 1000.0);
-            if (sleepMs > 0) {
-                Sleep(sleepMs);
+        const double nextFrameTime = frameStart + 1.0 / static_cast<int>(frameRate);
+        if (frameRate == FrameRate::Paused) {
+            // Windows can wake GLFW for unrelated messages. Keep waiting until a redraw is needed.
+            while (!g_windowNeedsRedraw && ImGui::GetCurrentContext()->InputEventsQueue.empty() &&
+                   !glfwWindowShouldClose(window) && !IsIconic(hwnd) &&
+                   !SmtcManager::instance().hasPendingAction()) {
+                const double remaining = nextFrameTime - glfwGetTime();
+                if (remaining < 0.001) break;
+                glfwWaitEventsTimeout(remaining);
             }
+            // Resume animation with a normal frame step after a long wait.
+            lastTime = std::max(lastTime, glfwGetTime() - 1.0 / 60.0);
+        } else {
+            const double remaining = nextFrameTime - glfwGetTime();
+            if (remaining >= 0.001) Sleep(static_cast<DWORD>(remaining * 1000.0));
         }
     }
 
@@ -5880,12 +6175,22 @@ int main() {
         g_gpuQueriesInitialized = false;
     }
 
+    if (g_playlistSaveAt > 0.0) savePlaylistToDisk();
+    g_playlistWriter.finish();
     saveSettingsToDisk(audio);
+
+    if (g_editorWriteJob) {
+        stopPlayback(audio);
+        while (!audio.fileLoaderIdle()) Sleep(5);
+        std::exchange(g_editorWriteJob, std::function<void()>{})();
+    }
 
     if (g_editorFetchThread.joinable()) {
         g_editorFetchThread.join();
     }
     clearEditorCoverPreview();
+    g_coverTextures.shutdown();
+    g_yandexThumbnails.shutdown();
 
     for (auto& track : g_playlist) {
         MetadataParser::cleanup(track);
@@ -5895,12 +6200,8 @@ int main() {
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
     SmtcManager::instance().shutdown();
+    g_lyricsFetcher.shutdown();
     YandexMusicManager::instance().shutdown();
-
-    for (auto& pair : s_ymThumbTextures) {
-        if (pair.second) glDeleteTextures(1, &pair.second);
-    }
-    s_ymThumbTextures.clear();
 
     // Освобождаем GL-ресурсы рендера, пока контекст OpenGL ещё жив.
     g_screenBlur.destroy();

@@ -66094,6 +66094,48 @@ static ma_result ma_decoding_backend_init_file__stbvorbis(void* pUserData, const
     return MA_SUCCESS;
 }
 
+/* JewelFlow: use stb_vorbis pull mode with Unicode paths for duration and seeking. */
+static ma_result ma_decoding_backend_init_file_w__stbvorbis(void* pUserData, const wchar_t* pFilePath, const ma_decoding_backend_config* pConfig, const ma_allocation_callbacks* pAllocationCallbacks, ma_data_source** ppBackend)
+{
+    (void)pUserData;
+    #if !defined(MA_NO_VORBIS) && !defined(STB_VORBIS_NO_STDIO) && !defined(MA_NO_STDIO)
+    {
+        ma_result result;
+        FILE* file;
+        ma_stbvorbis* pVorbis = (ma_stbvorbis*)ma_malloc(sizeof(*pVorbis), pAllocationCallbacks);
+        if (pVorbis == NULL) {
+            return MA_OUT_OF_MEMORY;
+        }
+        result = ma_stbvorbis_init_internal(pConfig, pVorbis);
+        if (result == MA_SUCCESS) {
+            result = ma_wfopen(&file, pFilePath, L"rb", pAllocationCallbacks);
+        }
+        if (result == MA_SUCCESS) {
+            pVorbis->stb = stb_vorbis_open_file(file, 1, NULL, NULL);
+            if (pVorbis->stb != NULL) {
+                pVorbis->usingPushMode = MA_FALSE;
+                result = ma_stbvorbis_post_init(pVorbis);
+                if (result == MA_SUCCESS) {
+                    *ppBackend = pVorbis;
+                    return MA_SUCCESS;
+                }
+                stb_vorbis_close(pVorbis->stb);
+            } else {
+                result = MA_INVALID_FILE;
+            }
+        }
+        ma_free(pVorbis, pAllocationCallbacks);
+        return result;
+    }
+    #else
+    (void)pFilePath;
+    (void)pConfig;
+    (void)pAllocationCallbacks;
+    (void)ppBackend;
+    return MA_NOT_IMPLEMENTED;
+    #endif
+}
+
 static ma_result ma_decoding_backend_init_memory__stbvorbis(void* pUserData, const void* pData, size_t dataSize, const ma_decoding_backend_config* pConfig, const ma_allocation_callbacks* pAllocationCallbacks, ma_data_source** ppBackend)
 {
     ma_result result;
@@ -66132,7 +66174,7 @@ static ma_decoding_backend_vtable g_ma_decoding_backend_vtable_stbvorbis =
 {
     ma_decoding_backend_init__stbvorbis,
     ma_decoding_backend_init_file__stbvorbis,
-    NULL, /* onInitFileW() */
+    ma_decoding_backend_init_file_w__stbvorbis,
     ma_decoding_backend_init_memory__stbvorbis,
     ma_decoding_backend_uninit__stbvorbis
 };
@@ -73213,6 +73255,12 @@ static ma_result ma_job_process__resource_manager__load_data_stream(ma_job* pJob
 
     if (pJob->data.resourceManager.loadDataStream.pFilePath != NULL) {
         result = ma_decoder_init_vfs(pResourceManager->config.pVFS, pJob->data.resourceManager.loadDataStream.pFilePath, &decoderConfig, &pDataStream->decoder);
+    } else if (pResourceManager->config.pVFS == &pResourceManager->defaultVFS &&
+               (ma_path_extension_equal_w(pJob->data.resourceManager.loadDataStream.pFilePathW, L"ogg") ||
+                (decoderConfig.customBackendCount != 0 &&
+                 ma_path_extension_equal_w(pJob->data.resourceManager.loadDataStream.pFilePathW, L"m4a")))) {
+        /* JewelFlow: use file-based decoding for seekable Vorbis and Media Foundation. */
+        result = ma_decoder_init_file_w(pJob->data.resourceManager.loadDataStream.pFilePathW, &decoderConfig, &pDataStream->decoder);
     } else {
         result = ma_decoder_init_vfs_w(pResourceManager->config.pVFS, pJob->data.resourceManager.loadDataStream.pFilePathW, &decoderConfig, &pDataStream->decoder);
     }

@@ -9,10 +9,13 @@
 #include <deque>
 #include <filesystem>
 #include <cstdint>
+#include <span>
 
 struct CoverResult {
     std::wstring widePath;
-    std::vector<uint8_t> imageData;
+    std::wstring cachePath;
+    bool forceRefresh;
+    bool fileUpdated;
 };
 
 class CoverFetcher {
@@ -36,6 +39,8 @@ public:
     // Дисковый кэш обложек (covers_cache/)
     static std::filesystem::path getCoverCacheDir();
     static std::filesystem::path getCachedCoverPath(const std::string& artist, const std::string& title);
+    static std::filesystem::path cacheEmbeddedCover(std::span<const uint8_t> bytes);
+    static std::filesystem::path cacheEmbeddedCover(const std::wstring& imagePath);
     static std::string computeTrackCoverHash(const std::string& artist, const std::string& title);
 
 private:
@@ -48,7 +53,7 @@ private:
     };
 
     void workerLoop();
-    bool fetchCoverOnline(const RequestItem& req, std::vector<uint8_t>& outImage);
+    bool fetchCoverOnline(const RequestItem& req, const std::filesystem::path& cachePath, bool& fileUpdated);
     bool searchItunes(const std::string& query, std::string& outArtworkUrl);
     bool searchDeezer(const std::string& query, std::string& outArtworkUrl);
     bool downloadBinaryFromUrl(const std::string& url, std::vector<uint8_t>& outData);

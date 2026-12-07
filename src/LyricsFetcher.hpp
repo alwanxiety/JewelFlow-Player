@@ -8,6 +8,8 @@
 #include <deque>
 #include <unordered_map>
 #include <filesystem>
+#include <memory>
+#include <functional>
 
 enum class LyricsStatus {
     None,
@@ -38,6 +40,8 @@ public:
 
     LyricsFetcher(const LyricsFetcher&) = delete;
     LyricsFetcher& operator=(const LyricsFetcher&) = delete;
+    void setDownloadedLyricsProvider(std::function<std::string(const std::wstring&)> provider);
+    void shutdown();
 
     // Запускает автопоиск текста для трека (если ещё не в кэше).
     // Не блокирует вызывающий поток: запрос ставится в очередь постоянного воркера.
@@ -45,17 +49,17 @@ public:
                        const std::string& title,
                        const std::string& artist,
                        int durationSec,
-                       const std::string& embeddedLyrics = "");
+                       bool hasEmbeddedLyrics = false);
 
     // Принудительный повторный поиск
     void forceRefresh(const std::wstring& widePath,
                       const std::string& title,
                       const std::string& artist,
                       int durationSec,
-                      const std::string& embeddedLyrics = "");
+                      bool hasEmbeddedLyrics = false);
 
     // Потокобезопасное получение текущего результата для пути трека
-    LyricsResult getLyrics(const std::wstring& widePath) const;
+    std::shared_ptr<const LyricsResult> getLyrics(const std::wstring& widePath) const;
 
     // Ручной импорт: загрузка и парсинг текста по URL (Genius / LRCLIB / .lrc / обычная страница).
     static bool fetchLyricsFromUrl(const std::string& url, LyricsResult& outResult, std::string& outError);
@@ -78,19 +82,29 @@ private:
         std::wstring widePath;
         std::string title;
         std::string artist;
-        std::string embeddedLyrics;
+        bool hasEmbeddedLyrics = false;
         int durationSec = 0;
+        bool readDiskCache = false;
     };
 
     void workerLoop();
     void workerFunc(const Request& req);
+    void storeCachedLyrics(const std::wstring& path, std::shared_ptr<const LyricsResult> result);
+
+    struct CachedLyrics {
+        std::shared_ptr<const LyricsResult> result;
+        uint64_t lastUse = 0;
+    };
 
     mutable std::mutex m_mutex;
-    std::unordered_map<std::wstring, LyricsResult> m_cache;
+    std::mutex m_diskMutex;
+    mutable std::unordered_map<std::wstring, CachedLyrics> m_cache;
+    mutable uint64_t m_cacheUse = 0;
     std::atomic<uint64_t> m_requestId{0};
     std::thread m_worker;
     std::condition_variable m_cv;
     std::deque<Request> m_queue;
     std::wstring m_lastQueuedPath;
+    std::function<std::string(const std::wstring&)> m_downloadedLyricsProvider;
     bool m_stopping = false;
 };

@@ -45,7 +45,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(imgui)
 
-# 5. stb (stb_image). stb_vorbis больше не нужен: длительность читает ma_decoder.
+# 5. stb (stb_image and stb_vorbis)
 FetchContent_Declare(
         stb
         URL https://github.com/nothings/stb/archive/refs/heads/master.zip
@@ -55,13 +55,17 @@ FetchContent_MakeAvailable(stb)
 
 add_executable(JewelPlayer WIN32
         src/AudioEngine.cpp
+        src/MediaFoundationDecoder.cpp
         src/Metadata.cpp
+        src/LibraryLoader.cpp
         src/Lyricsfetcher.cpp
         src/CoverFetcher.cpp
+        src/CoverTextureCache.cpp
         src/Renderer.cpp
         src/SmtcManager.cpp
         src/YandexMusicManager.cpp
         src/main.cpp
+        ${stb_SOURCE_DIR}/stb_vorbis.c
         ${glad_SOURCE_DIR}/src/glad.c
         ${imgui_SOURCE_DIR}/imgui.cpp
         ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -96,12 +100,18 @@ target_link_libraries(JewelPlayer PRIVATE
         gdi32
         shell32
         ole32
+        windowscodecs
+        winsqlite3
         dwmapi
         winmm
         winhttp
+        crypt32
         ws2_32
         psapi
         windowsapp
+        mfplat
+        mfreadwrite
+        mfuuid
 )
 
 if(MSVC)
@@ -119,6 +129,7 @@ if(JEWELFLOW_BUILD_TESTS)
             src/Lyricsfetcher.cpp
             src/Metadata.cpp
             src/CoverFetcher.cpp
+            src/LibraryLoader.cpp
             ${glad_SOURCE_DIR}/src/glad.c
     )
     target_include_directories(jewelflow_tests PRIVATE
@@ -126,7 +137,7 @@ if(JEWELFLOW_BUILD_TESTS)
             ${stb_SOURCE_DIR}
             ${glad_SOURCE_DIR}/include
     )
-    target_link_libraries(jewelflow_tests PRIVATE opengl32 gdi32 user32 winhttp glm::glm)
+    target_link_libraries(jewelflow_tests PRIVATE opengl32 gdi32 user32 winhttp crypt32 ole32 windowscodecs winsqlite3 glm::glm)
     if(MSVC)
         target_compile_options(jewelflow_tests PRIVATE /utf-8 /W3)
     endif()

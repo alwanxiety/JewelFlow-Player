@@ -1,0 +1,72 @@
+#pragma once
+
+#include "Metadata.hpp"
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+
+class CoverTextureCache {
+public:
+    using Prepare = std::function<PreparedCover(const std::wstring&)>;
+    explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024);
+    void init();
+    void update(std::span<const std::wstring_view> paths);
+    bool hasPendingWork() const { return m_workRequested; }
+    void invalidate(const std::wstring& path);
+    void shutdown();
+
+    GLuint textureFor(const TrackData& track) const;
+    GLuint textureFor(std::wstring_view path) const;
+    std::pair<int, int> sourceSize(std::wstring_view path) const;
+    std::optional<glm::vec3> accentFor(const std::wstring& path) const;
+
+private:
+    struct PathHash {
+        using is_transparent = void;
+        size_t operator()(std::wstring_view path) const { return std::hash<std::wstring_view>{}(path); }
+    };
+
+    struct Texture {
+        GLuint id;
+        size_t bytes;
+        uint64_t lastFrame;
+        std::optional<glm::vec3> accent;
+        std::chrono::steady_clock::time_point retryAt;
+        int sourceWidth;
+        int sourceHeight;
+    };
+
+    struct Decoded {
+        std::wstring path;
+        PreparedCover cover;
+    };
+
+    void run(std::stop_token stop);
+    void trim();
+
+    std::unordered_map<std::wstring, Texture, PathHash, std::equal_to<>> m_textures;
+    std::array<GLuint, 5> m_placeholders{};
+    size_t m_textureBytes = 0;
+    uint64_t m_frame = 0;
+    std::vector<std::wstring_view> m_missing;
+    bool m_workRequested = false;
+
+    std::mutex m_mutex;
+    std::condition_variable_any m_ready;
+    std::deque<std::wstring> m_jobs;
+    std::deque<Decoded> m_decoded;
+    std::wstring m_decoding;
+    bool m_discardCurrent = false;
+    Prepare m_prepare;
+    const size_t m_budget;
+    std::jthread m_worker{[this](std::stop_token stop) { run(stop); }};
+};

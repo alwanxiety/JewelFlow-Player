@@ -2,6 +2,11 @@
 #include <string>
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 struct ma_engine;
 struct ma_sound;
@@ -18,6 +23,8 @@ enum class LoopMode {
     All
 };
 
+enum class TrackLoad { Pending, Ready, Failed };
+
 class AudioEngine {
 public:
     AudioEngine();
@@ -27,11 +34,14 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     bool init();
-    bool playFile(const std::wstring& widePath, bool startPaused = false, bool useCrossfade = true, float customFadeDuration = -1.0f);
+    bool requestFile(const std::wstring& widePath);
+    TrackLoad finishFile(bool startPaused, bool useCrossfade);
+    void cancelPendingFile();
+    bool fileLoaderIdle();
     void pause();
     void resume();
     void togglePlayPause();
-    void stop();
+    void stop(bool keepDuration = false);
 
     void update(); // Очистка завершённых затухающих звуков (вызывается каждый кадр)
 
@@ -66,9 +76,9 @@ public:
 
 private:
     ma_engine* m_engine = nullptr;
+    bool m_mediaFoundationStarted = false;
     ma_sound* m_sound = nullptr;
     ma_sound* m_fadingSound = nullptr; // Уходящий трек при плавном кроссфейде
-    std::wstring m_currentPath;
     PlaybackState m_state = PlaybackState::Stopped;
     LoopMode m_loopMode = LoopMode::All;
     float m_volume = 0.85f;
@@ -79,6 +89,21 @@ private:
 
     bool m_crossfadeEnabled = false;
     bool m_fadeEndTriggered = false;
+
+    struct PreparedTrack;
+    std::mutex m_loaderMutex;
+    std::condition_variable_any m_loaderReady;
+    std::wstring m_queuedPath;
+    uint64_t m_loadGeneration = 0;
+    bool m_loaderBusy = false;
+    std::unique_ptr<PreparedTrack> m_preparedTrack;
+    std::vector<ma_sound*> m_retiredSounds;
+    std::jthread m_loader;
+
+    void loadWorker(std::stop_token stop);
+    void prepareFile(PreparedTrack& track, const std::wstring& path);
+    void retireSound(ma_sound*& sound);
+    void clearPlayback(bool keepDuration);
 
     // DSP: Студийный Crystalizer + 32-bit Soft Limiter
     std::atomic<bool> m_audioEnhanceEnabled{true};

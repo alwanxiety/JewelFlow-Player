@@ -1,0 +1,192 @@
+#include "CoverTextureCache.hpp"
+
+#include <algorithm>
+#include <exception>
+#include <utility>
+
+namespace {
+
+constexpr size_t kMaxCachedEntries = 128;
+constexpr size_t kMaxDecodedCovers = 4;
+constexpr size_t kDecodedQueueBudget = 4 * 1024 * 1024;
+constexpr size_t kMaxUploadsPerFrame = 1;
+
+size_t textureBytes(int width, int height) {
+    size_t bytes = 0;
+    while (width > 1 || height > 1) {
+        bytes += static_cast<size_t>(width) * height * 4;
+        width = std::max(1, width / 2);
+        height = std::max(1, height / 2);
+    }
+    return bytes + 4;
+}
+
+}
+
+CoverTextureCache::CoverTextureCache(Prepare prepare, size_t budget)
+    : m_prepare(std::move(prepare)), m_budget(budget) {}
+
+void CoverTextureCache::init() {
+    for (size_t i = 0; i < m_placeholders.size(); ++i) {
+        m_placeholders[i] = MetadataParser::createFallbackCoverTexture(MetadataParser::fallbackAccent(static_cast<int>(i)));
+    }
+}
+
+GLuint CoverTextureCache::textureFor(const TrackData& track) const {
+    if (const auto cover = textureFor(std::wstring_view(track.coverImagePath))) return cover;
+
+    GLuint closest = m_placeholders.front();
+    float distance = 4.0f;
+    for (size_t i = 0; i < m_placeholders.size(); ++i) {
+        const auto diff = MetadataParser::fallbackAccent(static_cast<int>(i)) - track.accentColor;
+        const float candidate = glm::dot(diff, diff);
+        if (candidate < distance) {
+            distance = candidate;
+            closest = m_placeholders[i];
+        }
+    }
+    return closest;
+}
+
+GLuint CoverTextureCache::textureFor(std::wstring_view path) const {
+    const auto it = m_textures.find(path);
+    return it == m_textures.end() ? 0 : it->second.id;
+}
+
+std::optional<glm::vec3> CoverTextureCache::accentFor(const std::wstring& path) const {
+    const auto it = m_textures.find(path);
+    return it == m_textures.end() ? std::nullopt : it->second.accent;
+}
+
+std::pair<int, int> CoverTextureCache::sourceSize(std::wstring_view path) const {
+    const auto it = m_textures.find(path);
+    if (it == m_textures.end()) return {};
+    return {it->second.sourceWidth, it->second.sourceHeight};
+}
+
+void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
+    ++m_frame;
+    m_missing.clear();
+    for (const auto path : paths) {
+        if (path.empty()) continue;
+        auto it = m_textures.find(path);
+        if (it != m_textures.end() && !it->second.id && m_prepare &&
+            std::chrono::steady_clock::now() >= it->second.retryAt) {
+            m_textures.erase(it);
+            it = m_textures.end();
+        }
+        if (it != m_textures.end()) {
+            it->second.lastFrame = m_frame;
+        } else if (std::find(m_missing.begin(), m_missing.end(), path) == m_missing.end()) {
+            m_missing.push_back(path);
+        }
+    }
+
+    const auto wanted = [&](std::wstring_view path) {
+        return std::find(m_missing.begin(), m_missing.end(), path) != m_missing.end();
+    };
+    std::array<Decoded, kMaxUploadsPerFrame> uploads;
+    size_t count = 0;
+    if (m_workRequested || !m_missing.empty()) {
+        {
+            std::lock_guard lock(m_mutex);
+            std::erase_if(m_decoded, [&](const Decoded& entry) { return !wanted(entry.path); });
+            while (!m_decoded.empty() && count < uploads.size()) {
+                uploads[count++] = std::move(m_decoded.front());
+                m_decoded.pop_front();
+            }
+            for (size_t i = 0; i < count; ++i) {
+                std::erase(m_missing, std::wstring_view(uploads[i].path));
+            }
+            m_jobs.clear();
+            for (const auto path : m_missing) {
+                if (path == m_decoding || std::any_of(m_decoded.begin(), m_decoded.end(),
+                    [&](const Decoded& entry) { return entry.path == path; })) continue;
+                m_jobs.emplace_back(path);
+            }
+            m_workRequested = !m_missing.empty() || !m_decoding.empty();
+        }
+        m_ready.notify_one();
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        auto& item = uploads[i];
+        const GLuint id = MetadataParser::uploadPreparedCover(item.cover);
+        const size_t bytes = id ? textureBytes(item.cover.width, item.cover.height) : 0;
+        m_textureBytes += bytes;
+        const auto retryAt = !id && m_prepare
+            ? std::chrono::steady_clock::now() + std::chrono::seconds(30)
+            : std::chrono::steady_clock::time_point::max();
+        m_textures.emplace(std::move(item.path), Texture{id, bytes, m_frame, item.cover.accent, retryAt,
+                                                        item.cover.sourceWidth, item.cover.sourceHeight});
+    }
+    trim();
+}
+
+void CoverTextureCache::trim() {
+    while (m_textureBytes > m_budget || m_textures.size() > kMaxCachedEntries) {
+        auto oldest = m_textures.end();
+        for (auto it = m_textures.begin(); it != m_textures.end(); ++it) {
+            if (it->second.lastFrame != m_frame && (oldest == m_textures.end() ||
+                it->second.lastFrame < oldest->second.lastFrame)) oldest = it;
+        }
+        // Keep the current frame intact even if an unusually wide window needs more textures.
+        if (oldest == m_textures.end()) return;
+        if (oldest->second.id) glDeleteTextures(1, &oldest->second.id);
+        m_textureBytes -= oldest->second.bytes;
+        m_textures.erase(oldest);
+    }
+}
+
+void CoverTextureCache::invalidate(const std::wstring& path) {
+    const auto it = m_textures.find(path);
+    if (it != m_textures.end()) {
+        if (it->second.id) glDeleteTextures(1, &it->second.id);
+        m_textureBytes -= it->second.bytes;
+        m_textures.erase(it);
+    }
+    std::lock_guard lock(m_mutex);
+    std::erase(m_jobs, path);
+    std::erase_if(m_decoded, [&](const Decoded& item) { return item.path == path; });
+    if (m_decoding == path) m_discardCurrent = true;
+}
+
+void CoverTextureCache::run(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        std::wstring path;
+        {
+            std::unique_lock lock(m_mutex);
+            if (!m_ready.wait(lock, stop, [this] {
+                    if (m_jobs.empty() || m_decoded.size() >= kMaxDecodedCovers) return false;
+                    size_t queuedBytes = 0;
+                    for (const auto& entry : m_decoded) queuedBytes += entry.cover.pixels.size();
+                    // Finish the next decode only while there is room in the staging queue.
+                    return queuedBytes < kDecodedQueueBudget;
+                }) ||
+                stop.stop_requested()) return;
+            path = std::move(m_jobs.front());
+            m_jobs.pop_front();
+            m_decoding = path;
+            m_discardCurrent = false;
+        }
+
+        PreparedCover cover;
+        try {
+            cover = m_prepare ? m_prepare(path) : MetadataParser::prepareCoverFromFile(path, true);
+        } catch (const std::exception&) {
+            // A bad image must not kill the worker or be retried every frame.
+        }
+        std::lock_guard lock(m_mutex);
+        m_decoding.clear();
+        if (!m_discardCurrent) m_decoded.push_back({std::move(path), std::move(cover)});
+    }
+}
+
+void CoverTextureCache::shutdown() {
+    m_worker.request_stop();
+    m_worker.join();
+    for (auto& [path, texture] : m_textures) {
+        if (texture.id) glDeleteTextures(1, &texture.id);
+    }
+    glDeleteTextures(static_cast<GLsizei>(m_placeholders.size()), m_placeholders.data());
+}

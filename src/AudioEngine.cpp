@@ -1,21 +1,48 @@
 #define NOMINMAX
+#define STB_VORBIS_HEADER_ONLY
+#include <stb_vorbis.c>
+#undef STB_VORBIS_HEADER_ONLY
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 #include "AudioEngine.hpp"
+#include "MediaFoundationDecoder.hpp"
 #include "Metadata.hpp"
 #include "Logger.hpp"
 #include <algorithm>
 #include <cmath>
 
+static ma_decoding_backend_vtable* s_platformDecoders[] = {&g_mediaFoundationDecoder};
+
+static void destroySound(ma_sound* sound) {
+    ma_sound_uninit(sound);
+    delete sound;
+}
+
+struct AudioEngine::PreparedTrack {
+    ma_sound* sound = nullptr;
+    float duration = 0.0f;
+    uint64_t frames = 0;
+    uint64_t generation = 0;
+
+    ~PreparedTrack() { if (sound) destroySound(sound); }
+};
+
 AudioEngine::AudioEngine() = default;
 
 AudioEngine::~AudioEngine() {
     stop();
+    if (m_loader.joinable()) {
+        m_loader.request_stop();
+        m_loader.join();
+    }
+    m_preparedTrack.reset();
+    for (auto* sound : m_retiredSounds) destroySound(sound);
     if (m_engine) {
         ma_engine_uninit(m_engine);
         delete m_engine;
         m_engine = nullptr;
     }
+    if (m_mediaFoundationStarted) stopMediaFoundation();
 }
 
 void AudioEngine::onAudioProcessCallback(void* pUserData, float* pFramesOut, ma_uint64 frameCount) {
@@ -150,36 +177,105 @@ bool AudioEngine::init() {
         return false;
     }
 
+    m_mediaFoundationStarted = startMediaFoundation();
+    if (m_mediaFoundationStarted) {
+        // Install the file backend before the first resource-manager job is queued.
+        auto* manager = ma_engine_get_resource_manager(m_engine);
+        manager->config.ppCustomDecodingBackendVTables = s_platformDecoders;
+        manager->config.customDecodingBackendCount = 1;
+    }
+
     ma_uint32 actualRate = ma_engine_get_sample_rate(m_engine);
     initDSP(static_cast<float>(actualRate > 0 ? actualRate : 44100));
+    m_loader = std::jthread([this](std::stop_token stop) { loadWorker(stop); });
     return true;
 }
 
-void AudioEngine::cleanupFadingSound() {
-    if (m_fadingSound) {
-        ma_sound_stop(m_fadingSound);
-        ma_sound_uninit(m_fadingSound);
-        delete m_fadingSound;
-        m_fadingSound = nullptr;
+void AudioEngine::retireSound(ma_sound*& sound) {
+    if (!sound) return;
+    ma_sound_stop(sound);
+    {
+        std::lock_guard lock(m_loaderMutex);
+        m_retiredSounds.push_back(sound);
+        sound = nullptr;
     }
+    m_loaderReady.notify_one();
+}
+
+void AudioEngine::cleanupFadingSound() {
+    retireSound(m_fadingSound);
 }
 
 void AudioEngine::update() {
     if (m_fadingSound) {
         if (ma_sound_is_playing(m_fadingSound) == MA_FALSE) {
-            ma_sound_uninit(m_fadingSound);
-            delete m_fadingSound;
-            m_fadingSound = nullptr;
+            retireSound(m_fadingSound);
         }
     }
 }
 
-bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool useCrossfade, float /*customFadeDuration*/) {
-    if (!m_engine) return false;
+bool AudioEngine::requestFile(const std::wstring& widePath) {
+    if (!m_engine || widePath.empty()) return false;
+    {
+        std::lock_guard lock(m_loaderMutex);
+        ++m_loadGeneration;
+        m_queuedPath = widePath;
+    }
+    m_loaderReady.notify_one();
+    return true;
+}
 
+void AudioEngine::cancelPendingFile() {
+    {
+        std::lock_guard lock(m_loaderMutex);
+        ++m_loadGeneration;
+        m_queuedPath.clear();
+    }
+    m_loaderReady.notify_one();
+}
+
+bool AudioEngine::fileLoaderIdle() {
+    std::lock_guard lock(m_loaderMutex);
+    return !m_loaderBusy && m_queuedPath.empty() && !m_preparedTrack && m_retiredSounds.empty();
+}
+
+void AudioEngine::loadWorker(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        std::wstring path;
+        std::vector<ma_sound*> retired;
+        std::unique_ptr<PreparedTrack> stale;
+        uint64_t generation = 0;
+        {
+            std::unique_lock lock(m_loaderMutex);
+            if (!m_loaderReady.wait(lock, stop, [this] {
+                return !m_queuedPath.empty() || !m_retiredSounds.empty() ||
+                       (m_preparedTrack && m_preparedTrack->generation != m_loadGeneration);
+            })) return;
+            if (stop.stop_requested()) return;
+            path.swap(m_queuedPath);
+            retired.swap(m_retiredSounds);
+            if (m_preparedTrack && m_preparedTrack->generation != m_loadGeneration) {
+                stale = std::move(m_preparedTrack);
+            }
+            generation = m_loadGeneration;
+            m_loaderBusy = true;
+        }
+        stale.reset();
+        for (auto* sound : retired) destroySound(sound);
+        if (!path.empty()) {
+            auto track = std::make_unique<PreparedTrack>();
+            track->generation = generation;
+            prepareFile(*track, path);
+            std::lock_guard lock(m_loaderMutex);
+            if (generation == m_loadGeneration) m_preparedTrack = std::move(track);
+        }
+        std::lock_guard lock(m_loaderMutex);
+        m_loaderBusy = false;
+    }
+}
+
+void AudioEngine::prepareFile(PreparedTrack& track, const std::wstring& widePath) {
     std::string utf8Path = MetadataParser::wideToUtf8(widePath);
-    AppLog("[AudioEngine] playFile called for: " + utf8Path + " (startPaused=" + (startPaused ? "true" : "false") + ")");
-
     ma_sound* newSound = new ma_sound();
     // Потоковое чтение + отключение 3D-спатиализации и питча для минимальной нагрузки на CPU
     ma_uint32 flags = MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION | MA_SOUND_FLAG_NO_PITCH;
@@ -187,8 +283,9 @@ bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool 
     if (result != MA_SUCCESS) {
         AppLog("[AudioEngine] ERROR: ma_sound_init_from_file_w failed with code: " + std::to_string(result) + " on: " + utf8Path);
         delete newSound;
-        return false;
+        return;
     }
+    track.sound = newSound;
 
     float newDuration = 0.0f;
     ma_sound_get_length_in_seconds(newSound, &newDuration);
@@ -202,7 +299,12 @@ bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool 
         // Резервное определение длительности через декодер miniaudio
         // (поддерживает все форматы, которые умеет проигрывать сам движок).
         ma_decoder decoder;
-        if (ma_decoder_init_file_w(widePath.c_str(), nullptr, &decoder) == MA_SUCCESS) {
+        auto decoderConfig = ma_decoder_config_init_default();
+        if (m_mediaFoundationStarted) {
+            decoderConfig.ppCustomBackendVTables = s_platformDecoders;
+            decoderConfig.customBackendCount = 1;
+        }
+        if (ma_decoder_init_file_w(widePath.c_str(), &decoderConfig, &decoder) == MA_SUCCESS) {
             ma_uint64 lengthFrames = 0;
             if (ma_decoder_get_length_in_pcm_frames(&decoder, &lengthFrames) == MA_SUCCESS) {
                 ma_uint32 sr = decoder.outputSampleRate;
@@ -216,7 +318,19 @@ bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool 
     }
 
     AppLog("[AudioEngine] Sound initialized. Duration=" + std::to_string(newDuration) + "s, frames=" + std::to_string(newFrames));
+    track.duration = newDuration;
+    track.frames = newFrames;
+}
 
+TrackLoad AudioEngine::finishFile(bool startPaused, bool useCrossfade) {
+    std::unique_ptr<PreparedTrack> track;
+    {
+        std::lock_guard lock(m_loaderMutex);
+        if (!m_preparedTrack || m_preparedTrack->generation != m_loadGeneration) return TrackLoad::Pending;
+        track = std::move(m_preparedTrack);
+    }
+    if (!track->sound) return TrackLoad::Failed;
+    ma_sound* newSound = std::exchange(track->sound, nullptr);
     bool shouldCrossfade = useCrossfade && m_crossfadeEnabled &&
                            m_sound && m_isLoaded && (m_state == PlaybackState::Playing) && !startPaused;
 
@@ -229,9 +343,8 @@ bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool 
         ma_sound_stop_with_fade_in_milliseconds(m_fadingSound, 700);
 
         m_sound = newSound;
-        m_currentPath = widePath;
-        m_duration = newDuration;
-        m_lengthFrames = newFrames;
+        m_duration = track->duration;
+        m_lengthFrames = track->frames;
         m_isLoaded = true;
         m_state = PlaybackState::Playing;
         m_fadeEndTriggered = false;
@@ -243,12 +356,11 @@ bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool 
         ma_sound_set_fade_in_milliseconds(m_sound, 0.0f, 1.0f, 700);
         ma_sound_start(m_sound);
     } else {
-        stop();
+        clearPlayback(false);
 
         m_sound = newSound;
-        m_currentPath = widePath;
-        m_duration = newDuration;
-        m_lengthFrames = newFrames;
+        m_duration = track->duration;
+        m_lengthFrames = track->frames;
         m_isLoaded = true;
         m_fadeEndTriggered = false;
         requestDSPReset();
@@ -262,7 +374,7 @@ bool AudioEngine::playFile(const std::wstring& widePath, bool startPaused, bool 
             m_state = PlaybackState::Playing;
         }
     }
-    return true;
+    return TrackLoad::Ready;
 }
 
 void AudioEngine::triggerFadeEnd() {
@@ -297,8 +409,6 @@ void AudioEngine::resume() {
             ma_sound_start(m_fadingSound);
         }
         m_state = PlaybackState::Playing;
-    } else if (m_state == PlaybackState::Stopped && !m_currentPath.empty()) {
-        playFile(m_currentPath, false, false);
     }
 }
 
@@ -310,16 +420,16 @@ void AudioEngine::togglePlayPause() {
     }
 }
 
-void AudioEngine::stop() {
+void AudioEngine::stop(bool keepDuration) {
+    cancelPendingFile();
+    clearPlayback(keepDuration);
+}
+
+void AudioEngine::clearPlayback(bool keepDuration) {
     cleanupFadingSound();
-    if (m_sound) {
-        ma_sound_stop(m_sound);
-        ma_sound_uninit(m_sound);
-        delete m_sound;
-        m_sound = nullptr;
-    }
+    retireSound(m_sound);
     m_state = PlaybackState::Stopped;
-    m_duration = 0.0f;
+    if (!keepDuration) m_duration = 0.0f;
     m_lengthFrames = 0;
     m_isLoaded = false;
     m_fadeEndTriggered = false;
@@ -376,7 +486,7 @@ void AudioEngine::toggleMute() {
 }
 
 bool AudioEngine::isEnded() const {
-    if (!m_sound || !m_isLoaded || m_state != PlaybackState::Playing) return false;
+    if (!m_sound || !m_isLoaded) return false;
     return ma_sound_at_end(m_sound) == MA_TRUE;
 }
 

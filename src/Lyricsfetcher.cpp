@@ -585,7 +585,7 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
         }
     }
 
-    if (syncedLines.size() >= 3) {
+    if (!syncedLines.empty()) {
         std::sort(syncedLines.begin(), syncedLines.end(), [](const LyricLine& a, const LyricLine& b) {
             return a.timeSec < b.timeSec;
         });
@@ -596,7 +596,7 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
         for (const auto& l : res.lines) oss << l.text << "\n";
         res.plainText = oss.str();
     } else {
-        res.status = LyricsStatus::FoundPlain;
+        res.status = plainLines.empty() ? LyricsStatus::NotFound : LyricsStatus::FoundPlain;
         res.sourceBadge = "TEXT • " + sourceName;
         res.plainText = cleaned;
         res.lines = std::move(plainLines);
@@ -761,13 +761,20 @@ void LyricsFetcher::setManualLyrics(const std::wstring& widePath, const LyricsRe
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_cache[widePath] = copy;
+        if (auto previous = m_cache.find(m_lastQueuedPath); previous != m_cache.end() &&
+            previous->second.result->status == LyricsStatus::Loading) {
+            m_cache.erase(previous);
+        }
+        storeCachedLyrics(widePath, std::make_shared<const LyricsResult>(copy));
         m_queue.clear();
         m_lastQueuedPath.clear();
         m_requestId.fetch_add(1);
     }
     m_cv.notify_all();
-    saveToDiskCache(widePath, copy);
+    {
+        std::lock_guard diskLock(m_diskMutex);
+        saveToDiskCache(widePath, copy);
+    }
 }
 
 std::string LyricsFetcher::computePathHash(const std::wstring& path) {
@@ -854,6 +861,13 @@ bool LyricsFetcher::loadFromDiskCache(const std::wstring& widePath, LyricsResult
             }
         }
 
+        for (;;) {
+            constexpr std::string_view karaokePrefix = "KARAOKE • ";
+            constexpr std::string_view textPrefix = "TEXT • ";
+            if (source.starts_with(karaokePrefix)) source.erase(0, karaokePrefix.size());
+            else if (source.starts_with(textPrefix)) source.erase(0, textPrefix.size());
+            else break;
+        }
         outResult = parseRawLyrics(content, source);
         outResult.manual = (content.find("[manual:1]") != std::string::npos) ||
                            (source.find("MANUAL") != std::string::npos);
@@ -869,8 +883,18 @@ LyricsFetcher::LyricsFetcher() {
 }
 
 LyricsFetcher::~LyricsFetcher() {
+    shutdown();
+}
+
+void LyricsFetcher::setDownloadedLyricsProvider(std::function<std::string(const std::wstring&)> provider) {
+    std::lock_guard lock(m_mutex);
+    m_downloadedLyricsProvider = std::move(provider);
+}
+
+void LyricsFetcher::shutdown() {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopping) return;
         m_stopping = true;
         m_queue.clear();
     }
@@ -894,98 +918,75 @@ void LyricsFetcher::workerLoop() {
         }
         if (m_requestId.load() != req.id) continue;
         workerFunc(req);
+        std::lock_guard lock(m_mutex);
+        if (m_requestId.load() == req.id) m_lastQueuedPath.clear();
     }
 }
 
-LyricsResult LyricsFetcher::getLyrics(const std::wstring& widePath) const {
+// Caller holds m_mutex. Manual edits also stay available if the disk write fails.
+void LyricsFetcher::storeCachedLyrics(const std::wstring& path, std::shared_ptr<const LyricsResult> result) {
+    constexpr size_t maxAutomaticEntries = 64;
+    m_cache.insert_or_assign(path, CachedLyrics{std::move(result), ++m_cacheUse});
+    if (m_cache.size() <= maxAutomaticEntries) return;
+
+    size_t automaticEntries = 0;
+    auto oldest = m_cache.end();
+    for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
+        if (it->second.result->manual) continue;
+        ++automaticEntries;
+        if (it->first != path && (oldest == m_cache.end() || it->second.lastUse < oldest->second.lastUse)) {
+            oldest = it;
+        }
+    }
+    if (automaticEntries > maxAutomaticEntries && oldest != m_cache.end()) m_cache.erase(oldest);
+}
+
+std::shared_ptr<const LyricsResult> LyricsFetcher::getLyrics(const std::wstring& widePath) const {
+    static const auto empty = std::make_shared<const LyricsResult>();
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_cache.find(widePath);
-    if (it != m_cache.end()) {
-        return it->second;
-    }
-    return LyricsResult{};
+    if (it == m_cache.end()) return empty;
+    it->second.lastUse = ++m_cacheUse;
+    return it->second.result;
 }
 
 void LyricsFetcher::requestLyrics(const std::wstring& widePath,
                                   const std::string& title,
                                   const std::string& artist,
                                   int durationSec,
-                                  const std::string& embeddedLyrics) {
+                                  bool hasEmbeddedLyrics) {
     if (widePath.empty()) return;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_cache.find(widePath);
 
-        // Запрос для этого трека уже выполняется/стоит в очереди — не дублируем.
-        if (it != m_cache.end() && it->second.status == LyricsStatus::Loading &&
-            widePath == m_lastQueuedPath) {
-            return;
-        }
-
-        // Переключились на другой трек: снимаем «Loading» с брошенных запросов,
-        // иначе они навсегда останутся в состоянии загрузки.
-        for (auto& kv : m_cache) {
-            if (kv.first != widePath && kv.second.status == LyricsStatus::Loading) {
-                kv.second.status = LyricsStatus::None;
+        const bool readDiskCache = it == m_cache.end();
+        LyricsResult next;
+        if (!readDiskCache) {
+            it->second.lastUse = ++m_cacheUse;
+            const auto& current = *it->second.result;
+            if (current.manual || current.status == LyricsStatus::FoundSynced ||
+                widePath == m_lastQueuedPath ||
+                (current.status == LyricsStatus::FoundPlain && current.durationSearched) ||
+                (current.status == LyricsStatus::NotFound && (durationSec <= 0 || current.durationSearched))) return;
+            if (current.status == LyricsStatus::FoundPlain) {
+                next = current;
             }
         }
-
-        bool shouldQueue = false;
-        if (it != m_cache.end()) {
-            if (it->second.status == LyricsStatus::FoundSynced) {
-                return;
-            }
-            if (it->second.status == LyricsStatus::FoundPlain) {
-                if (it->second.durationSearched) return;
-                // Фоновая проверка на караоке, видимый обычный текст сохраняем
-                it->second.durationSearched = true;
-                shouldQueue = true;
-            } else if (it->second.status == LyricsStatus::NotFound) {
-                if (durationSec > 0 && !it->second.durationSearched) {
-                    it->second.durationSearched = true;
-                    it->second.status = LyricsStatus::Loading;
-                    it->second.sourceBadge = "ПОИСК КАРАОКЕ...";
-                    shouldQueue = true;
-                } else {
-                    return;
-                }
-            } else {
-                it->second.status = LyricsStatus::Loading;
-                it->second.sourceBadge = "ПОИСК ТЕКСТА...";
-                it->second.durationSearched = (durationSec > 0);
-                shouldQueue = true;
-            }
-        } else {
-            LyricsResult diskRes;
-            if (loadFromDiskCache(widePath, diskRes)) {
-                if (diskRes.manual) {
-                    m_cache[widePath] = diskRes;
-                    return;
-                }
-                if (diskRes.status == LyricsStatus::FoundSynced) {
-                    diskRes.durationSearched = true;
-                    m_cache[widePath] = diskRes;
-                    return;
-                }
-                diskRes.durationSearched = true;
-                m_cache[widePath] = diskRes;
-                shouldQueue = true;
-            } else {
-                LyricsResult loadingState;
-                loadingState.status = LyricsStatus::Loading;
-                loadingState.sourceBadge = "ПОИСК ТЕКСТА...";
-                loadingState.durationSearched = (durationSec > 0);
-                m_cache[widePath] = loadingState;
-                shouldQueue = true;
-            }
+        if (next.status != LyricsStatus::FoundPlain) {
+            next.status = LyricsStatus::Loading;
+            next.sourceBadge = "ПОИСК ТЕКСТА...";
         }
-
-        if (!shouldQueue) return;
+        if (auto previous = m_cache.find(m_lastQueuedPath); m_lastQueuedPath != widePath &&
+            previous != m_cache.end() && previous->second.result->status == LyricsStatus::Loading) {
+            m_cache.erase(previous);
+        }
+        storeCachedLyrics(widePath, std::make_shared<const LyricsResult>(std::move(next)));
 
         const uint64_t newId = m_requestId.fetch_add(1) + 1;
         m_queue.clear(); // актуален только последний запрос
-        m_queue.push_back(Request{newId, widePath, title, artist, embeddedLyrics, durationSec});
+        m_queue.push_back(Request{newId, widePath, title, artist, hasEmbeddedLyrics, durationSec, readDiskCache});
         m_lastQueuedPath = widePath;
     }
     m_cv.notify_one();
@@ -995,20 +996,25 @@ void LyricsFetcher::forceRefresh(const std::wstring& widePath,
                                  const std::string& title,
                                  const std::string& artist,
                                  int durationSec,
-                                 const std::string& embeddedLyrics) {
+                                 bool hasEmbeddedLyrics) {
     if (widePath.empty()) return;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_cache.erase(widePath);
-        if (m_lastQueuedPath == widePath) m_lastQueuedPath.clear();
+        if (m_lastQueuedPath == widePath) {
+            m_lastQueuedPath.clear();
+            m_queue.clear();
+            m_requestId.fetch_add(1);
+        }
     }
     try {
+        std::lock_guard diskLock(m_diskMutex);
         fs::path cachePath = getLyricsCacheDir() / (computePathHash(widePath) + ".lrc");
         std::error_code ec;
         fs::remove(cachePath, ec);
     } catch (...) {}
 
-    requestLyrics(widePath, title, artist, durationSec, embeddedLyrics);
+    requestLyrics(widePath, title, artist, durationSec, hasEmbeddedLyrics);
 }
 
 void LyricsFetcher::workerFunc(const Request& req) {
@@ -1017,26 +1023,56 @@ void LyricsFetcher::workerFunc(const Request& req) {
     const std::string& title = req.title;
     const std::string& artist = req.artist;
     const int durationSec = req.durationSec;
-    const std::string& embeddedLyrics = req.embeddedLyrics;
+
+
+    if (req.readDiskCache) {
+        LyricsResult cached;
+        bool loaded = false;
+        {
+            std::lock_guard diskLock(m_diskMutex);
+            loaded = loadFromDiskCache(widePath, cached);
+        }
+        if (loaded) {
+            const bool complete = cached.manual || cached.status == LyricsStatus::FoundSynced;
+            cached.durationSearched = complete;
+            auto snapshot = std::make_shared<const LyricsResult>(std::move(cached));
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_requestId.load() != reqId) return;
+            storeCachedLyrics(widePath, std::move(snapshot));
+            if (complete) return;
+        }
+    }
 
     auto commitResult = [&](LyricsResult r) {
         r.durationSearched = (durationSec > 0);
+        auto snapshot = std::make_shared<const LyricsResult>(std::move(r));
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_requestId.load() != reqId) return;
             // Если у нас уже был найден обычный текст, а новый поиск вернул NotFound (караоке не найдено),
             // сохраняем отображение обычного текста, не сбрасывая его в "ТЕКСТ НЕ НАЙДЕН"
             auto it = m_cache.find(widePath);
-            if (it != m_cache.end() && it->second.manual && !r.manual) {
+            if (it != m_cache.end() && it->second.result->manual && !snapshot->manual) {
                 return; // Ручной текст имеет приоритет над авто-поиском.
             }
-            if (it != m_cache.end() && it->second.status == LyricsStatus::FoundPlain && r.status == LyricsStatus::NotFound) {
-                it->second.durationSearched = true;
+            if (it != m_cache.end() && it->second.result->status == LyricsStatus::FoundPlain && snapshot->status == LyricsStatus::NotFound) {
+                if (!it->second.result->durationSearched) {
+                    auto plain = std::make_shared<LyricsResult>(*it->second.result);
+                    plain->durationSearched = true;
+                    it->second.result = std::move(plain);
+                }
                 return;
             }
-            m_cache[widePath] = r;
+            storeCachedLyrics(widePath, snapshot);
         }
-        if (r.status == LyricsStatus::FoundSynced || r.status == LyricsStatus::FoundPlain) {
-            saveToDiskCache(widePath, r);
+        if (snapshot->status == LyricsStatus::FoundSynced || snapshot->status == LyricsStatus::FoundPlain) {
+            std::lock_guard diskLock(m_diskMutex);
+            {
+                std::lock_guard lock(m_mutex);
+                const auto current = m_cache.find(widePath);
+                if (current == m_cache.end() || current->second.result != snapshot) return;
+            }
+            saveToDiskCache(widePath, *snapshot);
         }
     };
 
@@ -1062,6 +1098,7 @@ void LyricsFetcher::workerFunc(const Request& req) {
     // Если встроенный в ID3/FLAC текст содержит таймкоды караоке — используем сразу
     std::string fallbackPlain;
     std::string fallbackSource;
+    const std::string embeddedLyrics = req.hasEmbeddedLyrics ? MetadataParser::readEmbeddedLyrics(widePath) : std::string{};
     if (!embeddedLyrics.empty()) {
         LyricsResult embRes = parseRawLyrics(embeddedLyrics, "AUDIO TAG");
         if (embRes.status == LyricsStatus::FoundSynced) {
@@ -1072,10 +1109,28 @@ void LyricsFetcher::workerFunc(const Request& req) {
         fallbackSource = "AUDIO TAG";
     }
 
+    std::function<std::string(const std::wstring&)> downloadedProvider;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_requestId.load() != reqId) return;
+        downloadedProvider = m_downloadedLyricsProvider;
+    }
+    if (downloadedProvider) {
+        const auto raw = downloadedProvider(widePath);
+        if (!raw.empty()) {
+            auto lyrics = parseRawLyrics(raw, "YANDEX MUSIC");
+            if (lyrics.status == LyricsStatus::FoundSynced || lyrics.status == LyricsStatus::FoundPlain) {
+                commitResult(std::move(lyrics));
+                return;
+            }
+        }
+    }
+
     if (m_requestId.load() != reqId) return;
 
     // 1. Очистка запроса
     std::string cTitle = cleanQuery(title);
+    if (cTitle.empty()) cTitle = trimCopy(title);
     std::string cArtist = cleanQuery(artist);
 
     if (cArtist == "Unknown Artist" || cArtist == "Неизвестный исполнитель" || cArtist == "Server Library" || cArtist == "Cloud Stream") {
@@ -1083,10 +1138,10 @@ void LyricsFetcher::workerFunc(const Request& req) {
     }
 
     if (cArtist.empty()) {
-        size_t dashPos = cTitle.find('-');
+        size_t dashPos = cTitle.find(" - ");
         if (dashPos != std::string::npos) {
             std::string p0 = cleanQuery(cTitle.substr(0, dashPos));
-            std::string p1 = cleanQuery(cTitle.substr(dashPos + 1));
+            std::string p1 = cleanQuery(cTitle.substr(dashPos + 3));
             if (!p0.empty() && !p1.empty()) {
                 cArtist = p0;
                 cTitle = p1;
@@ -1106,6 +1161,11 @@ void LyricsFetcher::workerFunc(const Request& req) {
     }
 
     std::string primaryArtist = extractPrimaryArtist(cArtist);
+    // Store releases often append a version to the title, while the lyrics catalog keeps the base title.
+    static const std::regex releaseSuffix(
+        R"(\s*(?:\(|\[|\s-\s)(?:[^()\[\]]*\s)?(?:remaster(?:ed)?|radio edit|album version|single version|live|acoustic|deluxe|sped up|slowed)(?:[^()\[\]]*)[)\]]?\s*$)",
+        std::regex::icase);
+    const auto baseTitle = trimCopy(std::regex_replace(cTitle, releaseSuffix, ""));
 
     // 2. Запрос к https://lrclib.net/api/get (точный поиск синхронизированного караоке)
     {
@@ -1185,6 +1245,7 @@ void LyricsFetcher::workerFunc(const Request& req) {
             std::string synced = extractJsonStringField(obj, "syncedLyrics");
             std::string plain = extractJsonStringField(obj, "plainLyrics");
             float itemDur = extractJsonNumberField(obj, "duration");
+            if (synced.empty() && plain.empty()) continue;
 
             float score = 0.0f;
             if (!synced.empty()) {
@@ -1243,17 +1304,17 @@ void LyricsFetcher::workerFunc(const Request& req) {
         if (searchLrclibForSynced(sPathPrimary)) return;
     }
 
-    // Если караоке не нашлось, но есть обычный текст — не тратим время на q=/Genius.
-    if (!fallbackPlain.empty()) {
-        commitResult(parseRawLyrics(fallbackPlain, fallbackSource.empty() ? "LRCLIB" : fallbackSource));
-        return;
-    }
-
     // Затем общий поиск по q=...
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     std::string searchQuery = cArtist.empty() ? cTitle : (cArtist + " " + cTitle);
     std::string sPath2 = "/api/search?q=" + urlEncodeUtf8(searchQuery);
     if (searchLrclibForSynced(sPath2)) return;
+    if (!baseTitle.empty() && baseTitle != cTitle) {
+        const auto& searchArtist = primaryArtist.empty() ? cArtist : primaryArtist;
+        std::string baseQuery = "/api/search?track_name=" + urlEncodeUtf8(baseTitle);
+        if (!searchArtist.empty()) baseQuery += "&artist_name=" + urlEncodeUtf8(searchArtist);
+        if (searchLrclibForSynced(baseQuery)) return;
+    }
 
     if (m_requestId.load() != reqId) return;
 
@@ -1265,7 +1326,9 @@ void LyricsFetcher::workerFunc(const Request& req) {
 
     // 4. Фолбэк на Genius (plain text)
     {
-        std::string gPath = "/api/search/song?q=" + urlEncodeUtf8(searchQuery) + "&page=1";
+        const auto& geniusTitle = baseTitle.empty() ? cTitle : baseTitle;
+        const auto geniusQuery = cArtist.empty() ? geniusTitle : (cArtist + " " + geniusTitle);
+        std::string gPath = "/api/search/song?q=" + urlEncodeUtf8(geniusQuery) + "&page=1";
         std::wstring browserUA = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
         std::string gJson = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(gPath), browserUA);
         if (m_requestId.load() != reqId) return;

@@ -326,8 +326,7 @@ struct YandexMusicManager::Impl {
     mutable std::mutex authMutex;
 
     std::atomic<uint64_t> searchSeq{0};
-    std::atomic<bool> isSearching{false};
-    std::vector<YmTrack> searchResults;
+    std::shared_ptr<const YmSearchResult> searchResult = std::make_shared<const YmSearchResult>();
     mutable std::mutex searchMutex;
 
     std::set<std::string> downloadingTrackIds;
@@ -635,8 +634,12 @@ void YandexMusicManager::searchAsync(const std::string& query) {
         return;
     }
 
-    uint64_t seq = ++m_impl->searchSeq;
-    m_impl->isSearching = true;
+    uint64_t seq;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->searchMutex);
+        seq = ++m_impl->searchSeq;
+        m_impl->searchResult = std::make_shared<const YmSearchResult>(YmSearchResult{{}, {}, true});
+    }
 
     m_impl->runAsync([this, query, seq]() {
         std::string encoded = urlEncodeUtf8(query);
@@ -649,6 +652,7 @@ void YandexMusicManager::searchAsync(const std::string& query) {
         }
 
         std::vector<YmTrack> parsedTracks;
+        std::string error;
         if (!resp.empty() && resp[0] == '[') {
             auto objs = extractJsonObjects(resp);
             parsedTracks.reserve(objs.size());
@@ -659,38 +663,57 @@ void YandexMusicManager::searchAsync(const std::string& query) {
                 t.artist = extractJsonString(obj, "artist");
                 t.album = extractJsonString(obj, "album");
                 t.duration = extractJsonInt(obj, "duration");
-                t.coverUrl = extractJsonString(obj, "cover_url");
-                t.thumbPath = extractJsonString(obj, "thumb_path");
+                t.thumbnailKey = MetadataParser::utf8ToWide(extractJsonString(obj, "thumb_path"));
+                if (t.thumbnailKey.empty() && extractJsonBool(obj, "has_thumbnail")) {
+                    t.thumbnailKey = L"ym:" + MetadataParser::utf8ToWide(t.id);
+                }
                 if (!t.id.empty() && !t.title.empty()) {
                     parsedTracks.push_back(std::move(t));
                 }
             }
+        } else {
+            error = extractJsonString(resp, "message");
+            if (error.empty()) error = "Нет ответа от Яндекс Музыки";
         }
 
+        std::lock_guard<std::mutex> lock(m_impl->searchMutex);
         if (seq == m_impl->searchSeq) {
-            std::lock_guard<std::mutex> lock(m_impl->searchMutex);
-            m_impl->searchResults = std::move(parsedTracks);
-            m_impl->isSearching = false;
+            m_impl->searchResult = std::make_shared<const YmSearchResult>(YmSearchResult{
+                std::move(parsedTracks), std::move(error), false});
         }
     });
 }
 
-bool YandexMusicManager::isSearching() const {
-    return m_impl ? m_impl->isSearching.load() : false;
-}
-
-std::vector<YmTrack> YandexMusicManager::getSearchResults() {
-    if (!m_impl) return {};
+std::shared_ptr<const YmSearchResult> YandexMusicManager::getSearchResult() {
+    static const auto empty = std::make_shared<const YmSearchResult>();
+    if (!m_impl) return empty;
     std::lock_guard<std::mutex> lock(m_impl->searchMutex);
-    return m_impl->searchResults;
+    return m_impl->searchResult;
 }
 
 void YandexMusicManager::clearSearchResults() {
     if (!m_impl) return;
-    m_impl->searchSeq++;
-    m_impl->isSearching = false;
     std::lock_guard<std::mutex> lock(m_impl->searchMutex);
-    m_impl->searchResults.clear();
+    m_impl->searchSeq++;
+    m_impl->searchResult = std::make_shared<const YmSearchResult>();
+}
+
+std::wstring YandexMusicManager::fetchThumbnailPath(const std::wstring& trackId) {
+    if (!m_impl || trackId.empty() || m_impl->shutdownRequested) return {};
+    const auto encoded = urlEncodeUtf8(MetadataParser::wideToUtf8(trackId));
+    const auto request = L"/thumbnail?id=" + MetadataParser::utf8ToWide(encoded);
+    const auto response = httpGetLocalUtf8(m_impl->bridgePort, request, 4500, m_impl->bridgeKey);
+    return MetadataParser::utf8ToWide(extractJsonString(response, "thumb_path"));
+}
+
+std::string YandexMusicManager::fetchDownloadedLyrics(const std::wstring& path) {
+    if (!m_impl || m_impl->shutdownRequested) return {};
+    const auto stem = fs::path(path).stem().wstring();
+    if (!stem.starts_with(L"ym_") || stem.size() <= 3 ||
+        stem.find_first_not_of(L"0123456789", 3) != std::wstring::npos) return {};
+    const auto request = L"/lyrics?id=" + stem.substr(3);
+    const auto response = httpGetLocalUtf8(m_impl->bridgePort, request, 7000, m_impl->bridgeKey);
+    return extractJsonString(response, "lyrics");
 }
 
 void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
@@ -709,6 +732,9 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
         std::wstring path = L"/download?id=" + MetadataParser::utf8ToWide(urlEncodeUtf8(track.id));
         std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 35000, m_impl->bridgeKey);
 
+        YmCompletedDownload completed;
+        completed.trackId = track.id;
+        completed.title = track.title;
         if (!resp.empty()) {
             std::string st = extractJsonString(resp, "status");
             if (st == "ok") {
@@ -722,24 +748,31 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
                 if (!filePath.empty()) {
                     std::wstring widePath = MetadataParser::utf8ToWide(filePath);
                     std::wstring wideCover = MetadataParser::utf8ToWide(coverFilePath);
-                    if (fs::exists(widePath)) {
-                        std::lock_guard<std::mutex> lock(m_impl->downloadMutex);
-                        m_impl->completedDownloads.push_back({
+                    std::error_code error;
+                    if (fs::is_regular_file(widePath, error)) {
+                        completed = {
                             track.id,
                             widePath,
                             wideCover,
                             respTitle.empty() ? track.title : respTitle,
                             respArtist.empty() ? track.artist : respArtist,
                             respAlbum.empty() ? track.album : respAlbum,
-                            respDur
-                        });
+                            respDur, {}
+                        };
                     }
                 }
             }
         }
 
+        if (completed.localPath.empty()) {
+            completed.error = extractJsonString(resp, "message");
+            if (completed.error.empty()) {
+                completed.error = resp.empty() ? "Нет ответа от Яндекс Музыки" : "Файл трека не получен";
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(m_impl->downloadMutex);
+            m_impl->completedDownloads.push_back(std::move(completed));
             m_impl->downloadingTrackIds.erase(track.id);
         }
     });

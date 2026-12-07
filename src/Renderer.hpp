@@ -4,6 +4,8 @@
 #include <vector>
 #include "Metadata.hpp"
 
+class CoverTextureCache;
+
 enum class AAMode {
     FXAA = 0, // Быстрое экранное сглаживание (~0.8-1% GPU, высокая чёткость, максимальный FPS)
     MSAA = 1, // Аппаратное мультисэмпловое сглаживание 2x MSAA
@@ -24,17 +26,25 @@ public:
     // пока контекст OpenGL ещё жив. Идемпотентен.
     void shutdown();
 
-    void setAAMode(AAMode mode) { m_aaMode = mode; }
+    void setAAMode(AAMode mode) {
+        if (m_aaMode == mode) return;
+        m_aaMode = mode;
+        m_fboInitDone = false;
+        resize(m_width, m_height);
+    }
     AAMode getAAMode() const { return m_aaMode; }
 
     void setReflectionsEnabled(bool enabled) { m_reflectionsEnabled = enabled; }
     bool isReflectionsEnabled() const { return m_reflectionsEnabled; }
 
     void setParallaxEnabled(bool enabled) { m_parallaxEnabled = enabled; }
+    void setThemeProgress(float progress) { m_themeProgress = progress; }
+    bool hasVisiblePlayingCase() const { return m_visiblePlayingCase; }
     bool isParallaxEnabled() const { return m_parallaxEnabled; }
     void updateParallax(float normMouseX, float normMouseY, float dt, bool active = true);
 
     void renderShelf(const std::vector<TrackData>& playlist,
+                     const CoverTextureCache& covers,
                      const std::vector<int>& visibleIndices,
                      const std::vector<float>& hoverWeights,
                      float shelfScroll,
@@ -61,7 +71,7 @@ public:
                                  float hoverWeight,
                                  float shelfScroll) const;
 
-    // Возвращает экранные координаты (minX, minY, maxX, maxY) задней крышки развёрнутого 3D-бокса
+    // Возвращает экранную область внутри задней крышки в текущей позе.
     glm::vec4 getInspectBoxScreenRect() const;
 
     // Статус и текущий цвет плавного заполнения фона акцентом
@@ -87,6 +97,9 @@ private:
     GLint m_bgLocOrigin = -1;
     GLint m_bgLocAspect = -1;
     GLint m_bgLocGlowCenter = -1;
+    GLint m_bgLocThemeProgress = -1;
+    float m_themeProgress = 0.0f;
+    bool m_visiblePlayingCase = false;
 
     // Плавное заполнение сцены акцентным цветом при переключении треков
     glm::vec3 m_prevAccent{0.95f, 0.26f, 0.42f};
@@ -111,8 +124,11 @@ private:
     GLint m_shLocModel = -1;
     GLint m_shLocView = -1;
     GLint m_shLocProj = -1;
-    GLint m_shLocColor = -1;
-    GLint m_shLocLift = -1;
+    GLint m_shLocStyle = -1;
+    GLint m_caseLocShelfBatch = -1;
+    GLint m_caseLocShelfModels = -1;
+    GLint m_caseLocShelfStyles = -1;
+    GLint m_caseLocShelfSlots = -1;
 
     GLint m_fxaaLocTex = -1;
     GLint m_fxaaLocRcpFrame = -1;
@@ -130,6 +146,7 @@ private:
     bool m_fboInitDone = false;
     glm::mat4 m_proj{1.0f};
     glm::mat4 m_view{1.0f};
+    glm::mat4 m_inspectModel{1.0f};
     glm::vec3 m_camPos{0.0f, 0.12f, 5.6f};
 
     // Односэмпловый FBO (для FXAA и режима Off)
@@ -152,6 +169,7 @@ private:
         float curY;
         float highlight;
         glm::mat4 modelMat;
+        GLuint coverTexture;
     };
     // Переиспользуется каждый кадр, чтобы не аллоцировать vector в горячем пути.
     std::vector<VisibleCase> m_visibleCases;
