@@ -1,7 +1,11 @@
 import ctypes
+from ctypes import wintypes
 from contextlib import contextmanager
+import hashlib
 import hmac
 import json
+import msvcrt
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -69,48 +73,90 @@ class ZapretSession:
                 self.zapret_requests -= 1
                 self.condition.notify_all()
 
+    def _locked_helper(self):
+        """Проверяет SHA-256 helper и держит файл открытым до запуска, закрывая TOCTOU."""
+        expected = os.environ.get("JEWELFLOW_HELPER_SHA256", "").strip().lower()
+        if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
+            raise ZapretUnavailable("WinDivert helper hash is missing")
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.restype = wintypes.HANDLE
+        create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        invalid = ctypes.c_void_p(-1).value
+        handle = create_file(str(self.helper), 0x80000000, 0x00000001, None,
+                             3, 0x00000080, None)
+        if handle in (None, 0, invalid):
+            raise ZapretUnavailable("WinDivert helper is unavailable")
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        except OSError as error:
+            close_handle(handle)
+            raise ZapretUnavailable("WinDivert helper is unavailable") from error
+        stream = os.fdopen(fd, "rb")
+        try:
+            digest = hashlib.sha256()
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if not hmac.compare_digest(digest.hexdigest(), expected):
+                raise ZapretUnavailable("WinDivert helper failed integrity check")
+        except Exception:
+            stream.close()
+            raise
+        return stream
+
     def _connect(self):
         if self.attempted:
             raise ZapretUnavailable("WinDivert helper declined or unavailable")
         self.attempted = True
         token = secrets.token_hex(16)
         outcome = []
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(2)
-            listener.settimeout(0.25)
-            port = listener.getsockname()[1]
+        locked = self._locked_helper()
+        try:
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(2)
+                listener.settimeout(0.25)
+                port = listener.getsockname()[1]
 
-            def ask_uac():
-                execute = ctypes.windll.shell32.ShellExecuteW
-                execute.restype = ctypes.c_void_p
-                execute.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
-                                    ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
-                outcome.append(execute(None, "runas", str(self.helper),
-                                       f"{port} {token}", str(self.helper.parent), 0))
+                def ask_uac():
+                    execute = ctypes.windll.shell32.ShellExecuteW
+                    execute.restype = ctypes.c_void_p
+                    execute.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                        ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+                    outcome.append(execute(None, "runas", str(self.helper),
+                                           f"{port} {token}", str(self.helper.parent), 0))
 
-            threading.Thread(target=ask_uac, daemon=True).start()
-            deadline = time.monotonic() + 40
-            while time.monotonic() < deadline and not (outcome and (outcome[0] or 0) <= 32):
-                try:
-                    channel, _ = listener.accept()
-                except TimeoutError:
-                    continue
-                try:
-                    channel.settimeout(1)
-                    received = b""
-                    while len(received) < 32:
-                        chunk = channel.recv(32 - len(received))
-                        if not chunk:
-                            break
-                        received += chunk
-                    if hmac.compare_digest(received, token.encode()):
-                        channel.settimeout(5)
-                        self.channel = channel
-                        return
-                except OSError:
-                    pass
-                channel.close()
+                threading.Thread(target=ask_uac, daemon=True).start()
+                deadline = time.monotonic() + 40
+                while time.monotonic() < deadline and not (outcome and (outcome[0] or 0) <= 32):
+                    try:
+                        channel, _ = listener.accept()
+                    except TimeoutError:
+                        continue
+                    try:
+                        channel.settimeout(1)
+                        received = b""
+                        while len(received) < 32:
+                            chunk = channel.recv(32 - len(received))
+                            if not chunk:
+                                break
+                            received += chunk
+                        if hmac.compare_digest(received, token.encode()):
+                            channel.settimeout(5)
+                            self.channel = channel
+                            return
+                    except OSError:
+                        pass
+                    channel.close()
+        finally:
+            locked.close()
         raise ZapretUnavailable("WinDivert helper declined or unavailable")
 
     def _command(self, command):

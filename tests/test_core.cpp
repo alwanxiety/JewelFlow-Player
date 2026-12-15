@@ -417,6 +417,22 @@ int main(int argc, char** argv) {
         CHECK(std::getline(saved, line) && line == MetadataParser::wideToUtf8(first.wstring()));
         CHECK(!std::getline(saved, line));
         saved.close();
+
+        // Немедленный finish() после save() не должен терять последнюю запись.
+        bool drained = true;
+        for (int i = 0; i < 200; ++i) {
+            PlaylistWriter immediate;
+            immediate.save(playlist, {second.wstring(), first.wstring()});
+            immediate.finish();
+            std::ifstream quick(playlist, std::ios::binary);
+            std::string firstLine;
+            if (!std::getline(quick, firstLine) ||
+                firstLine != MetadataParser::wideToUtf8(second.wstring())) {
+                drained = false;
+                break;
+            }
+        }
+        CHECK(drained);
         for (const auto& path : moreTracks) fs::remove(path, cleanup);
         fs::remove(playlist, cleanup);
         fs::remove(first, cleanup);

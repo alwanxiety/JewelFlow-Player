@@ -1,0 +1,5 @@
+yandex-music==3.2.2
+mutagen==1.48.1
+yt-dlp==2026.12.06
+pycryptodomex==3.24.1
+pyinstaller==6.22.3

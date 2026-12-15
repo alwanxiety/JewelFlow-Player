@@ -1,12 +1,78 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <tlhelp32.h>
+#include <array>
 #include <filesystem>
 #include <string>
 #include <vector>
 
+#include "ZapretHashes.generated.hpp"
+
 namespace {
+std::vector<HANDLE> g_assetLocks;
+
+void closeAssetLocks() {
+    for (HANDLE handle : g_assetLocks) {
+        if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+    g_assetLocks.clear();
+}
+
+bool sha256Matches(HANDLE file, const char* expected) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        std::array<BYTE, 65536> buffer{};
+        DWORD read = 0;
+        ok = true;
+        while (ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) && read > 0) {
+            if (BCryptHashData(hash, buffer.data(), read, 0) != 0) {
+                ok = false;
+                break;
+            }
+        }
+        std::array<UCHAR, 32> digest{};
+        if (ok && BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) == 0) {
+            static constexpr char hex[] = "0123456789abcdef";
+            char actual[65]{};
+            for (size_t i = 0; i < digest.size(); ++i) {
+                actual[i * 2] = hex[digest[i] >> 4];
+                actual[i * 2 + 1] = hex[digest[i] & 0x0F];
+            }
+            ok = _stricmp(actual, expected) == 0;
+        } else {
+            ok = false;
+        }
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+bool validateAssets(const std::filesystem::path& directory) {
+    if (kZapretAssetHashCount == 0) return false;
+    for (const auto& asset : kZapretAssetHashes) {
+        const auto path = directory / asset.name;
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            closeAssetLocks();
+            return false;
+        }
+        // Держим файл открытым с FILE_SHARE_READ до конца работы helper:
+        // записать или подменить его после проверки нельзя.
+        g_assetLocks.push_back(file);
+        if (!sha256Matches(file, asset.sha256)) {
+            closeAssetLocks();
+            return false;
+        }
+    }
+    return true;
+}
 bool externalFilter() {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return true;
@@ -142,6 +208,12 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring token(argv[2]);
     if (token.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return 2;
 
+    wchar_t executable[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+    if (!length || length == std::size(executable)) return 3;
+    const auto directory = std::filesystem::path(executable).parent_path() / L"Zapret";
+    if (!validateAssets(directory)) return 4;
+
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 3;
     SOCKET connection = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -158,10 +230,6 @@ int wmain(int argc, wchar_t** argv) {
         std::string auth;
         for (const wchar_t digit : token) auth.push_back(static_cast<char>(digit));
         if (send(connection, auth.data(), static_cast<int>(auth.size()), 0) == static_cast<int>(auth.size())) {
-            wchar_t executable[32768];
-            const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
-            if (!length || length == std::size(executable)) return 3;
-            const auto directory = std::filesystem::path(executable).parent_path() / L"Zapret";
             DriverRegistration registration(directory);
             char command;
             while (recv(connection, &command, 1, 0) == 1) {
@@ -178,6 +246,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     filter.stop();
     if (mutex) CloseHandle(mutex);
+    closeAssetLocks();
     if (connection != INVALID_SOCKET) closesocket(connection);
     WSACleanup();
     return 0;

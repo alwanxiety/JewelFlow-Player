@@ -80,6 +80,24 @@ def load_bridge_key() -> str:
 
 BRIDGE_KEY = load_bridge_key()
 
+
+def configure_helper_hash() -> None:
+    """Хэш доверенного SoundCloudNetworkHelper.exe, переданный плеером при запуске."""
+    args = sys.argv[1:]
+    for index, arg in enumerate(args):
+        value = ""
+        if arg == "--helper-sha256" and index + 1 < len(args):
+            value = args[index + 1]
+        elif arg.startswith("--helper-sha256="):
+            value = arg.split("=", 1)[1]
+        value = value.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            os.environ["JEWELFLOW_HELPER_SHA256"] = value
+        return
+
+
+configure_helper_hash()
+
 # Клиент yandex_music не потокобезопасен при переавторизации:
 # все замены g_client выполняются под этим замком.
 CLIENT_LOCK = threading.RLock()
@@ -233,6 +251,7 @@ def download_status(track_id, soundcloud=False):
             if job is None:
                 return
             job["progress"] = max(job["progress"], value)
+            job["updated"] = time.monotonic()
 
     def download():
         try:
@@ -249,9 +268,17 @@ def download_status(track_id, soundcloud=False):
             if soundcloud:
                 result["message"] += f" ({type(error).__name__})"
         with DOWNLOAD_LOCK:
+            result["updated"] = time.monotonic()
             DOWNLOAD_JOBS[track_id] = result
 
     with DOWNLOAD_LOCK:
+        now = time.monotonic()
+        # Клиент мог перестать опрашивать задачу (таймаут/выход) — не копим
+        # брошенные результаты вечно, иначе через 16 задач новые скачивания блокируются.
+        stale = [key for key, job in DOWNLOAD_JOBS.items()
+                 if job.get("status") != "pending" and now - job.get("updated", now) > 600]
+        for key in stale:
+            DOWNLOAD_JOBS.pop(key, None)
         result = DOWNLOAD_JOBS.get(track_id)
         if result is not None:
             if result["status"] != "pending":
@@ -259,7 +286,7 @@ def download_status(track_id, soundcloud=False):
             return dict(result)
         if len(DOWNLOAD_JOBS) >= 16:
             return {"status": "error", "message": "Слишком много скачиваний"}
-        DOWNLOAD_JOBS[track_id] = {"status": "pending", "progress": -1}
+        DOWNLOAD_JOBS[track_id] = {"status": "pending", "progress": -1, "updated": now}
 
     threading.Thread(target=download, daemon=True).start()
     return {"status": "pending", "progress": -1}
@@ -743,9 +770,11 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
         # Браузерные запросы всегда содержат Origin — нативное приложение его не шлёт.
         if self.headers.get("Origin"):
             return False
-        if BRIDGE_KEY:
-            if self.headers.get("X-JewelFlow-Key", "") != BRIDGE_KEY:
-                return False
+        # Без ключа мост обязан отклонять всё: fail-closed, а не открытый порт.
+        if len(BRIDGE_KEY) < 32:
+            return False
+        if self.headers.get("X-JewelFlow-Key", "") != BRIDGE_KEY:
+            return False
         return True
 
     def send_json(self, data, status_code=200):
@@ -984,6 +1013,10 @@ def is_already_running(port=19840) -> bool:
 
 
 def main():
+    if len(BRIDGE_KEY) < 32:
+        print("[ym_bridge] Missing or invalid ym_bridge.key; refusing to start without authentication.", file=sys.stderr)
+        sys.exit(1)
+
     port = DEFAULT_PORT
     args = sys.argv[1:]
     for i, arg in enumerate(args):

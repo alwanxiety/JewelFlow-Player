@@ -26,7 +26,7 @@ jobs:
         run: |
           ./scripts/install-byedpi.ps1
           ./scripts/install-zapret.ps1
-          python -m pip install yandex-music mutagen yt-dlp pycryptodomex pyinstaller
+          python -m pip install -r requirements.txt
           python -m PyInstaller --noconfirm --onefile --noconsole ym_bridge.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 

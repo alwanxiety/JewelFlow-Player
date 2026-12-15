@@ -96,18 +96,25 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_connection.py ${CMAKE_CURR
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_downloader.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_downloader.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_zapret.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_zapret.py COPYONLY)
 
-add_executable(SoundCloudNetworkHelper src/SoundCloudNetworkHelper.cpp)
-target_link_libraries(SoundCloudNetworkHelper PRIVATE ws2_32 advapi32)
-add_dependencies(JewelPlayer SoundCloudNetworkHelper)
 set(ZAPRET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zapret")
 set(ZAPRET_ASSETS winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll stun.bin
     tls_clienthello_www_google_com.bin strategies.json NOTICE.txt LICENSE-Flowseal.txt
     LICENSE-WinDivert.txt LICENSE-Cygwin.txt)
+set(ZAPRET_HASH_HEADER "#pragma once\n#include <cstddef>\nstruct ZapretAssetHash { const wchar_t* name; const char* sha256; };\nstatic constexpr ZapretAssetHash kZapretAssetHashes[] = {\n")
 if(EXISTS "${ZAPRET_DIR}/winws.exe")
     foreach(file IN LISTS ZAPRET_ASSETS)
         configure_file("${ZAPRET_DIR}/${file}" "${CMAKE_CURRENT_BINARY_DIR}/Zapret/${file}" COPYONLY)
+        file(SHA256 "${ZAPRET_DIR}/${file}" file_hash)
+        string(APPEND ZAPRET_HASH_HEADER "    {L\"${file}\", \"${file_hash}\"},\n")
     endforeach()
 endif()
+string(APPEND ZAPRET_HASH_HEADER "};\nstatic constexpr size_t kZapretAssetHashCount = sizeof(kZapretAssetHashes) / sizeof(kZapretAssetHashes[0]);\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ZapretHashes.generated.hpp" "${ZAPRET_HASH_HEADER}")
+
+add_executable(SoundCloudNetworkHelper src/SoundCloudNetworkHelper.cpp)
+target_include_directories(SoundCloudNetworkHelper PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(SoundCloudNetworkHelper PRIVATE ws2_32 advapi32 bcrypt)
+add_dependencies(JewelPlayer SoundCloudNetworkHelper)
 
 set(BYEDPI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/byedpi")
 if(EXISTS "${BYEDPI_DIR}/ciadpi.exe")
@@ -145,6 +152,7 @@ target_link_libraries(JewelPlayer PRIVATE
         winmm
         winhttp
         crypt32
+        bcrypt
         ws2_32
         psapi
         windowsapp
