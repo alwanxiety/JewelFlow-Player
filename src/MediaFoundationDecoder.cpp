@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <optional>
@@ -20,6 +22,56 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr DWORD kAudioStream = MF_SOURCE_READER_FIRST_AUDIO_STREAM;
 constexpr double kTicksPerSecond = 10000000.0;
+
+ma_uint64 readBigEndian(const unsigned char* bytes, size_t count) {
+    ma_uint64 value = 0;
+    for (size_t i = 0; i < count; ++i) value = (value << 8) | bytes[i];
+    return value;
+}
+
+// Fragmented M4A can omit the presentation duration. Its segment indexes
+// contain timestamps and durations without having to read the audio payload.
+ma_uint64 indexedLength(const wchar_t* path, UINT32 sampleRate) {
+    std::ifstream file(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+    if (!file) return 0;
+    const auto size = static_cast<std::streamoff>(file.tellg());
+    double seconds = 0;
+    for (std::streamoff position = 0; size - position >= 8;) {
+        unsigned char header[8];
+        file.seekg(position);
+        if (!file.read(reinterpret_cast<char*>(header), sizeof(header))) break;
+        auto boxSize = readBigEndian(header, 4);
+        ma_uint64 headerSize = 8;
+        if (boxSize == 1) {
+            unsigned char extended[8];
+            if (!file.read(reinterpret_cast<char*>(extended), sizeof(extended))) break;
+            boxSize = readBigEndian(extended, sizeof(extended));
+            headerSize += sizeof(extended);
+        }
+        if (boxSize < headerSize || boxSize > static_cast<ma_uint64>(size - position)) break;
+        if (std::memcmp(header + 4, "sidx", 4) == 0 && boxSize - headerSize >= 24) {
+            unsigned char index[32]{};
+            const auto payload = boxSize - headerSize;
+            if (!file.read(reinterpret_cast<char*>(index), std::min<ma_uint64>(payload, sizeof(index)))) break;
+            const size_t fields = index[0] == 1 ? 32 : 24;
+            const auto scale = readBigEndian(index + 8, 4);
+            const auto count = readBigEndian(index + fields - 2, 2);
+            if (index[0] <= 1 && scale && payload >= fields + count * 12) {
+                file.seekg(position + static_cast<std::streamoff>(headerSize + fields));
+                auto end = readBigEndian(index + 12, index[0] == 1 ? 8 : 4);
+                for (ma_uint64 i = 0; i < count; ++i) {
+                    unsigned char reference[12];
+                    if (!file.read(reinterpret_cast<char*>(reference), sizeof(reference))) return 0;
+                    end += readBigEndian(reference + 4, 4);
+                }
+                seconds = std::max(seconds, static_cast<double>(end) / scale);
+            }
+        }
+        position += static_cast<std::streamoff>(boxSize);
+    }
+    const double frames = seconds * sampleRate;
+    return frames < static_cast<double>(LLONG_MAX) ? static_cast<ma_uint64>(std::llround(frames)) : 0;
+}
 
 struct ComApartment {
     const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -196,6 +248,7 @@ ma_result openFile(void*, const wchar_t* path, const ma_decoding_backend_config*
         decoder->length = static_cast<ma_uint64>(std::llround(duration.uhVal.QuadPart * decoder->sampleRate / kTicksPerSecond));
     }
     PropVariantClear(&duration);
+    if (decoder->length == 0) decoder->length = indexedLength(path, decoder->sampleRate);
     if (decoder->length == 0) return MA_FORMAT_NOT_SUPPORTED;
 
     ma_data_source_config config = ma_data_source_config_init();

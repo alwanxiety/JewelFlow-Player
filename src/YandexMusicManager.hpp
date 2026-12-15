@@ -47,7 +47,7 @@ public:
     void logoutAsync(std::function<void()> onDone = nullptr);
 
     // Онлайн-поиск
-    void searchAsync(const std::string& query);
+    void searchAsync(const std::string& query, bool soundCloud = false);
     std::shared_ptr<const YmSearchResult> getSearchResult();
     void clearSearchResults();
     std::wstring fetchThumbnailPath(const std::wstring& trackId);
@@ -55,14 +55,15 @@ public:
 
     // Скачивание трека
     void downloadTrackAsync(const YmTrack& track);
-    bool isTrackDownloading(const std::string& trackId) const;
+    int downloadProgress(const std::string& trackId) const; // -2 idle, -1 waiting for size, 0–95 percent
     std::vector<YmCompletedDownload> pollCompletedDownloads();
 
     // Вшивает обложку и/или текст в метаданные локального файла через мост.
     void tagLocalFileAsync(const std::wstring& audioPath,
                            const std::wstring& coverPath,
                            const std::wstring& lyricsFilePath,
-                           std::function<void(bool success, const std::string& message)> onDone = nullptr);
+                           std::function<void(bool success, const std::string& message)> onDone = nullptr,
+                           const std::string& title = {}, const std::string& artist = {});
 
     // Статус последнего действия (для отображения в UI)
     std::string getAuthMessage() const;

@@ -114,6 +114,7 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
         const GLuint id = MetadataParser::uploadPreparedCover(item.cover);
         const size_t bytes = id ? textureBytes(item.cover.width, item.cover.height) : 0;
         m_textureBytes += bytes;
+        if (id) ++m_revision;
         const auto retryAt = !id && m_prepare
             ? std::chrono::steady_clock::now() + std::chrono::seconds(30)
             : std::chrono::steady_clock::time_point::max();
@@ -132,7 +133,10 @@ void CoverTextureCache::trim() {
         }
         // Keep the current frame intact even if an unusually wide window needs more textures.
         if (oldest == m_textures.end()) return;
-        if (oldest->second.id) glDeleteTextures(1, &oldest->second.id);
+        if (oldest->second.id) {
+            glDeleteTextures(1, &oldest->second.id);
+            ++m_revision;
+        }
         m_textureBytes -= oldest->second.bytes;
         m_textures.erase(oldest);
     }
@@ -141,7 +145,10 @@ void CoverTextureCache::trim() {
 void CoverTextureCache::invalidate(const std::wstring& path) {
     const auto it = m_textures.find(path);
     if (it != m_textures.end()) {
-        if (it->second.id) glDeleteTextures(1, &it->second.id);
+        if (it->second.id) {
+            glDeleteTextures(1, &it->second.id);
+            ++m_revision;
+        }
         m_textureBytes -= it->second.bytes;
         m_textures.erase(it);
     }

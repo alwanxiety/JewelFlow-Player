@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "engine": "0.17.3",
+  "strategies": {
+    "auto": ["-T", "2", "-A", "torst,ssl_err", "-s", "1", "-A", "torst,ssl_err", "-r", "1+s"],
+    "split": ["-s", "1", "-s", "3+s"],
+    "tls-record": ["-r", "1+s", "-s", "1"],
+    "disorder": ["-s", "1", "-d", "3+s", "-T", "2", "-A", "torst,ssl_err", "-r", "1+s"]
+  }
+}

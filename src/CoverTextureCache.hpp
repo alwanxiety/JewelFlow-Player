@@ -20,6 +20,8 @@ public:
     explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024);
     void init();
     void update(std::span<const std::wstring_view> paths);
+    size_t textureBytesInUse() const { return m_textureBytes; }
+    uint64_t revision() const { return m_revision; }
     bool hasPendingWork() const { return m_workRequested; }
     void invalidate(const std::wstring& path);
     void shutdown();
@@ -57,6 +59,7 @@ private:
     std::array<GLuint, 5> m_placeholders{};
     size_t m_textureBytes = 0;
     uint64_t m_frame = 0;
+    uint64_t m_revision = 0;
     std::vector<std::wstring_view> m_missing;
     bool m_workRequested = false;
 

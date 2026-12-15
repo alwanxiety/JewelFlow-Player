@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.2.1 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.3.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,6 +45,19 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(imgui)
 
+# Rasterize UI fonts with hinting at the actual display size.
+set(FT_DISABLE_ZLIB ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_BZIP2 ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_PNG ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_BROTLI ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+        freetype
+        URL https://codeload.github.com/freetype/freetype/zip/refs/tags/VER-2-13-3
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(freetype)
+
 # 5. stb (stb_image and stb_vorbis)
 FetchContent_Declare(
         stb
@@ -64,11 +77,13 @@ add_executable(JewelPlayer WIN32
         src/Renderer.cpp
         src/SmtcManager.cpp
         src/YandexMusicManager.cpp
+        src/EmbeddedRuntime.cpp
         src/main.cpp
         ${stb_SOURCE_DIR}/stb_vorbis.c
         ${glad_SOURCE_DIR}/src/glad.c
         ${imgui_SOURCE_DIR}/imgui.cpp
         ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/misc/freetype/imgui_freetype.cpp
         ${imgui_SOURCE_DIR}/imgui_tables.cpp
         ${imgui_SOURCE_DIR}/imgui_widgets.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
@@ -77,6 +92,29 @@ add_executable(JewelPlayer WIN32
 
 # Копируем ym_bridge.py для гарантированной доступности при запуске из IDE и папки сборки
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ym_bridge.py ${CMAKE_CURRENT_BINARY_DIR}/ym_bridge.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_connection.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_connection.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_downloader.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_downloader.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_zapret.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_zapret.py COPYONLY)
+
+add_executable(SoundCloudNetworkHelper src/SoundCloudNetworkHelper.cpp)
+target_link_libraries(SoundCloudNetworkHelper PRIVATE ws2_32 advapi32)
+add_dependencies(JewelPlayer SoundCloudNetworkHelper)
+set(ZAPRET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zapret")
+set(ZAPRET_ASSETS winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll stun.bin
+    tls_clienthello_www_google_com.bin strategies.json NOTICE.txt LICENSE-Flowseal.txt
+    LICENSE-WinDivert.txt LICENSE-Cygwin.txt)
+if(EXISTS "${ZAPRET_DIR}/winws.exe")
+    foreach(file IN LISTS ZAPRET_ASSETS)
+        configure_file("${ZAPRET_DIR}/${file}" "${CMAKE_CURRENT_BINARY_DIR}/Zapret/${file}" COPYONLY)
+    endforeach()
+endif()
+
+set(BYEDPI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/byedpi")
+if(EXISTS "${BYEDPI_DIR}/ciadpi.exe")
+    foreach(file ciadpi.exe LICENSE NOTICE.txt strategies.json)
+        configure_file("${BYEDPI_DIR}/${file}" "${CMAKE_CURRENT_BINARY_DIR}/ByeDPI/${file}" COPYONLY)
+    endforeach()
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe" "${CMAKE_CURRENT_BINARY_DIR}/ym_bridge.exe" COPYONLY)
@@ -90,9 +128,10 @@ target_include_directories(JewelPlayer PRIVATE
         ${imgui_SOURCE_DIR}/backends
 )
 
-target_compile_definitions(JewelPlayer PRIVATE JEWELFLOW_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(JewelPlayer PRIVATE IMGUI_ENABLE_FREETYPE JEWELFLOW_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(JewelPlayer PRIVATE
+        freetype
         glfw
         glm::glm
         opengl32
@@ -150,35 +189,53 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     set(ROOT_RELEASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/release")
     set(APP_DIST_FOLDER_NAME "JewelFlow")
 
+    set(runtime_files)
+    set(runtime_deps)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
+        list(APPEND runtime_files "ym_bridge.exe=dist/ym_bridge.exe")
+        list(APPEND runtime_deps "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
+        if(EXISTS "${BYEDPI_DIR}/ciadpi.exe")
+            foreach(file ciadpi.exe LICENSE NOTICE.txt strategies.json)
+                list(APPEND runtime_files "ByeDPI/${file}=${BYEDPI_DIR}/${file}")
+                list(APPEND runtime_deps "${BYEDPI_DIR}/${file}")
+            endforeach()
+        endif()
+        if(EXISTS "${ZAPRET_DIR}/winws.exe")
+            list(APPEND runtime_files "SoundCloudNetworkHelper.exe=$<TARGET_FILE:SoundCloudNetworkHelper>")
+            list(APPEND runtime_deps SoundCloudNetworkHelper)
+            foreach(file IN LISTS ZAPRET_ASSETS)
+                list(APPEND runtime_files "Zapret/${file}=${ZAPRET_DIR}/${file}")
+                list(APPEND runtime_deps "${ZAPRET_DIR}/${file}")
+            endforeach()
+        endif()
+
+        enable_language(RC)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(runtime_bundle "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-runtime.bin")
+        set(runtime_rc "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-runtime.rc")
+        file(GENERATE OUTPUT "${runtime_rc}" CONTENT "501 RCDATA \"${runtime_bundle}\"\n")
+        add_custom_command(OUTPUT "${runtime_bundle}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-runtime.py"
+                "${runtime_bundle}" "${CMAKE_CURRENT_SOURCE_DIR}" ${runtime_files}
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-runtime.py" ${runtime_deps}
+            VERBATIM)
+        add_custom_target(JewelFlowEmbeddedRuntime DEPENDS "${runtime_bundle}")
+        add_dependencies(JewelPlayer JewelFlowEmbeddedRuntime)
+        set_source_files_properties("${runtime_rc}" PROPERTIES OBJECT_DEPENDS "${runtime_bundle}")
+        target_sources(JewelPlayer PRIVATE "${runtime_rc}")
+    else()
+        message(WARNING "dist/ym_bridge.exe not found. The release will have no embedded music bridge.")
+    endif()
+
     set(_pkg_commands
         COMMAND ${CMAKE_COMMAND} -E rm -rf "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:JewelPlayer>" "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/JewelPlayer.exe"
-    )
-
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
-        set(_has_bridge TRUE)
-        list(APPEND _pkg_commands
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe" "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/ym_bridge.exe"
-        )
-    else()
-        set(_has_bridge FALSE)
-        message(WARNING "dist/ym_bridge.exe not found: release package will not include the Yandex Music bridge. Run build_bridge.bat first.")
-    endif()
-
-    list(APPEND _pkg_commands
         COMMAND ${CMAKE_COMMAND} -E chdir "${RELEASE_DIST_DIR}" ${CMAKE_COMMAND} -E tar cf "JewelFlow-Release.zip" --format=zip "${APP_DIST_FOLDER_NAME}"
-        COMMAND ${CMAKE_COMMAND} -E rm -rf "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/JewelPlayer.exe" "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}/JewelPlayer.exe"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RELEASE_DIST_DIR}/JewelFlow-Release.zip" "${ROOT_RELEASE_DIR}/JewelFlow-Release.zip"
     )
-
-    if(_has_bridge)
-        list(APPEND _pkg_commands
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe" "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}/ym_bridge.exe"
-        )
-    endif()
 
     add_custom_command(TARGET JewelPlayer POST_BUILD
         ${_pkg_commands}

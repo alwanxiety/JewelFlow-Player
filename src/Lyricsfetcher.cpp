@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
+#include <iterator>
 
 namespace fs = std::filesystem;
 
@@ -278,6 +279,52 @@ static std::string extractJsonStringField(const std::string& json, const std::st
     return "";
 }
 
+static bool extractJsonBoolField(const std::string& json, const std::string& fieldName, size_t startPos = 0) {
+    std::string pattern = "\"" + fieldName + "\"";
+    size_t pos = json.find(pattern, startPos);
+    if (pos == std::string::npos) return false;
+    size_t colon = json.find(':', pos + pattern.size());
+    if (colon == std::string::npos) return false;
+    size_t valStart = colon + 1;
+    while (valStart < json.size() && std::isspace(static_cast<unsigned char>(json[valStart]))) ++valStart;
+    return json.compare(valStart, 4, "true") == 0;
+}
+
+static std::string extractJsonArrayField(const std::string& json, const std::string& fieldName) {
+    std::string pattern = "\"" + fieldName + "\"";
+    size_t pos = json.find(pattern);
+    if (pos == std::string::npos) return "";
+    size_t colon = json.find(':', pos + pattern.size());
+    if (colon == std::string::npos) return "";
+    size_t start = json.find('[', colon + 1);
+    if (start == std::string::npos) return "";
+    int depth = 0;
+    bool inString = false;
+    for (size_t i = start; i < json.size(); ++i) {
+        char c = json[i];
+        bool escaped = false;
+        if (c == '"') {
+            size_t b = i;
+            size_t count = 0;
+            while (b > 0 && json[b - 1] == '\\') {
+                ++count;
+                --b;
+            }
+            escaped = (count & 1) != 0;
+        }
+        if (c == '"' && !escaped) {
+            inString = !inString;
+        } else if (!inString) {
+            if (c == '[') ++depth;
+            else if (c == ']') {
+                --depth;
+                if (depth == 0) return json.substr(start, i - start + 1);
+            }
+        }
+    }
+    return "";
+}
+
 static float extractJsonNumberField(const std::string& json, const std::string& fieldName, size_t startPos = 0) {
     std::string pattern = "\"" + fieldName + "\"";
     size_t pos = json.find(pattern, startPos);
@@ -305,7 +352,7 @@ static bool isEscapedAt(const std::string& s, size_t pos) {
     return (backslashes & 1) != 0;
 }
 
-static std::vector<std::string> extractJsonObjectsFromArray(const std::string& json) {
+static std::vector<std::string> extractJsonObjectsFromArray(const std::string& json, size_t maxObjects = 25) {
     std::vector<std::string> objects;
     size_t arrayStart = json.find('[');
     if (arrayStart == std::string::npos) return objects;
@@ -327,7 +374,7 @@ static std::vector<std::string> extractJsonObjectsFromArray(const std::string& j
                 if (depth == 0 && objStart != std::string::npos) {
                     objects.push_back(json.substr(objStart, i - objStart + 1));
                     objStart = std::string::npos;
-                    if (objects.size() >= 25) break;
+                    if (objects.size() >= maxObjects) break;
                 }
             } else if (c == ']' && depth == 0) {
                 break;
@@ -522,6 +569,18 @@ static std::string extractGeniusLyricsFromHtml(const std::string& html) {
     return trimCopy(noTags);
 }
 
+static bool isLyricsMetadataLine(std::string_view line) {
+    if (line.size() < 4 || line.front() != '[' || line.back() != ']') return false;
+    const auto separator = line.find(':');
+    if (separator == std::string_view::npos || separator > 7) return false;
+    std::string key(line.substr(1, separator - 1));
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return key == "ar" || key == "ti" || key == "al" || key == "au" || key == "by" ||
+           key == "length" || key == "offset" || key == "re" || key == "ve" ||
+           key == "source" || key == "manual" || key == "type";
+}
+
 // Парсит LRC-строки вида [mm:ss.xx] для режима караоке или разбивает обычный текст по строкам
 LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std::string& sourceName) {
     LyricsResult res;
@@ -535,6 +594,7 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
     std::string line;
     std::vector<LyricLine> syncedLines;
     std::vector<LyricLine> plainLines;
+    std::string plainText;
 
     while (std::getline(ss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -577,11 +637,11 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
                 syncedLines.push_back({ts, lyricText});
             }
         } else {
-            // Пропускаем служебные мета-теги LRC вроде [ar:...], [ti:...], [by:...]
-            if (line.size() > 4 && line.front() == '[' && line.back() == ']' && line.find(':') != std::string::npos) {
-                continue;
-            }
-            plainLines.push_back({-1.0f, trimCopy(line)});
+            const std::string text = trimCopy(line);
+            if (isLyricsMetadataLine(text)) continue;
+            plainText += line;
+            plainText += '\n';
+            plainLines.push_back({-1.0f, text});
         }
     }
 
@@ -596,9 +656,9 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
         for (const auto& l : res.lines) oss << l.text << "\n";
         res.plainText = oss.str();
     } else {
-        res.status = plainLines.empty() ? LyricsStatus::NotFound : LyricsStatus::FoundPlain;
+        res.plainText = trimCopy(plainText);
+        res.status = res.plainText.empty() ? LyricsStatus::NotFound : LyricsStatus::FoundPlain;
         res.sourceBadge = "TEXT • " + sourceName;
-        res.plainText = cleaned;
         res.lines = std::move(plainLines);
     }
 
@@ -657,6 +717,347 @@ static std::string htmlToPlainLyrics(const std::string& html) {
     return trimCopy(normalized);
 }
 
+static std::string decodeHtmlEntities(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size();) {
+        if (input[i] != '&') {
+            out.push_back(input[i++]);
+            continue;
+        }
+        const size_t semi = input.find(';', i + 1);
+        if (semi == std::string::npos || semi - i > 12) {
+            out.push_back(input[i++]);
+            continue;
+        }
+        const std::string ent = input.substr(i + 1, semi - i - 1);
+        bool handled = true;
+        if (ent == "amp") out.push_back('&');
+        else if (ent == "quot") out.push_back('"');
+        else if (ent == "apos" || ent == "#39" || ent == "#x27") out.push_back('\'');
+        else if (ent == "lt") out.push_back('<');
+        else if (ent == "gt") out.push_back('>');
+        else if (ent == "nbsp") out.push_back(' ');
+        else if (ent == "mdash") out += "\xE2\x80\x94";
+        else if (ent == "ndash") out += "\xE2\x80\x93";
+        else if (ent == "hellip") out += "\xE2\x80\xA6";
+        else if (ent == "rsquo") out += "\xE2\x80\x99";
+        else if (ent == "lsquo") out += "\xE2\x80\x98";
+        else if (ent == "ldquo") out += "\xE2\x80\x9C";
+        else if (ent == "rdquo") out += "\xE2\x80\x9D";
+        else if (!ent.empty() && ent[0] == '#') {
+            try {
+                uint32_t cp = 0;
+                if (ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X')) {
+                    cp = static_cast<uint32_t>(std::stoul(ent.substr(2), nullptr, 16));
+                } else if (ent.size() > 1) {
+                    cp = static_cast<uint32_t>(std::stoul(ent.substr(1), nullptr, 10));
+                }
+                if (cp != 0) appendUtf8Codepoint(out, cp);
+                else handled = false;
+            } catch (...) { handled = false; }
+        } else {
+            handled = false;
+        }
+        if (!handled) out.append(input, i, semi - i + 1);
+        i = semi + 1;
+    }
+    return out;
+}
+
+std::string LyricsFetcher::buildGeniusReferentsPath(const std::string& songId, int page) {
+    return "/api/referents?song_id=" + urlEncodeUtf8(songId) +
+           "&per_page=50&text_format=html&page=" + std::to_string(page);
+}
+
+std::string LyricsFetcher::extractGeniusSongId(const std::string& html) {
+    const std::string key = "song_id";
+    size_t pos = 0;
+    while ((pos = html.find(key, pos)) != std::string::npos) {
+        size_t colon = html.find(':', pos + key.size());
+        if (colon != std::string::npos && colon - (pos + key.size()) <= 8) {
+            size_t v = colon + 1;
+            while (v < html.size() && (std::isspace(static_cast<unsigned char>(html[v])) || html[v] == '\\')) ++v;
+            if (v < html.size() && html[v] == '"') ++v;
+            const size_t digitsStart = v;
+            while (v < html.size() && std::isdigit(static_cast<unsigned char>(html[v]))) ++v;
+            if (v > digitsStart) return html.substr(digitsStart, v - digitsStart);
+        }
+        pos += key.size();
+    }
+    return "";
+}
+
+std::string LyricsFetcher::annotationHtmlToText(const std::string& html) {
+    std::string out;
+    out.reserve(html.size() / 2);
+    for (size_t i = 0; i < html.size();) {
+        if (html.compare(i, 7, "<script") == 0 || html.compare(i, 6, "<style") == 0) {
+            const bool script = (html.compare(i, 7, "<script") == 0);
+            const std::string close = script ? "</script>" : "</style>";
+            size_t end = html.find(close, i);
+            if (end == std::string::npos) break;
+            i = end + close.size();
+            continue;
+        }
+        if (html[i] == '<') {
+            size_t gt = html.find('>', i);
+            if (gt == std::string::npos) break;
+            std::string tag = html.substr(i + 1, gt - i - 1);
+            std::transform(tag.begin(), tag.end(), tag.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const bool block = tag.rfind("br", 0) == 0 || tag.rfind("p", 0) == 0 ||
+                               tag.rfind("/p", 0) == 0 || tag.rfind("div", 0) == 0 ||
+                               tag.rfind("/div", 0) == 0 || tag.rfind("li", 0) == 0 ||
+                               tag.rfind("/li", 0) == 0;
+            if (block) out.push_back('\n');
+            i = gt + 1;
+            continue;
+        }
+        out.push_back(html[i++]);
+    }
+    out = decodeHtmlEntities(out);
+    replaceAllInPlace(out, "\r", "");
+
+    std::istringstream ss(out);
+    std::string line;
+    std::string normalized;
+    while (std::getline(ss, line)) {
+        std::string t = trimCopy(line);
+        if (!t.empty()) {
+            if (!normalized.empty()) normalized.push_back('\n');
+            normalized += t;
+        }
+    }
+    return normalized;
+}
+
+std::vector<LyricAnnotation> LyricsFetcher::parseGeniusReferentsJson(const std::string& json,
+                                                                     int* outReferentCount) {
+    std::vector<LyricAnnotation> result;
+    if (outReferentCount) *outReferentCount = 0;
+    const std::string referentsArr = extractJsonArrayField(json, "referents");
+    if (referentsArr.empty()) return result;
+    const auto referents = extractJsonObjectsFromArray(referentsArr, 100);
+    if (outReferentCount) *outReferentCount = static_cast<int>(referents.size());
+
+    for (const auto& ref : referents) {
+        const std::string fragment = trimCopy(extractJsonStringField(ref, "fragment"));
+        if (fragment.empty()) continue;
+        const std::string annsArr = extractJsonArrayField(ref, "annotations");
+        if (annsArr.empty()) continue;
+        const auto anns = extractJsonObjectsFromArray(annsArr, 25);
+
+        bool hasBest = false;
+        bool bestVerified = false;
+        float bestVotes = -1.0f;
+        std::string bestText;
+        for (const auto& ann : anns) {
+            const size_t bodyPos = ann.find("\"body\"");
+            std::string html = (bodyPos != std::string::npos)
+                ? extractJsonStringField(ann, "html", bodyPos)
+                : extractJsonStringField(ann, "html");
+            std::string text = annotationHtmlToText(html);
+            if (text.empty()) continue;
+            const bool verified = extractJsonBoolField(ann, "verified");
+            const float votes = extractJsonNumberField(ann, "votes_total");
+            const bool better = !hasBest ||
+                (verified && !bestVerified) ||
+                (verified == bestVerified && votes > bestVotes);
+            if (better) {
+                hasBest = true;
+                bestVerified = verified;
+                bestVotes = votes;
+                bestText = std::move(text);
+            }
+        }
+        if (hasBest) {
+            LyricAnnotation a;
+            a.fragment = fragment;
+            a.text = std::move(bestText);
+            a.verified = bestVerified;
+            result.push_back(std::move(a));
+        }
+    }
+    return result;
+}
+
+static std::string normalizeAnnotationLine(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    bool pendingSpace = false;
+    for (unsigned char c : s) {
+        if (std::isspace(c)) {
+            pendingSpace = !out.empty();
+        } else {
+            if (pendingSpace) {
+                out.push_back(' ');
+                pendingSpace = false;
+            }
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    return out;
+}
+
+void LyricsFetcher::bindGeniusAnnotations(LyricsResult& result) {
+    std::vector<std::string> normLines;
+    normLines.reserve(result.lines.size());
+    for (const auto& line : result.lines) normLines.push_back(normalizeAnnotationLine(line.text));
+
+    for (auto& ann : result.annotations) {
+        ann.lineStart = -1;
+        ann.lineEnd = -1;
+        std::vector<std::string> fragLines;
+        std::istringstream ss(ann.fragment);
+        std::string part;
+        while (std::getline(ss, part)) {
+            std::string n = normalizeAnnotationLine(part);
+            if (!n.empty()) fragLines.push_back(std::move(n));
+        }
+        if (fragLines.empty()) continue;
+        if (fragLines.size() == 1) {
+            const std::string& f = fragLines[0];
+            int found = -1;
+            for (size_t i = 0; i < normLines.size(); ++i) {
+                if (normLines[i] == f) { found = static_cast<int>(i); break; }
+            }
+            if (found < 0) {
+                for (size_t i = 0; i < normLines.size(); ++i) {
+                    if (!normLines[i].empty() && normLines[i].find(f) != std::string::npos) {
+                        found = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            if (found >= 0) {
+                ann.lineStart = found;
+                ann.lineEnd = found;
+            }
+        } else {
+            const size_t m = fragLines.size();
+            for (size_t i = 0; i + m <= normLines.size(); ++i) {
+                bool match = true;
+                for (size_t j = 0; j < m; ++j) {
+                    if (normLines[i + j] != fragLines[j]) { match = false; break; }
+                }
+                if (match) {
+                    ann.lineStart = static_cast<int>(i);
+                    ann.lineEnd = static_cast<int>(i + m - 1);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static std::string fetchGeniusWithSystemCurl(std::string path, const std::wstring& browserUA);
+
+static std::vector<LyricAnnotation> fetchGeniusAnnotations(const std::string& songId) {
+    std::vector<LyricAnnotation> result;
+    if (songId.empty()) return result;
+    try {
+        const std::wstring browserUA =
+            L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+        for (int page = 1; page <= 3; ++page) {
+            if (g_lyricsAbort.load(std::memory_order_relaxed)) break;
+            const std::string path = LyricsFetcher::buildGeniusReferentsPath(songId, page);
+            std::string json = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(path), browserUA);
+            if (json.empty()) json = fetchGeniusWithSystemCurl(path, browserUA);
+            if (json.empty()) break;
+            int referentCount = 0;
+            auto batch = LyricsFetcher::parseGeniusReferentsJson(json, &referentCount);
+            result.insert(result.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+            if (g_lyricsAbort.load(std::memory_order_relaxed) || referentCount < 50 || page == 3) break;
+            Sleep(80);
+        }
+    } catch (...) {
+        return result;
+    }
+    return result;
+}
+
+static bool isGeniusReferentsPath(const std::string& path) {
+    const std::string prefix = "/api/referents?song_id=";
+    if (!path.starts_with(prefix)) return false;
+    const size_t amp = path.find('&', prefix.size());
+    if (amp == std::string::npos) return false;
+    const std::string id = path.substr(prefix.size(), amp - prefix.size());
+    if (id.empty() || id.size() > 32 ||
+        id.find_first_not_of("0123456789") != std::string::npos) return false;
+    const std::string tail = path.substr(amp);
+    return tail == "&per_page=50&text_format=html&page=1" ||
+           tail == "&per_page=50&text_format=html&page=2" ||
+           tail == "&per_page=50&text_format=html&page=3";
+}
+
+static std::string fetchGeniusWithSystemCurl(std::string path, const std::wstring& browserUA) {
+    // Limit this fallback to Genius search, song pages and referents. No shell is involved.
+    const bool isSearch = path.starts_with("/api/search/song?q=") && path.ends_with("&page=1");
+    const bool isReferents = isGeniusReferentsPath(path);
+    if (!isSearch && !isReferents) {
+        const auto query = path.find('?');
+        if (query != std::string::npos) path.resize(query);
+    }
+    if (path.size() > 1024 || path.empty() || path.front() != '/' ||
+        path.find_first_not_of("/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_%?=&.") != std::string::npos ||
+        (!isSearch && !isReferents && !path.ends_with("-lyrics")) || g_lyricsAbort.load(std::memory_order_relaxed)) {
+        return {};
+    }
+
+    wchar_t systemDir[MAX_PATH]{};
+    const UINT systemLength = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (systemLength == 0 || systemLength >= MAX_PATH) return {};
+    const std::wstring curl = std::wstring(systemDir) + L"\\curl.exe";
+
+    wchar_t tempDir[MAX_PATH]{};
+    wchar_t output[MAX_PATH]{};
+    const DWORD tempLength = GetTempPathW(MAX_PATH, tempDir);
+    if (tempLength == 0 || tempLength >= MAX_PATH ||
+        !GetTempFileNameW(tempDir, L"jfl", 0, output)) return {};
+
+    std::wstring command = L"\"" + curl + L"\" -q --fail --silent --globoff --max-time 8 "
+                           L"--max-filesize 6291456 --proto =https --user-agent \"" + browserUA +
+                           L"\" --output \"" + output + L"\" -- \"https://genius.com" +
+                           MetadataParser::utf8ToWide(path) + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    std::string body;
+    if (CreateProcessW(curl.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, nullptr, &startup, &process)) {
+        CloseHandle(process.hThread);
+        DWORD exitCode = 1;
+        if (WaitForSingleObject(process.hProcess, 9000) == WAIT_OBJECT_0) {
+            GetExitCodeProcess(process.hProcess, &exitCode);
+        } else {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 250);
+        }
+        CloseHandle(process.hProcess);
+        if (exitCode == 0) {
+            std::ifstream page(fs::path(output), std::ios::binary | std::ios::ate);
+            const auto length = page.tellg();
+            if (length > 0 && length <= 6 * 1024 * 1024) {
+                body.resize(static_cast<size_t>(length));
+                page.seekg(0);
+                if (!page.read(body.data(), static_cast<std::streamsize>(body.size()))) body.clear();
+            }
+        }
+    }
+    DeleteFileW(output);
+    return body;
+}
+
+std::string LyricsFetcher::fetchGeniusSearchJson(const std::string& query) {
+    const std::string path = "/api/search/song?q=" + urlEncodeUtf8(query) + "&page=1";
+    const std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    auto body = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(path), ua);
+    return body.empty() ? fetchGeniusWithSystemCurl(path, ua) : body;
+}
+
 bool LyricsFetcher::fetchLyricsFromUrl(const std::string& url, LyricsResult& outResult, std::string& outError) {
     outError.clear();
     std::string u = trimCopy(url);
@@ -696,8 +1097,12 @@ bool LyricsFetcher::fetchLyricsFromUrl(const std::string& url, LyricsResult& out
     std::string body = httpGetUtf8(MetadataParser::utf8ToWide(host),
                                    MetadataParser::utf8ToWide(path),
                                    browserUA);
+    const bool isGenius = hostLower == "genius.com" ||
+        (hostLower.size() > 11 && hostLower.compare(hostLower.size() - 11, 11, ".genius.com") == 0);
+    if (body.empty() && isGenius) body = fetchGeniusWithSystemCurl(path, browserUA);
     if (body.empty()) {
-        outError = "Не удалось загрузить страницу";
+        outError = isGenius ? "Genius не отдал страницу. Откройте ссылку в браузере или вставьте текст вручную."
+                            : "Не удалось загрузить страницу";
         return false;
     }
 
@@ -713,7 +1118,6 @@ bool LyricsFetcher::fetchLyricsFromUrl(const std::string& url, LyricsResult& out
     };
 
     const bool isLrclib = hostLower.find("lrclib.net") != std::string::npos;
-    const bool isGenius = hostLower.find("genius.com") != std::string::npos;
     const bool looksJson = !body.empty() && (body[0] == '{' || body[0] == '[');
 
     if (isLrclib || looksJson) {
@@ -740,7 +1144,20 @@ bool LyricsFetcher::fetchLyricsFromUrl(const std::string& url, LyricsResult& out
                            body.find("<div") != std::string::npos;
     if (isGenius || looksHtml) {
         std::string genius = extractGeniusLyricsFromHtml(body);
-        if (!genius.empty() && accept(genius, "GENIUS URL")) return true;
+        if (!genius.empty() && accept(genius, "GENIUS URL")) {
+            if (isGenius) {
+                const std::string songId = extractGeniusSongId(body);
+                if (!songId.empty()) {
+                    outResult.geniusSongId = songId;
+                    auto anns = fetchGeniusAnnotations(songId);
+                    if (!anns.empty()) {
+                        outResult.annotations = std::move(anns);
+                        bindGeniusAnnotations(outResult);
+                    }
+                }
+            }
+            return true;
+        }
         std::string plain = htmlToPlainLyrics(body);
         if (!plain.empty() && accept(plain, "URL")) return true;
     }
@@ -802,6 +1219,81 @@ fs::path LyricsFetcher::getLyricsCacheDir() {
     return cacheDir;
 }
 
+static std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+static void saveAnnotationsSidecar(const fs::path& lrcPath, const LyricsResult& result) {
+    fs::path sidecar = lrcPath;
+    sidecar.replace_extension(".annotations.json");
+    std::error_code ec;
+    if (result.geniusSongId.empty() || result.annotations.empty()) {
+        fs::remove(sidecar, ec);
+        return;
+    }
+    std::ofstream out(sidecar, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    out << "{\"geniusSongId\":\"" << jsonEscape(result.geniusSongId) << "\",\"annotations\":[";
+    for (size_t i = 0; i < result.annotations.size(); ++i) {
+        const auto& a = result.annotations[i];
+        if (i > 0) out << ",";
+        out << "{\"fragment\":\"" << jsonEscape(a.fragment)
+            << "\",\"text\":\"" << jsonEscape(a.text)
+            << "\",\"verified\":" << (a.verified ? "true" : "false") << "}";
+    }
+    out << "]}";
+}
+
+static void loadAnnotationsSidecar(const fs::path& lrcPath, LyricsResult& result) {
+    fs::path sidecar = lrcPath;
+    sidecar.replace_extension(".annotations.json");
+    std::error_code ec;
+    if (!fs::exists(sidecar, ec)) return;
+    std::ifstream in(sidecar, std::ios::binary);
+    if (!in.is_open()) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string json = ss.str();
+    const std::string trimmed = trimCopy(json);
+    if (trimmed.size() < 2 || trimmed.front() != '{' || trimmed.back() != '}') return;
+
+    const std::string songId = extractJsonStringField(trimmed, "geniusSongId");
+    const std::string annsArr = extractJsonArrayField(trimmed, "annotations");
+    auto objects = extractJsonObjectsFromArray(annsArr, 1000);
+    std::vector<LyricAnnotation> anns;
+    for (const auto& obj : objects) {
+        LyricAnnotation a;
+        a.fragment = trimCopy(extractJsonStringField(obj, "fragment"));
+        a.text = extractJsonStringField(obj, "text");
+        a.verified = extractJsonBoolField(obj, "verified");
+        if (!a.fragment.empty() && !a.text.empty()) anns.push_back(std::move(a));
+    }
+    if (songId.empty() && anns.empty()) return;
+    result.geniusSongId = songId;
+    result.annotations = std::move(anns);
+    LyricsFetcher::bindGeniusAnnotations(result);
+}
+
 bool LyricsFetcher::saveToDiskCache(const std::wstring& widePath, const LyricsResult& result) {
     if (widePath.empty() || (result.status != LyricsStatus::FoundSynced && result.status != LyricsStatus::FoundPlain)) {
         return false;
@@ -831,6 +1323,8 @@ bool LyricsFetcher::saveToDiskCache(const std::wstring& widePath, const LyricsRe
             out << "[type:plain]\n";
             out << result.plainText << "\n";
         }
+        out.close();
+        saveAnnotationsSidecar(cachePath, result);
         return true;
     } catch (...) {
         return false;
@@ -871,7 +1365,11 @@ bool LyricsFetcher::loadFromDiskCache(const std::wstring& widePath, LyricsResult
         outResult = parseRawLyrics(content, source);
         outResult.manual = (content.find("[manual:1]") != std::string::npos) ||
                            (source.find("MANUAL") != std::string::npos);
-        return (outResult.status == LyricsStatus::FoundSynced || outResult.status == LyricsStatus::FoundPlain);
+        if (outResult.status != LyricsStatus::FoundSynced && outResult.status != LyricsStatus::FoundPlain) {
+            return false;
+        }
+        loadAnnotationsSidecar(cachePath, outResult);
+        return true;
     } catch (...) {
         return false;
     }
@@ -1328,9 +1826,8 @@ void LyricsFetcher::workerFunc(const Request& req) {
     {
         const auto& geniusTitle = baseTitle.empty() ? cTitle : baseTitle;
         const auto geniusQuery = cArtist.empty() ? geniusTitle : (cArtist + " " + geniusTitle);
-        std::string gPath = "/api/search/song?q=" + urlEncodeUtf8(geniusQuery) + "&page=1";
-        std::wstring browserUA = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
-        std::string gJson = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(gPath), browserUA);
+        std::wstring browserUA = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+        const std::string gJson = fetchGeniusSearchJson(geniusQuery);
         if (m_requestId.load() != reqId) return;
 
         if (!gJson.empty()) {
@@ -1355,10 +1852,26 @@ void LyricsFetcher::workerFunc(const Request& req) {
                     if (pagePath.empty()) pagePath = "/";
                     std::string html = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(pagePath), browserUA);
                     if (m_requestId.load() != reqId) return;
+                    if (html.empty()) html = fetchGeniusWithSystemCurl(pagePath, browserUA);
+                    if (m_requestId.load() != reqId) return;
 
                     std::string geniusLyrics = extractGeniusLyricsFromHtml(html);
                     if (!geniusLyrics.empty()) {
-                        commitResult(parseRawLyrics(geniusLyrics, "GENIUS"));
+                        LyricsResult geniusResult = parseRawLyrics(geniusLyrics, "GENIUS");
+                        geniusResult.geniusSongId = extractGeniusSongId(html);
+                        commitResult(geniusResult);
+                        if (!geniusResult.geniusSongId.empty() &&
+                            m_requestId.load() == reqId &&
+                            !g_lyricsAbort.load(std::memory_order_relaxed)) {
+                            auto anns = fetchGeniusAnnotations(geniusResult.geniusSongId);
+                            if (!anns.empty() &&
+                                m_requestId.load() == reqId &&
+                                !g_lyricsAbort.load(std::memory_order_relaxed)) {
+                                geniusResult.annotations = std::move(anns);
+                                bindGeniusAnnotations(geniusResult);
+                                commitResult(geniusResult);
+                            }
+                        }
                         return;
                     }
                 }

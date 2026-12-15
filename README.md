@@ -1,11 +1,9 @@
 # 🎧 JewelFlow Player
 
-**Текущая версия: 1.2.1**
-
 Локальный аудиоплеер, главной идеей которого является полка с CD-боксами, вместо привычного скучного списка треков.
 
 <p align="center">
-  <img width="1380" height="800" alt="Снимок экрана 2026-10-18 015509" src="https://github.com/user-attachments/assets/7918fb67-6a41-42a8-bebb-3bcbc7a0b154" />
+  <img width="1380" height="800" alt="JewelFlow Player" src="docs/screenshot-1.3.0.jpg" />
 </p>
 
 <div align="center">
@@ -18,8 +16,9 @@
 
 - **Уникальный интерфейс:** интерактивная карусель визуального отображения треков в виде пластиковых боксов.
 - **Высокий уровень оптимизации:** несмотря на привлекательный внешний вид, потребление ресурсов остаётся минимальным. Обложки загружаются в VRAM лениво и вытесняются по LRU.
-- **Удобство:** быстрый автопоиск текста для треков с режимом караоке и другие улучшения, создающие *user experience* привычных стриминговых платформ.
+- **Тексты и караоке:** быстрый автопоиск текста, синхронизированные строки и пояснения к строкам Genius во всплывающей карточке.
 - **Редактор трека:** правый клик по боксу → «Редактор трека» — можно выбрать обложку и вставить текст или ссылку Genius / LRCLIB. Обложка и текст вшиваются прямо в метаданные MP3, FLAC, OGG и M4A.
+- **SoundCloud:** поиск и загрузка треков прямо из плеера; при необходимости подбирается рабочий маршрут подключения.
 - **Интеграции:** возможность использования каталога Яндекс Музыки для прослушивания.
 
 ---
@@ -28,7 +27,7 @@
 
 - [miniaudio](https://github.com/mackron/miniaudio) — легковесная библиотека для работы со звуком в реальном времени.
 - [GLFW](https://www.glfw.org/), [Dear ImGui](https://github.com/ocornut/imgui), [GLM](https://github.com/g-truc/glm), [stb](https://github.com/nothings/stb).
-- [yandex-music](https://github.com/MarshalX/yandex-music-api) и [mutagen](https://mutagen.readthedocs.io/) — для моста Яндекс Музыки.
+- [yandex-music](https://github.com/MarshalX/yandex-music-api), [mutagen](https://mutagen.readthedocs.io/) и [yt-dlp](https://github.com/yt-dlp/yt-dlp) — для работы с Яндекс Музыкой и SoundCloud.
 
 ---
 
@@ -36,26 +35,31 @@
 
 - Скачайте последнюю версию из раздела **Releases** этого репозитория.
 - Распакуйте архив в удобное место.
-- Откройте `JewelPlayer.exe` (трогать `ym_bridge.exe` не нужно — приложение запускает его само).
+- Запустите `JewelPlayer.exe` — всё необходимое для работы Яндекс Музыки и SoundCloud уже встроено в приложение.
 
 ---
+
+### SoundCloud
+
+Выберите SoundCloud рядом со строкой поиска. При первом запросе JewelFlow проверяет прямое подключение. Если поиск или чтение аудио с CDN недоступны, приложение может использовать встроенный ByeDPI или локальный помощник WinDivert; при необходимости можно указать резервный прокси через `%LOCALAPPDATA%\JewelFlow\SoundCloud\proxy.txt`.
+
+Доступные потоки MP3 и M4A сохраняются без перекодирования.
 
 ## Сборка из исходников
 
 Требования: Windows 10/11, Visual Studio 2022 (C++ workload), CMake ≥ 3.20.
 
-```bat
+Для Яндекс Музыки и SoundCloud установите зависимости Python (`yandex-music`, `mutagen`, `yt-dlp`, `pycryptodomex`, `pyinstaller`) и соберите мост:
+
+```powershell
+./scripts/install-byedpi.ps1
+./scripts/install-zapret.ps1
+python -m PyInstaller --noconfirm --onefile --noconsole ym_bridge.py
 cmake -S . -B cmake-build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build cmake-build-release
 ```
 
-Для интеграции с Яндекс Музыкой сначала соберите мост:
-
-```bat
-build_bridge.bat
-```
-
-Скрипт создаст `dist/ym_bridge.exe`; Release-сборка автоматически положит его в пакет.
+Пакет `release/JewelFlow-Release.zip` содержит один `JewelPlayer.exe`. При запуске он распаковывает мост, сетевые компоненты и их лицензионные уведомления в `%LOCALAPPDATA%\JewelFlow\runtime`.
 
 ---
 
@@ -65,12 +69,8 @@ build_bridge.bat
 |---|---|
 | Плейлист | `playlist.txt` рядом с `JewelPlayer.exe` |
 | Настройки | `settings.cfg` рядом с `JewelPlayer.exe` |
-| Кэш обложек / текстов | `covers_cache/`, `lyrics_cache/` рядом с exe |
-| Кэш Яндекс Музыки | `yandex_cache/` рядом с exe |
+| Встроенные компоненты и кэши | `%LOCALAPPDATA%\JewelFlow\runtime` |
 | Токен Яндекс Музыки | `%LOCALAPPDATA%\JewelFlow\ym_token.txt` |
-| Секрет локального моста | `ym_bridge.key` рядом с exe |
-
-Токен и ключ **не коммитятся в git** и не должны попадать в релизный архив.
 
 ---
 

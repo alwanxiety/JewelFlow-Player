@@ -1,0 +1,5 @@
+ByeDPI v0.17.3, Windows x64
+https://github.com/hufrea/byedpi/releases/tag/v0.17.3
+
+Jewel Flow redistributes ciadpi.exe from the upstream Windows x64 archive
+without modifications, under the MIT license provided in LICENSE.

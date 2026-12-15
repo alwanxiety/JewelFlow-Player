@@ -150,7 +150,14 @@ static bool computeAccentFromDecoded(const unsigned char* img, int w, int h, glm
         if (maxComp > 0.01f && maxComp < 0.75f) {
             col *= (0.82f / maxComp);
         }
-        *outAccent = glm::clamp(col, glm::vec3(0.15f), glm::vec3(0.98f));
+        col = glm::clamp(col, glm::vec3(0.15f), glm::vec3(0.98f));
+        const auto [low, high] = std::minmax({col.r, col.g, col.b});
+        const float chroma = high - low;
+        // Only compress vivid colors. Mixing toward gray keeps the cover hue.
+        const float soften = glm::smoothstep(0.45f, 0.80f, chroma) * 0.50f;
+        const float brightness = glm::dot(col, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+        const float gray = std::clamp(brightness + 0.15f, 0.54f, 0.68f);
+        *outAccent = glm::mix(col, glm::vec3(gray), soften);
         return true;
     }
     if (coverage > 0.0) {
@@ -868,7 +875,7 @@ PreparedCover MetadataParser::rasterizeCoverBadge(const std::wstring& artist, co
     LOGFONTW lfTitle = {0};
     lfTitle.lfHeight = 80;
     lfTitle.lfWeight = FW_EXTRABOLD;
-    lfTitle.lfQuality = CLEARTYPE_QUALITY;
+    lfTitle.lfQuality = ANTIALIASED_QUALITY;
     wcscpy_s(lfTitle.lfFaceName, L"Segoe UI");
 
     HFONT hFontTitle = CreateFontIndirectW(&lfTitle);
@@ -880,7 +887,7 @@ PreparedCover MetadataParser::rasterizeCoverBadge(const std::wstring& artist, co
     LOGFONTW lfArtist = {0};
     lfArtist.lfHeight = 52;
     lfArtist.lfWeight = FW_SEMIBOLD;
-    lfArtist.lfQuality = CLEARTYPE_QUALITY;
+    lfArtist.lfQuality = ANTIALIASED_QUALITY;
     wcscpy_s(lfArtist.lfFaceName, L"Segoe UI");
 
     HFONT hFontArtist = CreateFontIndirectW(&lfArtist);
@@ -916,7 +923,7 @@ GLuint MetadataParser::uploadCoverBadge(const PreparedCover& badge) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, badge.width, badge.height, 0, GL_RED, GL_UNSIGNED_BYTE, badge.pixels.data());
     glGenerateMipmap(GL_TEXTURE_2D);
-    applyCoverTextureParams(-0.15f);
+    applyCoverTextureParams(-0.35f);
     return tex;
 }
 

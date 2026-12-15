@@ -1,0 +1,15 @@
+The Zapret binaries and test payloads originate from Flowseal/zapret-discord-youtube 1.10.2.
+Archive and tagged packaging source:
+https://github.com/Flowseal/zapret-discord-youtube/releases/tag/1.10.2
+https://github.com/Flowseal/zapret-discord-youtube/tree/1.10.2
+
+Original zapret and Windows distribution source:
+https://github.com/bol-van/zapret
+https://github.com/bol-van/zapret-win-bundle
+
+WinDivert source and licenses:
+https://github.com/basil00/WinDivert/tree/v2.2.2
+
+Cygwin 3.4.10 runtime source and licensing information:
+https://cygwin.com/licensing.html
+https://cygwin.com/git/?p=newlib-cygwin.git;a=tag;h=refs/tags/cygwin-3_4_10-release

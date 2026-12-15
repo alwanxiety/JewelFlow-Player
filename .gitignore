@@ -14,6 +14,9 @@ release/
 *.ilk
 *.exp
 *.lib
+third_party/zapret/*.dll
+third_party/zapret/*.sys
+third_party/zapret/*.bin
 
 # secrets / credentials (никогда не коммитить)
 ym_token.txt
@@ -27,6 +30,7 @@ covers_cache/
 yandex_cache/
 lyrics_cache/
 scratch/
+.superpowers/
 playlist.txt
 settings.cfg
 library-index.sqlite*

@@ -6,13 +6,18 @@ import base64
 import shutil
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import socket
 
-BRIDGE_VERSION = "1.2.1"
+from soundcloud_connection import (
+    AUDIO_FORMAT, PROBE_QUERY, MediaUnavailable, SoundCloudConnection, failure_details,
+)
+
+BRIDGE_VERSION = "1.3.1"
 DEFAULT_PORT = 19840
 
 # ---------------------------------------------------------------------------
@@ -23,9 +28,10 @@ if getattr(sys, 'frozen', False):
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-CACHE_DIR = os.path.join(BASE_DIR, "yandex_cache")
-COVERS_DIR = os.path.join(BASE_DIR, "covers_cache")
-KEY_FILE = os.path.join(BASE_DIR, "ym_bridge.key")
+DATA_DIR = os.getcwd() if "--portable-data" in sys.argv[1:] else BASE_DIR
+CACHE_DIR = os.path.join(DATA_DIR, "yandex_cache")
+COVERS_DIR = os.path.join(DATA_DIR, "covers_cache")
+KEY_FILE = os.path.join(DATA_DIR, "ym_bridge.key")
 
 
 def _appdata_dir() -> str:
@@ -40,6 +46,7 @@ TOKEN_FILE = os.path.join(_appdata_dir(), "ym_token.txt")
 
 # Старые пути только для чтения/миграции (чтобы пользователь не потерял токен).
 LEGACY_TOKEN_FILES = [
+    os.path.join(DATA_DIR, "ym_token.txt"),
     os.path.join(BASE_DIR, "ym_token.txt"),
     os.path.join(os.path.dirname(BASE_DIR), "ym_token.txt"),
     os.path.join(BASE_DIR, "..", "cmake-build-release", "ym_token.txt"),
@@ -51,6 +58,7 @@ os.makedirs(COVERS_DIR, exist_ok=True)
 
 try:
     from yandex_music import Client
+    from yandex_music.exceptions import NetworkError, TimedOutError, UnauthorizedError
     import mutagen
     from mutagen.mp3 import MP3
     from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, USLT, ID3NoHeaderError
@@ -93,7 +101,7 @@ def remember_thumbnail(track_id, track):
             if not url.startswith("https://"):
                 url = "https://" + url
             host = urllib.parse.urlsplit(url).hostname
-            if host not in ("avatars.yandex.net", "avatars.mds.yandex.net"):
+            if host not in ("avatars.yandex.net", "avatars.mds.yandex.net", "music-avatars.music.yandex.net"):
                 continue
         except (AttributeError, ValueError, TypeError):
             continue
@@ -107,25 +115,211 @@ def remember_thumbnail(track_id, track):
     return True
 
 
-def fetch_thumbnail(track_id):
-    if not re.fullmatch(r"[0-9]{1,20}", track_id):
+SOUNDCLOUD_LOCK = threading.Lock()
+SOUNDCLOUD_CONNECTION = SoundCloudConnection(BASE_DIR, os.path.join(_appdata_dir(), "SoundCloud"))
+SOUNDCLOUD_TRACKS = OrderedDict()
+DOWNLOAD_JOBS = {}
+DOWNLOAD_LOCK = threading.Lock()
+
+
+def search_soundcloud(query):
+    def search(proxy):
+        with SOUNDCLOUD_CONNECTION.client(proxy, extract_flat="in_playlist") as client:
+            return client.extract_info("scsearch20:" + query, download=False)
+
+    response = SOUNDCLOUD_CONNECTION.run("search", search)
+    results = []
+    for track in response.get("entries") or []:
+        if not track:
+            continue
+        track_id = str(track.get("id") or "")
+        url = track.get("webpage_url") or track.get("url") or ""
+        if not re.fullmatch(r"[0-9]{1,20}", track_id) or not track.get("title"):
+            continue
+        if not url.startswith(("https://soundcloud.com/", "https://api.soundcloud.com/", "https://api-v2.soundcloud.com/")):
+            continue
+        track_id = "sc_" + track_id
+        images = track.get("thumbnails") or []
+        # Pick an image close to the rendered size. Original artwork can be unavailable or oversized.
+        def artwork_candidates(size):
+            candidates = sorted(images, key=lambda image: abs((image.get("width") or 0) - size))
+            return tuple(dict.fromkeys(candidate for candidate in
+                                       [*(image.get("url") for image in candidates), track.get("thumbnail")]
+                                       if candidate and soundcloud_artwork_url(candidate)))[:3]
+        cover = artwork_candidates(200)
+        full_cover = artwork_candidates(500)
+        row = {"id": track_id, "title": track["title"],
+               "artist": track.get("uploader") or track.get("artist") or "",
+               "duration": int(track.get("duration") or 0), "has_thumbnail": bool(cover)}
+        with SOUNDCLOUD_LOCK:
+            SOUNDCLOUD_TRACKS[track_id] = (url, cover, row, full_cover)
+            SOUNDCLOUD_TRACKS.move_to_end(track_id)
+            if len(SOUNDCLOUD_TRACKS) > 512:
+                SOUNDCLOUD_TRACKS.popitem(last=False)
+        results.append(row)
+    return results
+
+
+def download_soundcloud(track_id, progress=lambda value: None):
+    with SOUNDCLOUD_LOCK:
+        track = SOUNDCLOUD_TRACKS.get(track_id)
+    if not track:
+        raise RuntimeError("Повторите поиск трека в SoundCloud")
+    url, _, row, _ = track
+    def on_progress(event):
+        total = event.get("total_bytes") or event.get("total_bytes_estimate")
+        if total and event.get("status") == "downloading":
+            progress(min(95, int(event.get("downloaded_bytes", 0) * 95 / total)))
+        elif event.get("status") == "finished":
+            progress(95)
+
+    with tempfile.TemporaryDirectory(dir=CACHE_DIR) as temporary:
+        def download(proxy, known):
+            attempt = tempfile.mkdtemp(dir=temporary)
+            with SOUNDCLOUD_CONNECTION.client(
+                proxy, downloader=True, noplaylist=True, format=AUDIO_FORMAT, fixup="never",
+                socket_timeout=8 if known else 5, retries=1 if known else 0,
+                fragment_retries=1 if known else 0,
+                continuedl=False, skip_unavailable_fragments=False,
+                progress_hooks=[on_progress],
+                outtmpl=os.path.join(attempt, "audio.%(ext)s"),
+            ) as client:
+                try:
+                    info = client.extract_info(url, download=False, process=False)
+                except Exception as error:
+                    error.soundcloud_step = "resolve"
+                    raise
+                formats = info.get("formats") or []
+                if formats and all(item.get("format_id", "").endswith("preview") for item in formats):
+                    raise RuntimeError("SoundCloud предоставляет только превью этого трека")
+                if not formats:
+                    raise RuntimeError("SoundCloud не предоставляет аудио для этого трека")
+                try:
+                    result = client.process_ie_result(info, download=True)
+                except Exception as error:
+                    error.soundcloud_step = "transfer"
+                    raise
+            ext = result.get("ext")
+            source = os.path.join(attempt, "audio." + ext) if ext in ("mp3", "m4a") else ""
+            try:
+                audio = mutagen.File(source) if source and os.path.isfile(source) else None
+            except mutagen.MutagenError as error:
+                raise MediaUnavailable("Неполный аудиофайл") from error
+            # Fragmented M4A can have a zero duration in its initial metadata.
+            if audio is None or (ext == "mp3" and audio.info.length <= 0):
+                raise MediaUnavailable("SoundCloud не вернул аудиофайл")
+            return result, ext, source
+
+        info, ext, source = SOUNDCLOUD_CONNECTION.run("audio", download, use_discovery_budget=True)
+        cover_path = fetch_thumbnail(track_id, full_size=True) or fetch_thumbnail(track_id)
+        cover_bytes = None
+        if cover_path:
+            with open(cover_path, "rb") as cover:
+                cover_bytes = cover.read()
+        _write_tags(source, ext, row["title"], row["artist"], "", cover_bytes)
+        final = os.path.join(CACHE_DIR, track_id + "." + ext)
+        os.replace(source, final)
+    return {**row, "duration": int(info.get("duration") or row["duration"]),
+            "status": "ok", "path": final, "cover_path": cover_path}
+
+
+def download_status(track_id, soundcloud=False):
+    if not re.fullmatch(r"sc_[0-9]{1,20}" if soundcloud else r"[0-9]{1,20}", track_id):
+        return {"status": "error", "message": "Некорректный трек"}
+
+    def publish_progress(value):
+        with DOWNLOAD_LOCK:
+            job = DOWNLOAD_JOBS.get(track_id)
+            if job is None:
+                return
+            job["progress"] = max(job["progress"], value)
+
+    def download():
+        try:
+            if soundcloud:
+                result = download_soundcloud(track_id, publish_progress)
+            else:
+                result = download_and_tag_track(track_id, publish_progress)
+                result["status"] = "ok"
+        except RuntimeError as error:
+            result = {"status": "error", "message": str(error)}
+        except Exception as error:
+            catalog = "SoundCloud" if soundcloud else "Яндекс Музыки"
+            result = {"status": "error", "message": f"Не удалось скачать аудио из {catalog}"}
+            if soundcloud:
+                result["message"] += f" ({type(error).__name__})"
+        with DOWNLOAD_LOCK:
+            DOWNLOAD_JOBS[track_id] = result
+
+    with DOWNLOAD_LOCK:
+        result = DOWNLOAD_JOBS.get(track_id)
+        if result is not None:
+            if result["status"] != "pending":
+                DOWNLOAD_JOBS.pop(track_id)
+            return dict(result)
+        if len(DOWNLOAD_JOBS) >= 16:
+            return {"status": "error", "message": "Слишком много скачиваний"}
+        DOWNLOAD_JOBS[track_id] = {"status": "pending", "progress": -1}
+
+    threading.Thread(target=download, daemon=True).start()
+    return {"status": "pending", "progress": -1}
+
+
+def soundcloud_artwork_url(url):
+    address = urllib.parse.urlsplit(url)
+    return (address.scheme == "https" and address.hostname is not None
+            and address.hostname.endswith(".sndcdn.com"))
+
+
+def fetch_thumbnail(track_id, *, full_size=False):
+    is_soundcloud = track_id.startswith("sc_")
+    if not re.fullmatch(r"(?:sc_)?[0-9]{1,20}", track_id):
         return ""
-    filename = os.path.join(COVERS_DIR, "ym_thumb_" + track_id + ".jpg")
+    filename = os.path.join(COVERS_DIR, ("sc_cover_" if full_size else "ym_thumb_") + track_id + ".jpg")
     try:
         if 100 < os.path.getsize(filename) <= THUMBNAIL_MAX_BYTES:
             return filename
     except OSError:
         pass
-    with THUMBNAIL_LOCK:
-        url = THUMBNAIL_URLS.get(track_id)
-    if not url:
-        return ""
+    if is_soundcloud:
+        with SOUNDCLOUD_LOCK:
+            track = SOUNDCLOUD_TRACKS.get(track_id)
+        urls = track[3 if full_size else 1] if track else ()
+        if not urls:
+            return ""
+    else:
+        with THUMBNAIL_LOCK:
+            url = THUMBNAIL_URLS.get(track_id)
+        if not url:
+            return ""
 
     temporary = None
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=3.5) as response:
-            data = response.read(THUMBNAIL_MAX_BYTES + 1)
+        if is_soundcloud:
+            from yt_dlp.networking import Request
+            from yt_dlp.networking.exceptions import RequestError
+            def read_artwork(proxy):
+                last_error = None
+                with SOUNDCLOUD_CONNECTION.client(proxy, socket_timeout=2.5) as client:
+                    for url in urls:
+                        try:
+                            with client.urlopen(Request(url, headers={"Referer": "https://soundcloud.com/"})) as response:
+                                if (soundcloud_artwork_url(response.url) and
+                                        response.headers.get("Content-Type", "").lower().startswith("image/")):
+                                    data = response.read(THUMBNAIL_MAX_BYTES + 1)
+                                    if 100 < len(data) <= THUMBNAIL_MAX_BYTES:
+                                        return data
+                        except RequestError as error:
+                            last_error = error
+                            if getattr(error, "status", None) not in (404, 410):
+                                raise
+                raise MediaUnavailable("Обложка недоступна") from last_error
+
+            data = SOUNDCLOUD_CONNECTION.run("artwork", read_artwork)
+        else:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(request, timeout=3.5) as response:
+                data = response.read(THUMBNAIL_MAX_BYTES + 1)
         if not 100 < len(data) <= THUMBNAIL_MAX_BYTES:
             return ""
         with tempfile.NamedTemporaryFile(dir=COVERS_DIR, delete=False) as output:
@@ -134,7 +328,7 @@ def fetch_thumbnail(track_id):
         os.replace(temporary, filename)
         temporary = None
         return filename
-    except OSError:
+    except Exception:
         return ""
     finally:
         if temporary is not None:
@@ -172,38 +366,50 @@ def find_saved_token() -> str:
     return ""
 
 
+def client_user_name(client):
+    account = getattr(getattr(client, "me", None), "account", None)
+    if account is None:
+        return ""
+    return account.full_name or account.login or ""
+
+
 def init_yandex_client():
     global g_client, g_is_authenticated, g_user_name
+    token = find_saved_token()
     with CLIENT_LOCK:
-        token = find_saved_token()
-
-        if token:
-            try:
-                c = Client(token).init()
-                g_client = c
-                g_is_authenticated = True
-                name = ""
-                if hasattr(c, 'me') and c.me and hasattr(c.me, 'account'):
-                    name = c.me.account.full_name or c.me.account.login or ""
-                g_user_name = name or "Yandex User"
-                print(f"[ym_bridge] Authenticated as: {g_user_name}")
-                return
-            except Exception as e:
-                print(f"[ym_bridge] Saved token failed validation: {e}. Falling back to guest mode.")
-
-        try:
-            g_client = Client().init()
-            g_is_authenticated = False
-            g_user_name = ""
-            print("[ym_bridge] Initialized in guest mode.")
-        except Exception as e:
-            g_client = None
-            g_is_authenticated = False
-            g_user_name = ""
-            print(f"[ym_bridge] Failed to initialize guest client: {e}")
+        client = Client(token or None)
+        g_client = client
+        g_is_authenticated = bool(token)
+        g_user_name = ""
+    if token:
+        threading.Thread(target=restore_saved_account, args=(token, client), daemon=True).start()
 
 
-init_yandex_client()
+def restore_saved_account(token, original_client):
+    global g_client, g_is_authenticated, g_user_name
+    try:
+        verified = Client(token).init(timeout=(3, 5))
+    except UnauthorizedError:
+        # The account endpoint explicitly rejected the token. Leave it on disk
+        # until the user signs out or replaces it.
+        with CLIENT_LOCK:
+            if g_client is original_client:
+                g_client = Client()
+                g_is_authenticated = False
+        return
+    except Exception as exc:
+        # A transport or upstream failure must not discard a saved session.
+        print(f"[ym_bridge] Account lookup unavailable: {type(exc).__name__}")
+        return
+
+    with CLIENT_LOCK:
+        if g_client is original_client:
+            g_client = verified
+            g_user_name = client_user_name(verified)
+
+
+if "--soundcloud-diagnostic" not in sys.argv[1:]:
+    init_yandex_client()
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +576,7 @@ def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_
     raise RuntimeError(f"Unsupported codec extension: {ext}")
 
 
-def tag_local_file(audio_path: str, cover_path: str, lyrics: str) -> dict:
+def tag_local_file(audio_path: str, cover_path: str, lyrics: str, title="", artist="") -> dict:
     """Атомарно вшивает обложку/текст в локальный файл через временную копию."""
     if not os.path.isfile(audio_path):
         raise RuntimeError("Файл не найден")
@@ -387,13 +593,13 @@ def tag_local_file(audio_path: str, cover_path: str, lyrics: str) -> dict:
         with open(cover_path, "rb") as f:
             cover_bytes = f.read()
 
-    if not cover_bytes and not lyrics:
+    if not (cover_bytes or lyrics or title or artist):
         raise RuntimeError("Нечего вшивать: нет ни обложки, ни текста")
 
     tmp_path = audio_path + ".jewel_tmp." + ext
     try:
         shutil.copyfile(audio_path, tmp_path)
-        _write_tags(tmp_path, ext, "", "", "", cover_bytes, lyrics)
+        _write_tags(tmp_path, ext, title, artist, "", cover_bytes, lyrics)
         os.replace(tmp_path, audio_path)
     finally:
         try:
@@ -405,7 +611,7 @@ def tag_local_file(audio_path: str, cover_path: str, lyrics: str) -> dict:
     return {"status": "ok", "path": os.path.abspath(audio_path)}
 
 
-def download_and_tag_track(track_id: str) -> dict:
+def download_and_tag_track(track_id: str, progress=lambda value: None) -> dict:
     with CLIENT_LOCK:
         client = g_client
     if client is None:
@@ -417,7 +623,7 @@ def download_and_tag_track(track_id: str) -> dict:
 
     cached_path, cached_ext = _find_cached_file(track_id)
 
-    tracks = client.tracks([track_id])
+    tracks = client.tracks([track_id], timeout=(3, 6))
     if not tracks:
         raise RuntimeError(f"Трек с ID {track_id} не найден в Яндекс Музыке")
     track = tracks[0]
@@ -447,12 +653,11 @@ def download_and_tag_track(track_id: str) -> dict:
             pass
 
     # Ищем наилучший доступный поток (приоритет MP3 с максимальным битрейтом)
-    infos = track.get_download_info()
+    infos = track.get_download_info(timeout=(3, 6))
     if not infos:
         raise RuntimeError("Нет доступных ссылок для загрузки трека")
 
-    sorted_infos = sorted(infos, key=lambda x: (x.codec == 'mp3', x.bitrate_in_kbps or 0), reverse=True)
-    best = sorted_infos[0]
+    best = max(infos, key=lambda x: (x.codec == 'mp3', x.bitrate_in_kbps or 0))
     codec = (best.codec or "mp3").lower()
     ext = _CODEC_EXT.get(codec, "mp3")
 
@@ -465,12 +670,24 @@ def download_and_tag_track(track_id: str) -> dict:
         except Exception:
             pass
 
-    download_kwargs = {}
-    if best.codec:
-        download_kwargs["codec"] = best.codec
-    if best.bitrate_in_kbps:
-        download_kwargs["bitrate_in_kbps"] = best.bitrate_in_kbps
-    track.download(tmp_path, **download_kwargs)
+    try:
+        direct_url = best.get_direct_link(timeout=(3, 6))
+        with urllib.request.urlopen(direct_url, timeout=15) as response, open(tmp_path, "wb") as file:
+            length = response.headers.get("Content-Length", "")
+            total = int(length) if length.isdigit() else 0
+            bytes_written = 0
+            while chunk := response.read(64 * 1024):
+                file.write(chunk)
+                bytes_written += len(chunk)
+                if total:
+                    progress(min(95, bytes_written * 95 // total))
+            if not bytes_written or (total and bytes_written != total):
+                raise RuntimeError("Аудиофайл Яндекс Музыки загружен не полностью")
+        progress(95)
+    except Exception:
+        if os.path.isfile(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
     cover_bytes = get_track_cover_bytes(track, '400x400')
 
@@ -562,7 +779,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "token_exists": os.path.exists(TOKEN_FILE),
                     "bridge_version": BRIDGE_VERSION,
                     "pid": os.getpid(),
-                    "features": ["tag", "shutdown"],
+                    "features": ["tag", "shutdown", "soundcloud"],
                 })
             return
 
@@ -583,7 +800,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             token_val = token_val.strip()
 
             try:
-                c = Client(token_val).init()
+                c = Client(token_val).init(timeout=(3, 8))
                 name = ""
                 if hasattr(c, 'me') and c.me and hasattr(c.me, 'account'):
                     name = c.me.account.full_name or c.me.account.login or ""
@@ -617,6 +834,19 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             self.send_json({"status": "ok", "authenticated": False})
             return
 
+        if path in ("/soundcloud/search", "/soundcloud/download"):
+            try:
+                if path == "/soundcloud/search":
+                    text = query.get("q", [""])[0].strip()
+                    self.send_json(search_soundcloud(text) if text else [])
+                else:
+                    self.send_json(download_status(query.get("id", [""])[0], soundcloud=True))
+            except RuntimeError as error:
+                self.send_json({"status": "error", "message": str(error)}, 502)
+            except Exception:
+                self.send_json({"status": "error", "message": "SoundCloud не ответил на запрос"}, 502)
+            return
+
         if path == "/search":
             q = query.get("q", [""])[0].strip()
             if not q:
@@ -633,7 +863,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 if client is None:
                     raise RuntimeError("Клиент Яндекс Музыки не инициализирован")
 
-                res = client.search(q, type_='track')
+                res = client.search(q, type_="track", timeout=(2.5, 4))
                 results = []
                 if res and res.tracks and res.tracks.results:
                     raw_tracks = res.tracks.results[:30]
@@ -655,8 +885,15 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                         })
 
                 self.send_json(results)
-            except Exception as e:
-                self.send_json({"status": "error", "message": str(e)}, 500)
+            except TimedOutError:
+                self.send_json({"status": "error", "message": "Яндекс Музыка не ответила на поиск. Повторите запрос."}, 504)
+            except UnauthorizedError:
+                self.send_json({"status": "error", "message": "Яндекс Музыка отклонила запрос. Проверьте подключение аккаунта."}, 401)
+            except NetworkError:
+                self.send_json({"status": "error", "message": "Нет связи с Яндекс Музыкой. Проверьте сеть и VPN."}, 502)
+            except Exception as exc:
+                print(f"[ym_bridge] Search failed: {type(exc).__name__}")
+                self.send_json({"status": "error", "message": "Не удалось выполнить поиск в Яндекс Музыке."}, 500)
             return
 
         if path == "/thumbnail":
@@ -701,10 +938,14 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                         raise RuntimeError("Файл текста слишком большой")
                     with open(lyrics_file, "r", encoding="utf-8", errors="replace") as f:
                         lyrics = f.read()
-                info = tag_local_file(audio_path, cover_path, lyrics)
+                info = tag_local_file(audio_path, cover_path, lyrics, query.get("title", [""])[0], query.get("artist", [""])[0])
                 self.send_json(info)
             except Exception as e:
                 self.send_json({"status": "error", "message": str(e)}, 500)
+            return
+
+        if path == "/download/status":
+            self.send_json(download_status(query.get("id", [""])[0]))
             return
 
         if path == "/download":
@@ -769,8 +1010,43 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        SOUNDCLOUD_CONNECTION.close()
         server.server_close()
 
 
 if __name__ == "__main__":
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--soundcloud-diagnostic":
+        events = []
+        allow_zapret = "--allow-zapret" in sys.argv[3:]
+        SOUNDCLOUD_CONNECTION = SoundCloudConnection(
+            BASE_DIR, os.path.join(_appdata_dir(), "SoundCloud"),
+            report=lambda **event: events.append(event), save_strategy=allow_zapret,
+            allow_zapret=allow_zapret,
+        )
+        result = {"bridge_version": BRIDGE_VERSION, "routes": {}, "checks": events,
+                  "artwork_bytes": 0, "audio_bytes": 0}
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                CACHE_DIR = COVERS_DIR = temporary
+                try:
+                    tracks = search_soundcloud(PROBE_QUERY)
+                    if tracks:
+                        sample = next((track for track in tracks if track["id"] == "sc_317959886"), tracks[0])
+                        track_id = sample["id"]
+                        cover = fetch_thumbnail(track_id)
+                        if cover:
+                            result["artwork_bytes"] = os.path.getsize(cover)
+                        audio = download_soundcloud(track_id)
+                        result["audio_bytes"] = os.path.getsize(audio["path"])
+                except Exception as error:
+                    result["error"] = type(error).__name__
+                    result["details"] = failure_details(error)
+        except OSError as error:
+            result["temporary_files_error"] = failure_details(error)
+        finally:
+            result["routes"] = dict(SOUNDCLOUD_CONNECTION.routes)
+            SOUNDCLOUD_CONNECTION.close()
+            with open(sys.argv[2], "w", encoding="utf-8") as report:
+                json.dump(result, report, ensure_ascii=False, indent=2)
+        sys.exit(0 if result["artwork_bytes"] and result["audio_bytes"] else 1)
     main()

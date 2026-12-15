@@ -180,9 +180,20 @@ bool AudioEngine::init() {
     m_mediaFoundationStarted = startMediaFoundation();
     if (m_mediaFoundationStarted) {
         // Install the file backend before the first resource-manager job is queued.
+        // The resource manager takes ownership of this array and frees it in
+        // ma_resource_manager_uninit(), so it must be allocated with ma_malloc().
+        // Pointing it at the static s_platformDecoders caused a heap-corruption
+        // crash on exit (free of a non-heap pointer).
         auto* manager = ma_engine_get_resource_manager(m_engine);
-        manager->config.ppCustomDecodingBackendVTables = s_platformDecoders;
-        manager->config.customDecodingBackendCount = 1;
+        if (manager) {
+            auto* backends = static_cast<ma_decoding_backend_vtable**>(
+                ma_malloc(sizeof(s_platformDecoders), &manager->config.allocationCallbacks));
+            if (backends) {
+                backends[0] = &g_mediaFoundationDecoder;
+                manager->config.ppCustomDecodingBackendVTables = backends;
+                manager->config.customDecodingBackendCount = 1;
+            }
+        }
     }
 
     ma_uint32 actualRate = ma_engine_get_sample_rate(m_engine);

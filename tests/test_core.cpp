@@ -89,6 +89,89 @@ int main(int argc, char** argv) {
         CHECK(shortLrc.lines.size() == 2);
     }
 
+    {
+        const std::string lyrics = "[source:GENIUS]\n[type:plain]\n"
+                                   "[Бридж: Исполнитель]\nПервая строка\n\n"
+                                   "[Припев: Исполнитель]\nВторая строка\n";
+        const auto result = LyricsFetcher::parseRawLyrics(lyrics, "GENIUS");
+        CHECK(result.status == LyricsStatus::FoundPlain);
+        CHECK(result.plainText == "[Бридж: Исполнитель]\nПервая строка\n\n"
+                                  "[Припев: Исполнитель]\nВторая строка");
+        CHECK(result.lines.size() == 5);
+        if (result.lines.size() == 5) {
+            CHECK(result.lines[0].text == "[Бридж: Исполнитель]");
+            CHECK(result.lines[3].text == "[Припев: Исполнитель]");
+        }
+    }
+
+    // 2b. Genius: song_id, HTML пояснений, referents JSON и привязка к строкам.
+    {
+        CHECK(LyricsFetcher::extractGeniusSongId(
+                  "<script>window.__PRELOADED_STATE__ = {\"song_id\":1063,\"title\":\"x\"};</script>") == "1063");
+        CHECK(LyricsFetcher::extractGeniusSongId(R"(raw: \"song_id\":1063,\"song_title\":\"x\")") == "1063");
+        CHECK(LyricsFetcher::extractGeniusSongId("<html>no id</html>").empty());
+        CHECK(LyricsFetcher::buildGeniusReferentsPath("1063", 1) ==
+              "/api/referents?song_id=1063&per_page=50&text_format=html&page=1");
+        CHECK(LyricsFetcher::buildGeniusReferentsPath("a b", 3).find("song_id=a%20b") != std::string::npos);
+
+        CHECK(LyricsFetcher::annotationHtmlToText(
+                  "<p>Hello <a href=\"x\">world</a> &amp; <b>friends</b><br>Second&nbsp;line</p>") ==
+              "Hello world & friends\nSecond line");
+        CHECK(LyricsFetcher::annotationHtmlToText("<script>bad()</script><p>  A   B  </p>") == "A   B");
+        CHECK(LyricsFetcher::annotationHtmlToText("<p>&#65;&#x42; &mdash;</p>").rfind("AB", 0) == 0);
+
+        const std::string refJson = R"({"response":{"referents":[
+  {"fragment":"Line one","annotations":[
+    {"verified":false,"votes_total":99,"body":{"html":"<p>plain note</p>"}},
+    {"verified":true,"votes_total":1,"body":{"html":"<p>verified <i>note</i></p>"}}
+  ]},
+  {"fragment":"Line two","annotations":[
+    {"verified":false,"votes_total":0,"body":{"html":""}}
+  ]},
+  {"fragment":"Line three","annotations":[
+    {"verified":false,"votes_total":5,"body":{"html":"<p>five</p>"}},
+    {"verified":false,"votes_total":7,"body":{"html":"<p>seven</p>"}}
+  ]}
+]}})";
+        int refCount = -1;
+        auto parsed = LyricsFetcher::parseGeniusReferentsJson(refJson, &refCount);
+        CHECK(refCount == 3);
+        CHECK(parsed.size() == 2);
+        if (parsed.size() == 2) {
+            CHECK(parsed[0].fragment == "Line one");
+            CHECK(parsed[0].text == "verified note");
+            CHECK(parsed[0].verified);
+            CHECK(parsed[1].fragment == "Line three");
+            CHECK(parsed[1].text == "seven");
+            CHECK(!parsed[1].verified);
+        }
+        CHECK(LyricsFetcher::parseGeniusReferentsJson("{not json").empty());
+        CHECK(LyricsFetcher::parseGeniusReferentsJson(R"({"response":{"referents":[]}})").empty());
+        CHECK(LyricsFetcher::parseGeniusReferentsJson(
+                  R"({"response":{"referents":[{"fragment":"","annotations":[{"body":{"html":null}}]}]}})").empty());
+
+        LyricsResult bindRes = LyricsFetcher::parseRawLyrics(
+            "[Verse 1]\nFirst line\nSecond line\nThird line with chorus\nFourth line", "GENIUS");
+        bindRes.annotations = {
+            {"[Verse 1]", "heading", false, -1, -1},
+            {"chorus", "substring", false, -1, -1},
+            {"  First   line \n Second line ", "multi", false, -1, -1},
+            {"chorus", "second on same line", true, -1, -1},
+            {"Missing fragment", "unbound", false, -1, -1},
+        };
+        LyricsFetcher::bindGeniusAnnotations(bindRes);
+        CHECK(bindRes.annotations.size() == 5);
+        if (bindRes.annotations.size() == 5) {
+            CHECK(bindRes.annotations[0].lineStart == 0 && bindRes.annotations[0].lineEnd == 0);
+            CHECK(bindRes.annotations[1].lineStart == 3 && bindRes.annotations[1].lineEnd == 3);
+            CHECK(bindRes.annotations[2].lineStart == 1 && bindRes.annotations[2].lineEnd == 2);
+            CHECK(bindRes.annotations[3].lineStart == 3 && bindRes.annotations[3].lineEnd == 3);
+            CHECK(bindRes.annotations[4].lineStart == -1);
+        }
+        LyricsFetcher::bindGeniusAnnotations(bindRes);
+        CHECK(bindRes.annotations[1].lineStart == 3);
+    }
+
     // 3. Ключевая регрессия: кириллические названия не должны схлопываться
     //    в один и тот же хэш обложки.
     {
@@ -136,6 +219,63 @@ int main(int argc, char** argv) {
             LyricsFetcher::getLyricsCacheDir() /
                 (LyricsFetcher::computePathHash(fakePath) + ".lrc"),
             ec);
+    }
+
+    // 5b. Sidecar-кэш Genius-аннотаций: round-trip, удаление и битый файл.
+    {
+        namespace fs = std::filesystem;
+        const std::wstring annPath = L"Z:\\__jewelflow_annotations_cache_test__.mp3";
+        const auto lrcFile = LyricsFetcher::getLyricsCacheDir() /
+            (LyricsFetcher::computePathHash(annPath) + ".lrc");
+        const auto sidecarFile = LyricsFetcher::getLyricsCacheDir() /
+            (LyricsFetcher::computePathHash(annPath) + ".annotations.json");
+        std::error_code ec;
+        fs::remove(lrcFile, ec);
+        fs::remove(sidecarFile, ec);
+
+        LyricsResult annRes = LyricsFetcher::parseRawLyrics("First line\nSecond line", "GENIUS");
+        annRes.geniusSongId = "1063";
+        annRes.annotations = {
+            {"First line", "note with \"quotes\"\nand newline", true, -1, -1},
+            {"Missing", "stale note", false, -1, -1},
+        };
+        CHECK(LyricsFetcher::saveToDiskCache(annPath, annRes));
+        CHECK(fs::exists(sidecarFile));
+        LyricsResult loaded;
+        CHECK(LyricsFetcher::loadFromDiskCache(annPath, loaded));
+        CHECK(loaded.geniusSongId == "1063");
+        CHECK(loaded.annotations.size() == 2);
+        if (loaded.annotations.size() == 2) {
+            CHECK(loaded.annotations[0].fragment == "First line");
+            CHECK(loaded.annotations[0].text == "note with \"quotes\"\nand newline");
+            CHECK(loaded.annotations[0].verified);
+            CHECK(loaded.annotations[0].lineStart == 0 && loaded.annotations[0].lineEnd == 0);
+            CHECK(loaded.annotations[1].lineStart == -1);
+        }
+
+        LyricsResult plainManual = LyricsFetcher::parseRawLyrics("Only lyrics", "MANUAL");
+        plainManual.manual = true;
+        CHECK(LyricsFetcher::saveToDiskCache(annPath, plainManual));
+        CHECK(!fs::exists(sidecarFile));
+        CHECK(LyricsFetcher::loadFromDiskCache(annPath, loaded));
+        CHECK(loaded.annotations.empty() && loaded.geniusSongId.empty());
+
+        {
+            std::ofstream bad(sidecarFile, std::ios::binary | std::ios::trunc);
+            bad << "{broken";
+        }
+        CHECK(LyricsFetcher::loadFromDiskCache(annPath, loaded));
+        CHECK(loaded.lines.size() >= 1 && loaded.annotations.empty());
+
+        {
+            std::ofstream partial(sidecarFile, std::ios::binary | std::ios::trunc);
+            partial << "{\"geniusSongId\":\"999\",\"annotations\":[";
+        }
+        CHECK(LyricsFetcher::loadFromDiskCache(annPath, loaded));
+        CHECK(loaded.geniusSongId.empty() && loaded.annotations.empty());
+
+        fs::remove(lrcFile, ec);
+        fs::remove(sidecarFile, ec);
     }
 
     // The same elapsed time gives the same response across refresh rates.
@@ -220,6 +360,12 @@ int main(int argc, char** argv) {
                 CHECK(sameCover == fs::path(a.coverImagePath));
                 const auto prepared = MetadataParser::prepareCoverFromFile(a.coverImagePath, true);
                 CHECK(prepared.width == 1 && prepared.height == 1 && prepared.pixels.size() == 4);
+                CHECK(prepared.accent.has_value());
+                if (prepared.accent) {
+                    const auto color = *prepared.accent;
+                    CHECK(color.r > color.g && color.g == color.b);
+                    CHECK(color.r < 0.85f && color.g > 0.25f);
+                }
                 fs::remove(a.coverImagePath, cleanup);
                 fs::remove(b.coverImagePath, cleanup);
             }
@@ -234,6 +380,15 @@ int main(int argc, char** argv) {
             CHECK(accent.r == accent.g && accent.g == accent.b);
         }
         fs::remove(grayscale, cleanup);
+
+        const auto muted = folder / "muted-rgb.ppm";
+        std::ofstream(muted, std::ios::binary) << "P6\n1 1\n255\n" << std::string("\xD1\x72\x89", 3);
+        const auto mutedCover = MetadataParser::prepareCoverFromFile(muted.wstring(), true);
+        CHECK(mutedCover.accent.has_value());
+        if (mutedCover.accent) {
+            CHECK(glm::distance(*mutedCover.accent, glm::vec3(209, 114, 137) / 255.0f) < 0.001f);
+        }
+        fs::remove(muted, cleanup);
 
         std::vector<fs::path> moreTracks;
         for (int i = 0; i < 135; ++i) {

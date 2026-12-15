@@ -24,6 +24,14 @@ struct LyricLine {
     std::string text;
 };
 
+struct LyricAnnotation {
+    std::string fragment;
+    std::string text;
+    bool verified = false;
+    int lineStart = -1;
+    int lineEnd = -1;
+};
+
 struct LyricsResult {
     LyricsStatus status = LyricsStatus::None;
     std::string sourceBadge; // Например: "KARAOKE • LRCLIB", "GENIUS LYRICS", "ID3 TAG"
@@ -31,6 +39,8 @@ struct LyricsResult {
     std::vector<LyricLine> lines;
     bool durationSearched = false; // Был ли уже выполнен поиск с известной длительностью
     bool manual = false;           // Текст задан вручную — авто-поиск не должен его перезаписывать
+    std::string geniusSongId;
+    std::vector<LyricAnnotation> annotations;
 };
 
 class LyricsFetcher {
@@ -62,6 +72,7 @@ public:
     std::shared_ptr<const LyricsResult> getLyrics(const std::wstring& widePath) const;
 
     // Ручной импорт: загрузка и парсинг текста по URL (Genius / LRCLIB / .lrc / обычная страница).
+    static std::string fetchGeniusSearchJson(const std::string& query);
     static bool fetchLyricsFromUrl(const std::string& url, LyricsResult& outResult, std::string& outError);
 
     // Сохраняет вручную заданный текст в память и дисковый кэш, отменяя авто-поиск.
@@ -69,6 +80,13 @@ public:
 
     static std::string cleanQuery(const std::string& text);
     static LyricsResult parseRawLyrics(const std::string& rawText, const std::string& sourceName);
+
+    static std::string extractGeniusSongId(const std::string& html);
+    static std::string buildGeniusReferentsPath(const std::string& songId, int page);
+    static std::string annotationHtmlToText(const std::string& html);
+    static std::vector<LyricAnnotation> parseGeniusReferentsJson(const std::string& json,
+                                                                 int* outReferentCount = nullptr);
+    static void bindGeniusAnnotations(LyricsResult& result);
 
     // Персистентный дисковый кэш (lyrics_cache/)
     static std::filesystem::path getLyricsCacheDir();

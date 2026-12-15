@@ -5,6 +5,7 @@
 #include "Metadata.hpp"
 
 class CoverTextureCache;
+class RenderProfiler;
 
 enum class AAMode {
     FXAA = 0, // Быстрое экранное сглаживание (~0.8-1% GPU, высокая чёткость, максимальный FPS)
@@ -32,6 +33,7 @@ public:
         m_fboInitDone = false;
         resize(m_width, m_height);
     }
+    std::size_t framebufferBytes() const;
     AAMode getAAMode() const { return m_aaMode; }
 
     void setReflectionsEnabled(bool enabled) { m_reflectionsEnabled = enabled; }
@@ -42,6 +44,21 @@ public:
     bool hasVisiblePlayingCase() const { return m_visiblePlayingCase; }
     bool isParallaxEnabled() const { return m_parallaxEnabled; }
     void updateParallax(float normMouseX, float normMouseY, float dt, bool active = true);
+
+    struct ShelfRemoval {
+        int track = -1;
+        int slot = -1;
+        float anchorX = 0.0f;
+        float lift = 0.0f;
+        float highlight = 0.0f;
+        float distance = 0.0f;
+        float opacity = 1.0f;
+        float gap = 0.0f;
+    };
+
+    ShelfRemoval removalPose(int track, int slot, float scroll, float hover, float playingLift) const;
+    glm::vec2 removalCenter(const ShelfRemoval& removal, float distance) const;
+    float removalDistance(const ShelfRemoval& removal, float screenX) const;
 
     void renderShelf(const std::vector<TrackData>& playlist,
                      const CoverTextureCache& covers,
@@ -55,7 +72,11 @@ public:
                      float inspectProgress,
                      float inspectFrontFlip,
                      float pulseTime,
-                     const glm::vec3& themeAccent);
+                     const glm::vec3& themeAccent,
+                     const ShelfRemoval& removal,
+                     const glm::vec2& dockCoverCenter,
+                     float dockCoverSize,
+                     RenderProfiler* profiler = nullptr);
 
     int pickTrack(double mouseX,
                   double mouseY,
@@ -89,7 +110,6 @@ private:
     GLuint m_caseShader = 0;
     GLuint m_shadowShader = 0;
     GLuint m_fxaaShader = 0;
-    GLuint m_copyShader = 0;
 
     GLint m_bgLocAccent = -1;
     GLint m_bgLocPrevAccent = -1;
@@ -125,6 +145,7 @@ private:
     GLint m_shLocView = -1;
     GLint m_shLocProj = -1;
     GLint m_shLocStyle = -1;
+    GLint m_shLocOpacity = -1;
     GLint m_caseLocShelfBatch = -1;
     GLint m_caseLocShelfModels = -1;
     GLint m_caseLocShelfStyles = -1;
@@ -132,8 +153,6 @@ private:
 
     GLint m_fxaaLocTex = -1;
     GLint m_fxaaLocRcpFrame = -1;
-
-    GLint m_copyLocTex = -1;
 
     GLuint m_bgVAO = 0, m_bgVBO = 0;
     GLuint m_boxVAO = 0, m_boxVBO = 0, m_boxEBO = 0;
@@ -149,7 +168,7 @@ private:
     glm::mat4 m_inspectModel{1.0f};
     glm::vec3 m_camPos{0.0f, 0.12f, 5.6f};
 
-    // Односэмпловый FBO (для FXAA и режима Off)
+    // Односэмпловый FBO для FXAA
     GLuint m_sceneFBO = 0;
     GLuint m_sceneColorTex = 0;
     GLuint m_sceneDepthRB = 0;

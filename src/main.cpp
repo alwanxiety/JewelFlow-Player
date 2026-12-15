@@ -16,6 +16,7 @@
 #include <GLFW/glfw3native.h>
 
 #include <imgui.h>
+#include <misc/freetype/imgui_freetype.h>
 #include <imgui_internal.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
@@ -27,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <tuple>
 #include <unordered_set>
 #include <algorithm>
 #include <array>
@@ -54,6 +56,7 @@
 #include "CoverFetcher.hpp"
 #include "CoverTextureCache.hpp"
 #include "Renderer.hpp"
+#include "RenderProfiler.hpp"
 #include "SmtcManager.hpp"
 #include "YandexMusicManager.hpp"
 #include "Logger.hpp"
@@ -61,7 +64,7 @@
 namespace fs = std::filesystem;
 
 #ifndef JEWELFLOW_VERSION
-#define JEWELFLOW_VERSION "1.1.0"
+#define JEWELFLOW_VERSION "1.3.0"
 #endif
 
 static bool g_focusSearchInput = false;
@@ -70,6 +73,7 @@ static bool g_showYmAuthModal = false;
 static char g_ymTokenInput[4096] = {0};
 static std::string g_ymLastSearchQuery;
 static std::string g_ymSubmittedQuery;
+static bool g_onlineSearchDismissed = false;
 static double g_ymLastSearchTypingTime = 0.0;
 
 // ------------------ РЕДАКТОР ТРЕКА (ОБЛОЖКА / ТЕКСТ) ------------------
@@ -128,12 +132,20 @@ static std::deque<std::wstring> g_pendingLoadQueue;
 static std::unordered_map<std::wstring, int> g_trackPaths; // -1 while metadata is loading.
 static std::unordered_map<std::string, int> g_yandexTrackIndices;
 static std::unordered_map<std::wstring, YmCompletedDownload> g_waitingDownloads;
+struct DownloadArrival {
+    std::wstring path;
+    ImVec2 origin;
+    double started;
+};
+static std::unordered_map<std::string, ImVec2> g_downloadOrigins;
+static std::vector<DownloadArrival> g_downloadArrivals;
 static LibraryLoader g_libraryLoader;
 static PlaylistWriter g_playlistWriter;
 static double g_playlistSaveAt = 0.0;
 static CoverTextureCache g_coverTextures;
 // Очередь индексов треков с текстурой подписи.
 static std::deque<int> g_texOrder;
+static uint64_t g_badgeRevision = 0;
 // Параллельно g_playlist: 1 = текстуры трека уже учтены в g_texOrder.
 static std::vector<uint8_t> g_texTracked;
 // Generation-метки видимого набора: без аллокаций unordered_set каждый кадр.
@@ -164,7 +176,8 @@ static std::wstring g_localSearchKey;
 
 enum class SearchSource {
     Local,
-    Yandex
+    Yandex,
+    SoundCloud
 };
 static SearchSource g_searchSource = SearchSource::Local;
 static SearchSource g_lastSearchSource = SearchSource::Local;
@@ -181,12 +194,24 @@ static void resetYandexSearch() {
 
 static void submitYandexSearch() {
     g_ymLastSearchQuery = g_searchQuery;
+    g_onlineSearchDismissed = false;
     g_ymSubmittedQuery = g_searchQuery;
-    YandexMusicManager::instance().searchAsync(g_ymSubmittedQuery);
+    YandexMusicManager::instance().searchAsync(g_ymSubmittedQuery, g_searchSource == SearchSource::SoundCloud);
 }
 
 // Состояние 3D-разворота бокса задней стороной (режим Lyrics / Караоке)
 static bool g_lyricsInspectMode = false;
+static int g_annotationActiveLine = -1;
+static ImVec2 g_annotationCardRectMin(0.0f, 0.0f);
+static ImVec2 g_annotationCardRectMax(0.0f, 0.0f);
+static bool g_annotationCardRectValid = false;
+static ImVec2 g_annotationAnchor(0.0f, 0.0f);
+static bool g_annotationAnchorValid = false;
+static double g_annotationHoverTime = 0.0;
+static float g_annotationCardAnim = 0.0f;
+static bool g_annotationCardHasSnapshot = false;
+static std::vector<LyricAnnotation> g_annotationCardSnapshot;
+static bool g_annotationCardAnyVerified = false;
 static bool g_inspectShowFront = false;
 static float g_inspectProgress = 0.0f;
 static float g_inspectFrontFlip = 0.0f;
@@ -195,11 +220,14 @@ static AAMode g_savedAAMode = AAMode::MSAA;
 static bool g_savedReflections = true;
 static bool g_savedParallax = false;
 static bool g_lightTheme = false;
+static bool g_sortShelfByArtist = false;
 static bool g_boldInterfaceFont = false;
 static int g_monitorRefreshRate = 60;
 
 // ------------------ ДЕБАГ-МОНИТОР ПРОИЗВОДИТЕЛЬНОСТИ (F3) ------------------
 static bool g_showDebugOverlay = false;
+static RenderProfiler g_renderProfiler;
+static float g_graphicsCacheMiB = 0.0f;
 static bool g_debugOverlayFirstOpen = true;
 
 // Read completed GPU timers without waiting on an in-flight frame.
@@ -321,23 +349,27 @@ static std::string AppGetClipboardUtf8Clean() {
 
 static ImFont* g_fontMain = nullptr;
 static ImFont* g_fontMainBold = nullptr;
+static ImFont* g_fontLibraryToggle = nullptr;
+static ImFont* g_fontLibraryToggleBold = nullptr;
+static ImFont* g_fontUiSmallBold = nullptr;
+static ImFont* g_fontUiBadge = nullptr;
 static ImFont* g_fontTitleBold = nullptr;
 static ImFont* g_fontArtistMedium = nullptr;
 static ImFont* g_fontLyricsRegular = nullptr;
-static ImFont* g_fontKaraokeBold = nullptr;
+static ImFont* g_fontLyricsRegularBold = nullptr;
 
 // Респонсивные шрифты для Fullscreen 1080p (Medium) и Fullscreen 1440p / 4K (Large)
 static ImFont* g_fontMainMed = nullptr;
 static ImFont* g_fontTitleMed = nullptr;
 static ImFont* g_fontArtistMed = nullptr;
 static ImFont* g_fontLyricsMed = nullptr;
-static ImFont* g_fontKaraokeMed = nullptr;
+static ImFont* g_fontLyricsMedBold = nullptr;
 
 static ImFont* g_fontMainLarge = nullptr;
 static ImFont* g_fontTitleLarge = nullptr;
 static ImFont* g_fontArtistLarge = nullptr;
 static ImFont* g_fontLyricsLarge = nullptr;
-static ImFont* g_fontKaraokeLarge = nullptr;
+static ImFont* g_fontLyricsLargeBold = nullptr;
 static LyricsFetcher g_lyricsFetcher;
 static CoverFetcher g_coverFetcher;
 
@@ -466,6 +498,7 @@ static void saveSettingsToDisk(const AudioEngine& audio) {
     out << "boldFont=" << (g_boldInterfaceFont ? 1 : 0) << "\n";
     out << "parallax=" << (g_savedParallax ? 1 : 0) << "\n";
     out << "lightTheme=" << (g_lightTheme ? 1 : 0) << "\n";
+    out << "sortShelfByArtist=" << (g_sortShelfByArtist ? 1 : 0) << "\n";
     out << "crossfade=" << (audio.isCrossfadeEnabled() ? 1 : 0) << "\n";
     out << "audioEnhance=" << (audio.isAudioEnhanceEnabled() ? 1 : 0) << "\n";
 }
@@ -504,6 +537,8 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
                 g_savedParallax = (std::stoi(val) != 0);
             } else if (key == "lightTheme") {
                 g_lightTheme = (val == "1");
+            } else if (key == "sortShelfByArtist") {
+                g_sortShelfByArtist = (val == "1");
             } else if (key == "crossfade") {
                 audio.setCrossfadeEnabled(std::stoi(val) != 0);
             } else if (key == "audioEnhance" || key == "crystalizer" || key == "limiter") {
@@ -598,6 +633,8 @@ static void indexTrack(const TrackData& track, int index) {
     const auto dot = filename.rfind(L'.');
     if (filename.starts_with(L"ym_") && dot != std::wstring_view::npos && dot > 3) {
         g_yandexTrackIndices.try_emplace(MetadataParser::wideToUtf8(std::wstring(filename.substr(3, dot - 3))), index);
+    } else if (filename.starts_with(L"sc_") && dot != std::wstring_view::npos && dot > 3) {
+        g_yandexTrackIndices.try_emplace(MetadataParser::wideToUtf8(std::wstring(filename.substr(0, dot))), index);
     }
 }
 
@@ -613,11 +650,12 @@ static void appendTrack(TrackData track) {
         track.accentColor = MetadataParser::fallbackAccent(index);
         g_coverFetcher.requestCover(track.widePath, track.artist, track.title, track.album);
     }
-    if (!g_searchDirty && (g_lastSearchSource == SearchSource::Yandex ||
+    if (!g_sortShelfByArtist && !g_searchDirty && (g_lastSearchSource != SearchSource::Local ||
                           track.searchKeyLower.find(g_localSearchKey) != std::wstring::npos)) {
         g_visibleIndices.push_back(index);
     }
     g_playlist.push_back(std::move(track));
+    if (g_sortShelfByArtist) g_searchDirty = true;
     g_hoverWeights.push_back(0.0f);
     g_texTracked.push_back(0);
 }
@@ -627,6 +665,7 @@ static void invalidateTrackBadge(int idx) {
     if (tr.badgeTex) {
         glDeleteTextures(1, &tr.badgeTex);
         tr.badgeTex = 0;
+        ++g_badgeRevision;
     }
     if (!g_texTracked[idx]) return;
     g_texTracked[idx] = 0;
@@ -667,6 +706,7 @@ public:
                 track.artist != job.artist || track.title != job.title) continue;
             track.badgeTex = MetadataParser::uploadCoverBadge(job.mask);
             if (!track.badgeTex) continue;
+            ++g_badgeRevision;
             g_texTracked[job.index] = 1;
             g_texOrder.push_back(job.index);
         }
@@ -736,6 +776,7 @@ static void trimBadgeCache() {
         if (tr.badgeTex) {
             glDeleteTextures(1, &tr.badgeTex);
             tr.badgeTex = 0;
+            ++g_badgeRevision;
         }
 
     }
@@ -865,12 +906,18 @@ static std::future<std::string> g_editorEmbeddedRead;
 static uint64_t g_editorReadGeneration = 0;
 static uint64_t g_editorReadingGeneration = 0;
 
+static char g_editorTitle[1024]{};
+static char g_editorArtist[1024]{};
+static std::optional<std::tuple<std::wstring, std::string, std::string>> g_editorMetadataApplied;
+
 static void openTrackEditor(int idx) {
     if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return;
     g_trackEditorIndex = idx;
     g_editorUrl[0] = '\0';
 
     const auto& tr = g_playlist[idx];
+    strncpy_s(g_editorTitle, sizeof(g_editorTitle), tr.title.c_str(), _TRUNCATE);
+    strncpy_s(g_editorArtist, sizeof(g_editorArtist), tr.artist.c_str(), _TRUNCATE);
     std::string current;
     ++g_editorReadGeneration;
     g_editorLyricsToRead.clear();
@@ -979,6 +1026,29 @@ static void stopPlaybackForEditorTagging(int trackIdx, AudioEngine& audio) {
     g_selectedTrack = trackIdx;
 }
 
+static void saveEditorTrackNames(int index, AudioEngine& audio) {
+    const std::wstring path = g_playlist[index].widePath;
+    const std::string title = g_editorTitle;
+    const std::string artist = g_editorArtist;
+    {
+        std::lock_guard lock(g_editorMutex);
+        g_editorBusy = true;
+        g_editorStatus = "Сохраняю название и исполнителя…";
+    }
+    stopPlaybackForEditorTagging(index, audio);
+    g_editorWriteJob = [path, title, artist] {
+        YandexMusicManager::instance().tagLocalFileAsync(path, {}, {},
+            [path, title, artist](bool ok, const std::string& message) {
+                std::lock_guard lock(g_editorMutex);
+                g_editorBusy = false;
+                g_editorStatusOk = ok;
+                g_editorResumePending = true;
+                g_editorStatus = ok ? "Название и исполнитель сохранены" : message;
+                if (ok) g_editorMetadataApplied.emplace(path, title, artist);
+            }, title, artist);
+    };
+}
+
 static void startEditorCoverEmbed(int trackIdx, AudioEngine& audio) {
     if (trackIdx < 0 || trackIdx >= static_cast<int>(g_playlist.size())) return;
     if (g_editorCoverPath.empty()) {
@@ -1033,22 +1103,38 @@ static void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
         return;
     }
 
+    auto& tr = g_playlist[trackIdx];
     LyricsResult result;
-    const bool useFetched = (g_editorFetchedResult.status == LyricsStatus::FoundSynced) &&
-                            !g_editorFetchedDisplay.empty() &&
-                            text == g_editorFetchedDisplay;
+    const bool useFetched =
+        (g_editorFetchedResult.status == LyricsStatus::FoundSynced ||
+         g_editorFetchedResult.status == LyricsStatus::FoundPlain) &&
+        !g_editorFetchedDisplay.empty() &&
+        text == g_editorFetchedDisplay;
     if (useFetched) {
         result = g_editorFetchedResult;
     } else {
-        result = LyricsFetcher::parseRawLyrics(text, "MANUAL");
+        LyricsResult existing;
+        bool hasExisting = false;
+        if (auto snap = g_lyricsFetcher.getLyrics(tr.widePath);
+            snap && snap->status == LyricsStatus::FoundPlain) {
+            existing = *snap;
+            hasExisting = true;
+        } else if (LyricsFetcher::loadFromDiskCache(tr.widePath, existing) &&
+                   existing.status == LyricsStatus::FoundPlain) {
+            hasExisting = true;
+        }
+        if (hasExisting && existing.plainText == text &&
+            (!existing.geniusSongId.empty() || !existing.annotations.empty())) {
+            result = std::move(existing);
+        } else {
+            result = LyricsFetcher::parseRawLyrics(text, "MANUAL");
+        }
     }
     if (result.status != LyricsStatus::FoundSynced && result.status != LyricsStatus::FoundPlain) {
         setEditorStatusLocked("Не удалось распознать текст песни", false);
         return;
     }
     result.manual = true;
-
-    auto& tr = g_playlist[trackIdx];
     g_lyricsFetcher.setManualLyrics(tr.widePath, result);
 
     const std::string embedText = (result.status == LyricsStatus::FoundSynced)
@@ -1146,6 +1232,26 @@ static void processEditorJobs(AudioEngine& audio) {
         g_editorFetchedResult = fetchedResult;
         g_editorFetchedDisplay = fetchedText;
         strncpy_s(g_editorLyrics, sizeof(g_editorLyrics), fetchedText.c_str(), _TRUNCATE);
+    }
+
+    decltype(g_editorMetadataApplied) names;
+    {
+        std::lock_guard lock(g_editorMutex);
+        names.swap(g_editorMetadataApplied);
+    }
+    if (names) {
+        const auto& [path, title, artist] = *names;
+        const auto found = g_trackPaths.find(path);
+        if (found != g_trackPaths.end() && found->second >= 0) {
+            const int index = found->second;
+            auto& track = g_playlist[index];
+            track.title = title;
+            track.artist = artist;
+            track.searchKeyLower = MetadataParser::toLowerWide(
+                MetadataParser::utf8ToWide(title + " " + artist + " " + track.album));
+            invalidateTrackBadge(index);
+            g_searchDirty = true;
+        }
     }
 
     bool coverReady = false;
@@ -1254,7 +1360,7 @@ static void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndic
 
 static bool applyDownloadedMetadata(TrackData& track, const YmCompletedDownload& download) {
     bool changed = false;
-    if (!download.title.empty() && (track.title.empty() || track.title.starts_with("ym_"))) {
+    if (!download.title.empty() && (track.title.empty() || track.title.starts_with("ym_") || track.title.starts_with("sc_"))) {
         track.title = download.title;
         changed = true;
     }
@@ -1278,6 +1384,8 @@ static bool applyDownloadedMetadata(TrackData& track, const YmCompletedDownload&
     return changed;
 }
 
+static bool rebuildVisibleIndicesIfNeeded();
+
 static bool pollLibraryLoader(AudioEngine& audio, double now) {
     bool addedPaths = false;
     for (const auto& path : g_libraryLoader.takeScannedPaths(64)) {
@@ -1290,6 +1398,8 @@ static bool pollLibraryLoader(AudioEngine& audio, double now) {
     for (auto& result : parsed) {
         g_pendingLoadQueue.pop_front();
         auto download = g_waitingDownloads.extract(result.path);
+        auto origin = download.empty() ? decltype(g_downloadOrigins)::node_type{} :
+                                         g_downloadOrigins.extract(download.mapped().trackId);
         const auto known = g_trackPaths.find(result.path);
         if (known == g_trackPaths.end() || known->second >= 0) continue;
         if (!result.track) {
@@ -1302,6 +1412,8 @@ static bool pollLibraryLoader(AudioEngine& audio, double now) {
         if (!download.empty()) applyDownloadedMetadata(*result.track, download.mapped());
         appendTrack(std::move(*result.track));
         if (!download.empty()) {
+            if (g_sortShelfByArtist) rebuildVisibleIndicesIfNeeded();
+            if (!origin.empty()) g_downloadArrivals.push_back({result.path, origin.mapped(), now});
             requestTrackPlayback(index, audio);
             focusTrackOnShelf(index, g_visibleIndices);
             g_playlistSaveAt = now + 0.35;
@@ -1319,7 +1431,7 @@ static bool rebuildVisibleIndicesIfNeeded() {
     g_searchDirty = false;
 
     g_visibleIndices.clear();
-    if (g_searchSource == SearchSource::Yandex) {
+    if (g_searchSource != SearchSource::Local) {
         // В режиме онлайн-поиска Яндекс Музыки не скрываем локальную полку
         for (size_t i = 0; i < g_playlist.size(); ++i) {
             g_visibleIndices.push_back(static_cast<int>(i));
@@ -1331,6 +1443,14 @@ static bool rebuildVisibleIndicesIfNeeded() {
                 g_visibleIndices.push_back(static_cast<int>(i));
             }
         }
+    }
+
+    if (g_sortShelfByArtist) {
+        std::stable_sort(g_visibleIndices.begin(), g_visibleIndices.end(), [](int left, int right) {
+            const TrackData& a = g_playlist[left];
+            const TrackData& b = g_playlist[right];
+            return std::tie(a.artist, a.title) < std::tie(b.artist, b.title);
+        });
     }
 
     return true;
@@ -1503,7 +1623,7 @@ static int getNextTrackIndex(const std::vector<int>& activeList, bool allowWrap)
         }
         return next;
     }
-    const auto track = std::lower_bound(activeList.begin(), activeList.end(), current);
+    const auto track = std::find(activeList.begin(), activeList.end(), current);
     if (track == activeList.end() || *track != current) return activeList.front();
     return std::next(track) != activeList.end() ? *std::next(track) : (allowWrap ? activeList.front() : -1);
 }
@@ -1511,7 +1631,7 @@ static int getNextTrackIndex(const std::vector<int>& activeList, bool allowWrap)
 static int getPrevTrackIndex(const std::vector<int>& activeList) {
     if (activeList.empty()) return -1;
     const int current = playbackNavigationIndex();
-    const auto track = std::lower_bound(activeList.begin(), activeList.end(), current);
+    const auto track = std::find(activeList.begin(), activeList.end(), current);
     if (track == activeList.end() || *track != current) return activeList.front();
     return track != activeList.begin() ? *std::prev(track) : activeList.back();
 }
@@ -1681,7 +1801,7 @@ static bool CustomScrubber(const char* label, float* value, float max_val, float
     return held;
 }
 
-enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Minimize, Maximize, Restore, CloseWin };
+enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Minimize, Maximize, Restore, Refresh, CloseWin };
 
 static void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU32 color) {
     // ImGui's convex-fill AA fringe expects clockwise vertices in screen coordinates.
@@ -1690,11 +1810,34 @@ static void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU
 }
 
 static void showItemTooltip(const char* text) {
+    static ImGuiID hoveredItem = 0;
+    static int lastHoverFrame = -2;
+    static double hoverStart = 0.0;
+    static bool dismissed = false;
+
+    const int frame = ImGui::GetFrameCount();
+    const double now = ImGui::GetTime();
+    const ImGuiID item = ImGui::GetItemID();
+    if (hoveredItem != item || lastHoverFrame < frame - 1) {
+        hoveredItem = item;
+        hoverStart = now;
+        dismissed = false;
+    }
+    lastHoverFrame = frame;
+    dismissed = dismissed || ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsItemActive();
+    if (dismissed) return;
+
+    constexpr float delay = 0.12f;
+    constexpr float fadeDuration = 0.18f;
+    const float opacity = Animation::smoothStep(std::clamp(
+        (static_cast<float>(now - hoverStart) - delay) / fadeDuration, 0.0f, 1.0f));
+    if (opacity <= 0.0f) return;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * opacity);
     ImGui::PushStyleColor(ImGuiCol_PopupBg, g_lightTheme ? ImVec4(0.96f, 0.96f, 0.96f, 0.97f) : ImVec4(0.08f, 0.09f, 0.12f, 0.97f));
     ImGui::PushStyleColor(ImGuiCol_Text, g_lightTheme ? ImVec4(0.14f, 0.16f, 0.20f, 1) : ImVec4(0.95f, 0.96f, 0.98f, 1));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f, 6.0f));
     ImGui::SetTooltip("%s", text);
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
 }
 
@@ -1726,7 +1869,14 @@ struct ToggleAnimState {
 };
 static std::unordered_map<ImGuiID, ToggleAnimState> s_toggleAnimMap;
 
-static bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, float alpha = 1.0f) {
+static const ImVec4 kToggleThumbColor(0.95f, 0.96f, 0.98f, 1.0f);
+
+static ImVec4 ToggleTrackColor(float lightSurface, float alpha = 1.0f) {
+    return ImLerp(ImVec4(0.17f, 0.19f, 0.23f, alpha),
+                  ImVec4(0.73f, 0.74f, 0.77f, alpha), lightSurface);
+}
+
+static bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, float alpha, float lightSurface) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -1767,91 +1917,23 @@ static bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, flo
     ImDrawList* dl = window->DrawList;
     float r = h * 0.5f;
 
-    // Плавное перетекание цвета дорожки тумблера: тёмный графит -> яркий динамический акцент
-    ImVec4 offBg(0.18f, 0.20f, 0.26f, 0.90f * alpha);
-    ImVec4 onBg(accent.x, accent.y, accent.z, 0.90f * alpha);
-    ImVec4 curBg(
-        offBg.x + (onBg.x - offBg.x) * st.progress,
-        offBg.y + (onBg.y - offBg.y) * st.progress,
-        offBg.z + (onBg.z - offBg.z) * st.progress,
-        offBg.w + (onBg.w - offBg.w) * st.progress
-    );
-
-    if (st.hover > 0.01f) {
-        curBg.x = std::min(1.0f, curBg.x + 0.06f * st.hover);
-        curBg.y = std::min(1.0f, curBg.y + 0.06f * st.hover);
-        curBg.z = std::min(1.0f, curBg.z + 0.06f * st.hover);
-    }
-
-    // Мягкий неоновый ореол вокруг активного тумблера
-    if (st.progress > 0.01f || st.hover > 0.01f) {
-        float glowA = (st.progress * 0.30f + st.hover * 0.12f) * alpha;
-        dl->AddRectFilled(
-            ImVec2(bb.Min.x - 2.0f, bb.Min.y - 2.0f),
-            ImVec2(bb.Max.x + 2.0f, bb.Max.y + 2.0f),
-            ImColor(accent.x, accent.y, accent.z, glowA * 0.35f),
-            r + 2.0f
-        );
-    }
-
-    // Фоновая подложка дорожки
-    dl->AddRectFilled(bb.Min, bb.Max, ImColor(curBg), r);
-
-    // Тонкая окантовка дорожки
-    ImVec4 borderCol(
-        0.28f + (accent.x - 0.28f) * st.progress,
-        0.32f + (accent.y - 0.32f) * st.progress,
-        0.40f + (accent.z - 0.40f) * st.progress,
-        (0.35f + 0.25f * st.hover) * alpha
-    );
-    dl->AddRect(bb.Min, bb.Max, ImColor(borderCol), r, 0, 1.0f);
-
-    // Тонкий световой блик на верхней кромке дорожки для объёма
-    dl->AddLine(
-        ImVec2(bb.Min.x + r * 0.6f, bb.Min.y + 1.0f),
-        ImVec2(bb.Max.x - r * 0.6f, bb.Min.y + 1.0f),
-        ImColor(1.0f, 1.0f, 1.0f, (0.18f + 0.10f * st.progress) * alpha),
-        1.0f
-    );
-
-    // Круглый бегунок (Knob)
-    float knobRadius = r - 2.8f;
-    float startX = bb.Min.x + r;
-    float endX = bb.Max.x - r;
-    float knobX = startX + (endX - startX) * st.progress;
-    float knobY = bb.Min.y + r;
-
-    // При зажатии бегунок слегка удлиняется (тактильный физический отклик)
-    float stretch = st.press * 2.8f;
-    float kLeft = knobX - knobRadius - (st.progress < 0.5f ? 0.0f : stretch);
-    float kRight = knobX + knobRadius + (st.progress >= 0.5f ? 0.0f : stretch);
-    ImVec2 kMin(kLeft, knobY - knobRadius);
-    ImVec2 kMax(kRight, knobY + knobRadius);
-
-    // Мягкая тень под бегунком
-    dl->AddRectFilled(
-        ImVec2(kMin.x, kMin.y + 1.2f),
-        ImVec2(kMax.x, kMax.y + 1.6f),
-        ImColor(0.0f, 0.0f, 0.0f, 0.38f * alpha),
-        knobRadius
-    );
-
-    // Белоснежный круглый бегунок
-    dl->AddRectFilled(kMin, kMax, ImColor(0.98f, 0.99f, 1.0f, 0.98f * alpha), knobRadius);
-    dl->AddRect(kMin, kMax, ImColor(1.0f, 1.0f, 1.0f, 0.85f * alpha), knobRadius, 0, 1.0f);
-
-    // Мягкий объёмный блик на верхней части бегунка
-    dl->AddLine(
-        ImVec2(kMin.x + 3.0f, kMin.y + 1.0f),
-        ImVec2(kMax.x - 3.0f, kMin.y + 1.0f),
-        ImColor(1.0f, 1.0f, 1.0f, 0.65f * alpha),
-        1.0f
-    );
+    // Opaque matte colors keep the thumb and track distinct in both themes.
+    const ImVec4 off = ToggleTrackColor(lightSurface, alpha);
+    const ImVec4 on = ImLerp(off, ImVec4(accent.x, accent.y, accent.z, alpha), 0.83f);
+    const ImVec4 track = ImLerp(ImLerp(off, on, st.progress),
+                                ImVec4(1.0f, 1.0f, 1.0f, alpha), st.hover * 0.055f);
+    const ImVec4 border = ImLerp(ImVec4(1, 1, 1, 0.14f * alpha),
+                                 ImVec4(0, 0, 0, 0.16f * alpha), lightSurface);
+    dl->AddRectFilled(bb.Min, bb.Max, ImColor(track), r);
+    dl->AddRect(bb.Min, bb.Max, ImColor(border), r);
+    const ImVec2 thumb(bb.Min.x + r + (w - h) * st.progress, bb.Min.y + r);
+    dl->AddCircleFilled(thumb, r - 3.5f - 0.65f * st.press,
+                        ImColor(kToggleThumbColor.x, kToggleThumbColor.y, kToggleThumbColor.z, alpha));
 
     return pressed;
 }
 
-static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f) {
+static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f, bool dockStyle = false) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -1904,7 +1986,9 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
     ImDrawList* dl = window->DrawList;
     ImVec2 c(std::floor((bb.Min.x + bb.Max.x) * 0.5f), std::floor((bb.Min.y + bb.Max.y) * 0.5f));
 
-    bool isCloseBtn = (icon == IconType::CloseWin);
+    const bool isCloseBtn = icon == IconType::CloseWin;
+    const bool isWindowControl = isCloseBtn || icon == IconType::Minimize ||
+                                 icon == IconType::Maximize || icon == IconType::Restore;
 
     // Микро-смещения для приятного тактильного отклика (аккуратные и сдержанные)
     if (icon == IconType::Prev) {
@@ -1929,6 +2013,8 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
     float bounce = std::sin(st.clickBounce * 3.14159265f) * 0.035f;
     float scale = 1.0f + st.hover * 0.045f - st.press * 0.06f + bounce;
     if (primary) scale *= 1.0f + st.hover * 0.02f;
+    if (isCloseBtn) scale = 1.0f - 0.08f * st.press;
+    if (dockStyle && size.y >= 32.0f) scale *= 1.10f;
 
     // Угол поворота иконки (только аккуратные наклоны, без бесконечной прокрутки)
     float iconAngle = 0.0f;
@@ -1942,17 +2028,14 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
         }
     } else if (icon == IconType::Settings) {
         iconAngle = Animation::smoothStep(g_settingsAnimProgress) * 3.14159265f + st.hover * 0.15f;
-    } else if (icon == IconType::CloseWin) {
-        iconAngle = st.hover * 0.785398f; // Аккуратный поворот на 45 градусов
     }
 
     // Мягкий аккуратный ореол за кнопкой
-    if (st.hover > 0.01f || activeState) {
+    if (!dockStyle && !isCloseBtn && (st.hover > 0.01f || activeState)) {
         float glowR = (size.y * 0.5f) * (1.0f + st.hover * 0.20f);
         ImVec4 gCol = activeState
             ? ImVec4(accent.x, accent.y, accent.z, 0.22f * alpha)
-            : (isCloseBtn ? ImVec4(0.92f, 0.20f, 0.25f, 0.20f * st.hover * alpha)
-                          : ImVec4(accent.x, accent.y, accent.z, 0.14f * st.hover * alpha));
+            : ImVec4(accent.x, accent.y, accent.z, 0.14f * st.hover * alpha);
         dl->AddCircleFilled(c, glowR, ImColor(gCol), 24);
     }
 
@@ -1961,20 +2044,33 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
     ImVec2 curMax(c.x + size.x * 0.5f * scale, c.y + size.y * 0.5f * scale);
 
     if (primary) {
-        const ImVec4 idle = ImLerp(ImVec4(0.95f, 0.96f, 0.98f, 0.95f * alpha),
-                                   ImVec4(0.77f, 0.77f, 0.77f, alpha), lightSurface);
-        const ImVec4 hover = ImLerp(ImVec4(1, 1, 1, alpha), ImVec4(0.84f, 0.84f, 0.84f, alpha), lightSurface);
-        const ImVec4 press = ImLerp(ImVec4(0.88f, 0.90f, 0.95f, alpha), ImVec4(0.69f, 0.69f, 0.69f, alpha), lightSurface);
+        const ImVec4 idle(0.95f, 0.96f, 0.98f, 0.95f * alpha);
+        const ImVec4 hover(1, 1, 1, alpha);
+        const ImVec4 press(0.88f, 0.90f, 0.95f, alpha);
         const ImVec4 bg = ImLerp(ImLerp(idle, hover, st.hover), press, st.press);
         dl->AddCircleFilled(c, size.y * 0.5f * scale, ImColor(bg), 32);
+    } else if (isWindowControl) {
+        const float opacity = (0.25f * st.hover + 0.12f * st.press) * alpha;
+        if (opacity > 0.005f) {
+            const ImVec4 pastel = ImLerp(ImVec4(0.78f, 0.81f, 0.88f, opacity),
+                                         ImVec4(accent.x, accent.y, accent.z, opacity), 0.40f);
+            dl->AddRectFilled(curMin, curMax, ImColor(pastel), size.y * 0.42f * scale);
+        }
+    } else if (dockStyle) {
+        const float hoverAlpha = st.hover * 0.045f + st.press * 0.035f;
+        const ImVec4 bg = activeState
+            ? ImVec4(accent.x, accent.y, accent.z, (0.13f + hoverAlpha) * alpha)
+            : ImLerp(ImVec4(1, 1, 1, hoverAlpha * alpha),
+                     ImVec4(0.10f, 0.13f, 0.18f, hoverAlpha * alpha), lightSurface);
+        const ImVec2 min(c.x - size.x * 0.5f + 2.0f, c.y - size.y * 0.5f + 2.0f);
+        const ImVec2 max(c.x + size.x * 0.5f - 2.0f, c.y + size.y * 0.5f - 2.0f);
+        dl->AddRectFilled(min, max, ImColor(bg), (size.y - 4.0f) * 0.5f);
     } else {
-        float bgAlpha = held ? 0.32f : (hovered ? 0.22f : (activeState ? 0.16f : 0.08f * st.hover));
-        ImVec4 bg = isCloseBtn && (hovered || held)
-            ? (held ? ImVec4(0.82f, 0.18f, 0.24f, 0.95f * alpha) : ImVec4(0.92f, 0.24f, 0.30f, 0.88f * alpha))
-            : (activeState ? ImVec4(accent.x, accent.y, accent.z, bgAlpha * alpha * 1.55f)
-                           : ImLerp(ImVec4(1.0f, 1.0f, 1.0f, bgAlpha * alpha),
-                                    ImVec4(0.10f, 0.13f, 0.18f, bgAlpha * alpha), lightSurface));
-        if (bgAlpha > 0.005f || isCloseBtn) {
+        const float bgAlpha = held ? 0.32f : (hovered ? 0.22f : (activeState ? 0.16f : 0.08f * st.hover));
+        const ImVec4 bg = activeState ? ImVec4(accent.x, accent.y, accent.z, bgAlpha * alpha * 1.55f)
+            : ImLerp(ImVec4(1, 1, 1, bgAlpha * alpha),
+                     ImVec4(0.10f, 0.13f, 0.18f, bgAlpha * alpha), lightSurface);
+        if (bgAlpha > 0.005f) {
             dl->AddRectFilled(curMin, curMax, ImColor(bg), size.y * 0.42f * scale);
         }
     }
@@ -1983,10 +2079,8 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
         ? ImColor(ImVec4(0.07f, 0.08f, 0.11f, alpha))
         : (activeState ? ImColor(ImLerp(ImVec4(accent.x, accent.y, accent.z, alpha),
                                         ImVec4(accent.x * 0.68f, accent.y * 0.68f, accent.z * 0.68f, alpha), lightSurface))
-                       : (isCloseBtn && (hovered || held)
-                           ? ImColor(ImVec4(1.0f, 1.0f, 1.0f, alpha))
-                           : ImColor(ImLerp(ImVec4(0.92f, 0.94f, 0.98f, (hovered ? 1.0f : 0.80f) * alpha),
-                                            ImVec4(0.12f, 0.15f, 0.21f, alpha), lightSurface))));
+                       : ImColor(ImLerp(ImVec4(0.92f, 0.94f, 0.98f, (0.80f + 0.20f * st.hover) * alpha),
+                                        ImVec4(0.12f, 0.15f, 0.21f, alpha), lightSurface)));
 
     auto xform = [&](const ImVec2& pt) -> ImVec2 {
         if (std::abs(iconAngle) < 0.001f && std::abs(scale - 1.0f) < 0.001f) {
@@ -2090,7 +2184,10 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
         }
         case IconType::Repeat: {
             // Элегантная закруглённая контурная петля
-            drawTransformedRectStroke(ImVec2(c.x - 6.5f, c.y - 4.5f), ImVec2(c.x + 6.5f, c.y + 4.5f), fg, 3.8f, 1.8f);
+            constexpr float halfW = 6.5f;
+            constexpr float halfH = 4.5f;
+            drawTransformedRectStroke(ImVec2(c.x - halfW, c.y - halfH),
+                                      ImVec2(c.x + halfW, c.y + halfH), fg, 3.8f, 1.8f);
 
             // Анимация стрелочек внутри кнопки при нажатии (лаконичный импульсный сдвиг по циклу)
             float shift = 0.0f;
@@ -2104,7 +2201,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
             // Стрелка сверху, указывающая направо (по часовой стрелке)
             float topX = c.x + 4.0f + shift;
-            float topY = c.y - 4.5f;
+            float topY = c.y - halfH;
             drawTriangle(dl,
                 xform(ImVec2(topX - 3.5f * arrowScale, topY - 3.0f * arrowScale)),
                 xform(ImVec2(topX + 1.2f * arrowScale, topY)),
@@ -2114,7 +2211,7 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
 
             // Стрелка снизу, указывающая налево
             float botX = c.x - 4.0f - shift;
-            float botY = c.y + 4.5f;
+            float botY = c.y + halfH;
             drawTriangle(dl,
                 xform(ImVec2(botX + 3.5f * arrowScale, botY - 3.0f * arrowScale)),
                 xform(ImVec2(botX - 1.2f * arrowScale, botY)),
@@ -2123,84 +2220,28 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             );
             break;
         }
-        case IconType::Volume: {
-            float mAnim = st.muteAnim;
-            float mPulse = (mAnim > 0.001f) ? std::sin((1.0f - mAnim) * 3.14159265f) : 0.0f;
-            float recoil = -mPulse * 1.2f;
-
-            // Корпус динамика (базовый прямоугольник + конус рупора)
-            drawTransformedRect(ImVec2(c.x - 6.5f + recoil, c.y - 2.5f), ImVec2(c.x - 3.2f + recoil, c.y + 2.5f), fg, 0.8f);
-            drawTriangle(dl,
-                xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
-                xform(ImVec2(c.x - 0.5f + recoil, c.y - 5.5f)),
-                xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
-                fg
-            );
-            drawTriangle(dl,
-                xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
-                xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
-                xform(ImVec2(c.x - 3.2f + recoil, c.y + 2.5f)),
-                fg
-            );
-
-            // Динамические звуковые волны (1, 2 или 3 дуги в зависимости от громкости)
-            float volVal = extraVal;
-            float rip = mPulse * 0.8f;
-
-            // 1-я волна: при громкости > 0%
-            if (volVal > 0.01f) {
-                dl->AddBezierQuadratic(
-                    xform(ImVec2(c.x + 1.8f + rip, c.y - 3.0f)),
-                    xform(ImVec2(c.x + 3.6f + rip, c.y)),
-                    xform(ImVec2(c.x + 1.8f + rip, c.y + 3.0f)),
-                    fg, 1.5f * scale
-                );
-            }
-            // 2-я волна: при громкости > 33%
-            if (volVal > 0.33f) {
-                dl->AddBezierQuadratic(
-                    xform(ImVec2(c.x + 3.8f + rip * 1.3f, c.y - 4.8f)),
-                    xform(ImVec2(c.x + 6.2f + rip * 1.3f, c.y)),
-                    xform(ImVec2(c.x + 3.8f + rip * 1.3f, c.y + 4.8f)),
-                    fg, 1.5f * scale
-                );
-            }
-            // 3-я волна: при высокой громкости > 66%
-            if (volVal > 0.66f) {
-                dl->AddBezierQuadratic(
-                    xform(ImVec2(c.x + 5.8f + rip * 1.6f, c.y - 6.5f)),
-                    xform(ImVec2(c.x + 8.8f + rip * 1.6f, c.y)),
-                    xform(ImVec2(c.x + 5.8f + rip * 1.6f, c.y + 6.5f)),
-                    fg, 1.5f * scale
-                );
-            }
-            break;
-        }
+        case IconType::Volume:
         case IconType::Mute: {
-            float mAnim = st.muteAnim;
-            float mPulse = (mAnim > 0.001f) ? std::sin((1.0f - mAnim) * 3.14159265f) : 0.0f;
-            float recoil = -mPulse * 1.2f;
+            const float pulse = std::sin(st.muteAnim * 3.14159265f);
+            auto point = [&](float x, float y) { return xform(ImVec2(c.x + x, c.y + y)); };
+            const float left = -7.3f - pulse * 0.6f;
+            dl->PathLineTo(point(left, -2.5f));
+            dl->PathLineTo(point(left + 3.0f, -2.5f));
+            dl->PathLineTo(point(left + 6.0f, -5.7f));
+            dl->PathLineTo(point(left + 6.0f, 5.7f));
+            dl->PathLineTo(point(left + 3.0f, 2.5f));
+            dl->PathLineTo(point(left, 2.5f));
+            dl->PathStroke(fg, ImDrawFlags_Closed, 1.6f * scale);
 
-            // Корпус динамика
-            drawTransformedRect(ImVec2(c.x - 6.5f + recoil, c.y - 2.5f), ImVec2(c.x - 3.2f + recoil, c.y + 2.5f), fg, 0.8f);
-            drawTriangle(dl,
-                xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
-                xform(ImVec2(c.x - 0.5f + recoil, c.y - 5.5f)),
-                xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
-                fg
-            );
-            drawTriangle(dl,
-                xform(ImVec2(c.x - 3.2f + recoil, c.y - 2.5f)),
-                xform(ImVec2(c.x - 0.5f + recoil, c.y + 5.5f)),
-                xform(ImVec2(c.x - 3.2f + recoil, c.y + 2.5f)),
-                fg
-            );
-
-            // Чёткий аккуратный крестик (mute 'x')
-            float xSz = 2.4f * (1.0f + mPulse * 0.25f);
-            float xMid = c.x + 4.2f;
-            dl->AddLine(xform(ImVec2(xMid - xSz, c.y - xSz)), xform(ImVec2(xMid + xSz, c.y + xSz)), fg, 1.7f * scale);
-            dl->AddLine(xform(ImVec2(xMid + xSz, c.y - xSz)), xform(ImVec2(xMid - xSz, c.y + xSz)), fg, 1.7f * scale);
+            if (icon == IconType::Mute) {
+                dl->AddLine(point(2.4f, -2.3f), point(7.0f, 2.3f), fg, 1.6f * scale);
+                dl->AddLine(point(7.0f, -2.3f), point(2.4f, 2.3f), fg, 1.6f * scale);
+            } else {
+                if (extraVal > 0.01f)
+                    dl->AddBezierQuadratic(point(1.7f, -2.8f), point(4.0f, 0), point(1.7f, 2.8f), fg, 1.6f * scale);
+                if (extraVal > 0.40f)
+                    dl->AddBezierQuadratic(point(4.5f, -5.4f), point(9.0f, 0), point(4.5f, 5.4f), fg, 1.6f * scale);
+            }
             break;
         }
         case IconType::Dice: {
@@ -2276,6 +2317,20 @@ static bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activ
             drawTransformedRectStroke(ImVec2(c.x - 5.5f, c.y - 3.0f), ImVec2(c.x + 3.0f, c.y + 5.5f), fg, 1.2f, 1.5f);
             break;
         }
+        case IconType::Refresh: {
+            constexpr float radius = 5.2f;
+            for (int step = 0; step <= 16; ++step) {
+                const float angle = 1.04f + static_cast<float>(step) * (5.24f / 16.0f);
+                dl->PathLineTo(xform(ImVec2(c.x + radius * std::cos(angle),
+                                           c.y + radius * std::sin(angle))));
+            }
+            dl->PathStroke(fg, 0, 1.6f * scale);
+            dl->PathLineTo(xform(ImVec2(c.x + 5.2f, c.y - 4.2f)));
+            dl->PathLineTo(xform(ImVec2(c.x + 5.2f, c.y)));
+            dl->PathLineTo(xform(ImVec2(c.x + 0.8f, c.y)));
+            dl->PathStroke(fg, 0, 1.6f * scale);
+            break;
+        }
         case IconType::CloseWin: {
             dl->AddLine(xform(ImVec2(c.x - 5.0f, c.y - 5.0f)), xform(ImVec2(c.x + 5.0f, c.y + 5.0f)), fg, 1.8f * scale);
             dl->AddLine(xform(ImVec2(c.x + 5.0f, c.y - 5.0f)), xform(ImVec2(c.x - 5.0f, c.y + 5.0f)), fg, 1.8f * scale);
@@ -2292,7 +2347,9 @@ static int findTrackByYmId(const std::string& ymId) {
 }
 
 
-static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenticated, const std::string& userName, float alpha) {
+static const ImVec4 kLightSearchSurface(0.12f, 0.15f, 0.20f, 0.08f);
+
+static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenticated, const std::string& userName, float alpha, float lightSurface) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -2309,10 +2366,13 @@ static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenti
     ImVec2 c((bb.Min.x + bb.Max.x) * 0.5f, (bb.Min.y + bb.Max.y) * 0.5f);
 
     float bgAlpha = held ? 0.32f : (hovered ? 0.22f : 0.12f);
-    ImVec4 bgCol = ImVec4(1.0f, 1.0f, 1.0f, bgAlpha * alpha);
+    ImVec4 lightBg = kLightSearchSurface;
+    lightBg.w = (lightBg.w + (held ? 0.12f : hovered ? 0.06f : 0.0f)) * alpha;
+    const ImVec4 bgCol = ImLerp(ImVec4(1, 1, 1, bgAlpha * alpha), lightBg, lightSurface);
     ImVec4 borderCol = hovered ? ImVec4(1.0f, 1.0f, 1.0f, 0.32f * alpha)
                                : ImVec4(1.0f, 1.0f, 1.0f, 0.14f * alpha);
 
+    borderCol.w *= 1.0f - lightSurface;
     float rounding = size.y * 0.44f;
     dl->AddRectFilled(bb.Min, bb.Max, ImColor(bgCol), rounding);
     dl->AddRect(bb.Min, bb.Max, ImColor(borderCol), rounding, 0, 1.0f);
@@ -2324,10 +2384,11 @@ static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenti
     dl->AddCircleFilled(iconCenter, iconRadius, ImColor(ymRed), 24);
 
     // Буква "Я" внутри круга
-    if (g_fontMainBold) {
+    if (g_fontUiBadge) {
         const char* letter = "Я";
-        ImVec2 textSz = g_fontMainBold->CalcTextSizeA(12.5f, FLT_MAX, -1.0f, letter);
-        dl->AddText(g_fontMainBold, 12.5f,
+        const float fontSize = g_fontUiBadge->FontSize;
+        ImVec2 textSz = g_fontUiBadge->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, letter);
+        dl->AddText(g_fontUiBadge, fontSize,
                     ImVec2(iconCenter.x - textSz.x * 0.5f, iconCenter.y - textSz.y * 0.5f - 0.5f),
                     ImColor(1.0f, 1.0f, 1.0f, 1.0f * alpha), letter);
     }
@@ -2373,10 +2434,84 @@ static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenti
     return pressed;
 }
 
+static void DrawPanelDepth(ImVec2 min, ImVec2 max, float rounding, float light, float opacity,
+                           bool joinedAtTop = false) {
+    if (opacity <= 0.01f || max.x - min.x < 12.0f || max.y - min.y < 12.0f) return;
+
+    const ImDrawFlags corners = joinedAtTop ? ImDrawFlags_RoundCornersBottom : ImDrawFlags_RoundCornersAll;
+    ImDrawList* background = ImGui::GetBackgroundDrawList();
+    if (joinedAtTop) {
+        background->PushClipRect(ImVec2(min.x - 12.0f, min.y + 1.0f),
+                                 ImVec2(max.x + 12.0f, max.y + 16.0f), true);
+    }
+    // Adjacent soft strokes keep the panel interior transparent and batch with other UI geometry.
+    for (int band = 0; band < 4; ++band) {
+        const float spread = 1.8f + 2.2f * band;
+        const float falloff = 1.0f - 0.23f * band;
+        const float alpha = ImLerp(0.135f, 0.10f, light) * falloff * falloff * opacity;
+        background->AddRect(ImVec2(min.x - spread, min.y - spread * 0.5f),
+                            ImVec2(max.x + spread, max.y + spread * 1.5f),
+                            ImColor(0.018f, 0.023f, 0.037f, alpha),
+                            rounding + spread, corners, 2.6f);
+    }
+    if (joinedAtTop) background->PopClipRect();
+
+    ImDrawList* panel = ImGui::GetWindowDrawList();
+    panel->PushClipRect(ImVec2(min.x, min.y + (joinedAtTop ? 4.0f : 0.0f)), max, false);
+    panel->AddRect(ImVec2(min.x + 2.0f, min.y + 1.0f),
+                   ImVec2(max.x - 2.0f, max.y - 3.0f),
+                   ImColor(1.0f, 1.0f, 1.0f, ImLerp(0.045f, 0.135f, light) * opacity),
+                   rounding - 2.0f, corners);
+    for (int band = 0; band < 3; ++band) {
+        const float inset = 1.6f + 1.25f * band;
+        const float alpha = ImLerp(0.075f, 0.065f, light) * (1.0f - 0.28f * band) * opacity;
+        panel->AddRect(ImVec2(min.x + inset, min.y + inset + 1.6f),
+                       ImVec2(max.x - inset, max.y - inset),
+                       ImColor(0.024f, 0.03f, 0.048f, alpha),
+                       rounding - inset, corners, 1.5f);
+    }
+    panel->PopClipRect();
+}
+
+static void DrawMatteFinish(ImDrawList& draw, ImVec2 min, ImVec2 max, float rounding, float light,
+                            float opacity, ImDrawFlags corners = ImDrawFlags_RoundCornersAll,
+                            bool fadeIn = false) {
+    const float height = max.y - min.y;
+    if (height < 1.0f || opacity <= 0.01f) return;
+
+    const ImVec4 top = ImLerp(ImVec4(0.32f, 0.35f, 0.42f, 0.13f), ImVec4(1.0f, 0.99f, 0.97f, 0.20f), light);
+    const ImVec4 bottom = ImLerp(ImVec4(0.026f, 0.032f, 0.048f, 0.15f), ImVec4(0.39f, 0.43f, 0.50f, 0.085f), light);
+    const int first = draw.VtxBuffer.Size;
+    draw.AddRectFilled(min, max, IM_COL32_WHITE, rounding, corners);
+    for (int i = first; i < draw.VtxBuffer.Size; ++i) {
+        ImDrawVert& vertex = draw.VtxBuffer[i];
+        const float t = std::clamp((vertex.pos.y - min.y) / height, 0.0f, 1.0f);
+        ImVec4 color = ImLerp(top, bottom, t);
+        const float coverage = static_cast<float>(vertex.col >> IM_COL32_A_SHIFT) / 255.0f;
+        color.w *= coverage * opacity * (fadeIn ? t : 1.0f);
+        vertex.col = ImGui::ColorConvertFloat4ToU32(color);
+    }
+}
+
+static void DrawWindowMaterial(float light, float opacity = 1.0f) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const ImRect bounds = window->Rect();
+    ImDrawList& draw = *window->DrawList;
+    // Keep ImGui's scrollbar above the finish when the window needs to scroll.
+    const ImVec2 materialClip(bounds.Max.x - window->ScrollbarSizes.x, bounds.Max.y - window->ScrollbarSizes.y);
+    draw.PushClipRect(bounds.Min, materialClip, false);
+    DrawMatteFinish(draw, bounds.Min, bounds.Max, window->WindowRounding, light, opacity);
+    draw.PopClipRect();
+    DrawPanelDepth(bounds.Min, bounds.Max, window->WindowRounding, light, opacity);
+}
+
+static constexpr float kSearchSegmentWidth = 82.0f;
+static constexpr float kSearchToggleWidth = kSearchSegmentWidth * 3.0f;
+
 static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, float itemH, float lightSurface) {
     bool changed = false;
-    const float halfW = 72.0f;
-    const float totalW = halfW * 2.0f; // 144.0f
+    const float segmentWidth = kSearchSegmentWidth;
+    const float totalW = kSearchToggleWidth;
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
@@ -2389,85 +2524,59 @@ static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, f
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
-    float mouseRelX = ImGui::GetIO().MousePos.x - p.x;
-    bool hoverLeft = hovered && (mouseRelX < halfW);
-    bool hoverRight = hovered && (mouseRelX >= halfW);
-
     if (clicked) {
-        if (mouseRelX < halfW) {
-            if (source != SearchSource::Local) {
-                source = SearchSource::Local;
-                changed = true;
-            }
-        } else {
-            if (source != SearchSource::Yandex) {
-                source = SearchSource::Yandex;
-                changed = true;
-            }
-        }
+        const float localX = ImGui::GetIO().MousePos.x - p.x;
+        const int index = std::clamp(static_cast<int>(localX / segmentWidth), 0, 2);
+        const auto next = static_cast<SearchSource>(index);
+        changed = source != next;
+        source = next;
     }
 
     static float s_toggleAnim = 0.0f;
-    float targetAnim = (source == SearchSource::Yandex) ? 1.0f : 0.0f;
+    const float targetAnim = static_cast<float>(source);
     s_toggleAnim = Animation::follow(s_toggleAnim, targetAnim, g_controlAnimation.toggleWeight);
 
-    float rounding = itemH * 0.44f;
-    ImVec2 pMax(p.x + totalW, p.y + itemH);
+    const float rounding = itemH * 0.5f;
+    const ImVec2 pMax(p.x + totalW, p.y + itemH);
+    const ImVec4 border = ImLerp(ImVec4(1, 1, 1, 0.14f),
+                                 ImVec4(0, 0, 0, 0.16f), lightSurface);
+    dl->AddRectFilled(p, pMax, ImColor(ImLerp(ToggleTrackColor(0.0f), kLightSearchSurface, lightSurface)), rounding);
+    const float thumbX = p.x + s_toggleAnim * segmentWidth;
+    const ImVec4 thumbColor = ImLerp(ImLerp(ToggleTrackColor(0.0f), accent, 0.32f),
+                                     ImVec4(accent.x, accent.y, accent.z, 0.24f), lightSurface);
+    dl->AddRectFilled(ImVec2(thumbX, p.y), ImVec2(thumbX + segmentWidth, pMax.y), ImColor(thumbColor), rounding);
+    dl->AddRect(p, pMax, ImColor(border), rounding);
 
-    // Фоновая подложка капсулы переключателя
-    dl->AddRectFilled(p, pMax, ImColor(ImLerp(ImVec4(0.06f, 0.07f, 0.10f, 0.90f),
-                                            ImVec4(0.98f, 0.985f, 0.99f, 0.76f), lightSurface)), rounding);
-    dl->AddRect(p, pMax, ImColor(ImLerp(ImVec4(1, 1, 1, 0.12f),
-                                      ImVec4(0.18f, 0.21f, 0.26f, 0.23f), lightSurface)), rounding, 0, 1.0f);
-
-    // Скользящая акцентная плашка переключателя
-    const float pad = 2.0f;
-    const float pillW = halfW - pad * 2.0f;
-    const float pillH = itemH - pad * 2.0f;
-    float pillX = p.x + pad + s_toggleAnim * halfW;
-    float pillY = p.y + pad;
-    ImVec2 pillMin(pillX, pillY);
-    ImVec2 pillMax(pillX + pillW, pillY + pillH);
-    float pillRounding = pillH * 0.44f;
-
-    ImU32 pillBgCol = ImColor(accent.x, accent.y, accent.z, 0.38f);
-    ImU32 pillBorderCol = ImColor(accent.x, accent.y, accent.z, 0.65f);
-    dl->AddRectFilled(pillMin, pillMax, pillBgCol, pillRounding);
-    dl->AddRect(pillMin, pillMax, pillBorderCol, pillRounding, 0, 1.0f);
-
-    // Мягкий блик на верхней кромке плашки для объёма
-    dl->AddLine(ImVec2(pillMin.x + pillRounding * 0.6f, pillMin.y + 1.0f),
-                ImVec2(pillMax.x - pillRounding * 0.6f, pillMin.y + 1.0f),
-                ImColor(1.0f, 1.0f, 1.0f, 0.25f), 1.0f);
-
-    // Рендер надписей строго математически по центрам обеих половинок
-    ImFont* font = (g_boldInterfaceFont && g_fontMainBold) ? g_fontMainBold : (g_fontMain ? g_fontMain : ImGui::GetFont());
-    const char* label1 = "Локально";
-    const char* label2 = "Яндекс";
-    ImVec2 sz1 = font->CalcTextSizeA(14.0f, FLT_MAX, -1.0f, label1);
-    ImVec2 sz2 = font->CalcTextSizeA(14.0f, FLT_MAX, -1.0f, label2);
-
-    ImVec2 c1(p.x + halfW * 0.5f, p.y + itemH * 0.5f);
-    ImVec2 c2(p.x + halfW + halfW * 0.5f, p.y + itemH * 0.5f);
-
-    ImVec2 tPos1(std::round(c1.x - sz1.x * 0.5f), std::round(c1.y - sz1.y * 0.5f - 0.5f));
-    ImVec2 tPos2(std::round(c2.x - sz2.x * 0.5f), std::round(c2.y - sz2.y * 0.5f - 0.5f));
-
-    float activeRatio1 = 1.0f - s_toggleAnim;
-    float activeRatio2 = s_toggleAnim;
-
-    const ImVec4 activeCol = ImLerp(ImVec4(1, 1, 1, 1), ImVec4(0.10f, 0.12f, 0.17f, 1), lightSurface);
-    const ImVec4 inactiveInk(0.27f, 0.30f, 0.36f, 1);
-    ImVec4 mutedCol(0.60f, 0.65f, 0.75f, 0.85f);
-    if (hoverLeft && source != SearchSource::Local) mutedCol = ImVec4(0.80f, 0.85f, 0.95f, 0.95f);
-    const ImVec4 col1 = ImLerp(ImLerp(mutedCol, inactiveInk, lightSurface), activeCol, activeRatio1);
-
-    ImVec4 mutedCol2(0.60f, 0.65f, 0.75f, 0.85f);
-    if (hoverRight && source != SearchSource::Yandex) mutedCol2 = ImVec4(0.80f, 0.85f, 0.95f, 0.95f);
-    const ImVec4 col2 = ImLerp(ImLerp(mutedCol2, inactiveInk, lightSurface), activeCol, activeRatio2);
-
-    dl->AddText(font, 14.0f, tPos1, ImColor(col1), label1);
-    dl->AddText(font, 14.0f, tPos2, ImColor(col2), label2);
+    ImFont* font = g_boldInterfaceFont ? g_fontLibraryToggleBold : g_fontLibraryToggle;
+    if (!font) font = ImGui::GetFont();
+    const float fontSize = font->FontSize;
+    // Share one baseline so descenders do not shift an entire label.
+    const ImFontGlyph* cap = font->FindGlyphNoFallback(0x041B); // Л
+    const float capCenter = cap ? (cap->Y0 + cap->Y1) * 0.5f : fontSize * 0.5f;
+    const float textY = std::round(p.y + itemH * 0.5f - capCenter);
+    const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+    const auto drawLabel = [&](const char* label, float centerX) {
+        float inkLeft = FLT_MAX;
+        float inkRight = -FLT_MAX;
+        float advance = 0.0f;
+        for (const char* ch = label; *ch;) {
+            unsigned int codepoint = 0;
+            ch += ImTextCharFromUtf8(&codepoint, ch, nullptr);
+            const ImFontGlyph* glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
+            if (!glyph) continue;
+            if (glyph->Visible) {
+                inkLeft = std::min(inkLeft, advance + glyph->X0);
+                inkRight = std::max(inkRight, advance + glyph->X1);
+            }
+            advance += glyph->AdvanceX;
+        }
+        const float inkCenterX = (inkLeft <= inkRight ? inkLeft + inkRight : advance) * 0.5f;
+        const ImVec2 pos(std::round(centerX - inkCenterX), textY);
+        dl->AddText(font, fontSize, pos, ink, label);
+    };
+    drawLabel("Локально", p.x + segmentWidth * 0.5f);
+    drawLabel("Яндекс", p.x + segmentWidth * 1.5f);
+    drawLabel("SoundCloud", p.x + segmentWidth * 2.5f);
 
     return changed;
 }
@@ -2545,6 +2654,23 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
 
         std::snprintf(value, sizeof(value), "%.1f MB", g_telemetryRamMb);
         row("RAM", neutral, value);
+        const auto& submitted = g_renderProfiler.lastCounters();
+        std::snprintf(value, sizeof(value), "%u draws / %u tris", submitted.draws, submitted.triangles);
+        row("Submitted", neutral, value);
+        std::snprintf(value, sizeof(value), "%u binds / %u blits", submitted.textureBinds, submitted.blits);
+        row("GL transfers", neutral, value);
+        std::snprintf(value, sizeof(value), "%.1f MiB (est.)", g_graphicsCacheMiB);
+        row("Render cache", neutral, value);
+        row("Editor FBO", neutral, submitted.backdropCached ? "hit" : "-");
+        if (g_renderProfiler.hasGpuSample()) {
+            constexpr const char* labels[] = {"Background", "Shadows", "Cases", "Reflections", "Badges",
+                                              "Animated", "Resolve / AA", "Interface", "Editor blur"};
+            const auto& timings = g_renderProfiler.gpuMs();
+            for (size_t i = 0; i < timings.size(); ++i) {
+                std::snprintf(value, sizeof(value), "%.3f ms", timings[i]);
+                row(labels[i], neutral, timings[i] > 0.0f ? value : "-");
+            }
+        }
 
         const char* label = "";
         switch (frameRate) {
@@ -2569,8 +2695,6 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
 // в текстуру, несколько раз уменьшаем и возвращаем обратно с GL_LINEAR.
 // Такой подход не требует отдельного шейдера и хорошо смотрится на тёмной теме.
 struct ScreenBlur {
-    GLuint captureFBO = 0;
-    GLuint captureTex = 0;
     GLuint smallFBO[3] = {0, 0, 0};
     GLuint smallTex[3] = {0, 0, 0};
     int w = 0;
@@ -2580,16 +2704,21 @@ struct ScreenBlur {
     bool reusable = false;
     int activeTrack = -1;
     bool playing = false;
+    AAMode antialiasing = AAMode::MSAA;
+    bool reflections = true;
+    uint64_t coverRevision = 0;
+    uint64_t badgeRevision = 0;
+
+    size_t bytes() const {
+        return 4 * (static_cast<size_t>(sw[0]) * sh[0] + static_cast<size_t>(sw[1]) * sh[1] +
+                    static_cast<size_t>(sw[2]) * sh[2]);
+    }
 
     void destroy() {
-        if (captureFBO) glDeleteFramebuffers(1, &captureFBO);
-        if (captureTex) glDeleteTextures(1, &captureTex);
         for (int i = 0; i < 3; ++i) {
             if (smallFBO[i]) glDeleteFramebuffers(1, &smallFBO[i]);
             if (smallTex[i]) glDeleteTextures(1, &smallTex[i]);
         }
-        captureFBO = 0;
-        captureTex = 0;
         for (int i = 0; i < 3; ++i) {
             smallFBO[i] = 0;
             smallTex[i] = 0;
@@ -2620,14 +2749,10 @@ struct ScreenBlur {
 
     bool ensure(int width, int height) {
         if (width <= 0 || height <= 0) return false;
-        if (w == width && h == height && captureFBO != 0) return true;
+        if (w == width && h == height && smallFBO[0] != 0) return true;
         destroy();
         w = width;
         h = height;
-        if (!makeTarget(&captureTex, &captureFBO, w, h)) {
-            destroy();
-            return false;
-        }
         const int divisors[3] = {4, 8, 16};
         for (int i = 0; i < 3; ++i) {
             sw[i] = (std::max)(1, w / divisors[i]);
@@ -2655,13 +2780,8 @@ struct ScreenBlur {
 
     void capture() {
         disableBlitClipping();
-        // Захватываем уже готовый фон: 3D-сцену + весь UI без редактора.
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, captureFBO);
-        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
-        // Вниз: full -> 1/4 -> 1/8 -> 1/16.
-        blit(captureFBO, w, h, smallFBO[0], sw[0], sh[0]);
+        // The default back buffer has zero samples. Downsample it directly.
+        blit(0, w, h, smallFBO[0], sw[0], sh[0]);
         blit(smallFBO[0], sw[0], sh[0], smallFBO[1], sw[1], sh[1]);
         blit(smallFBO[1], sw[1], sh[1], smallFBO[2], sw[2], sh[2]);
 
@@ -2680,35 +2800,41 @@ struct ScreenBlur {
 
 static ScreenBlur g_screenBlur;
 
-// Пункт меню с аккуратным скруглённым ховером.
-// ImGui::Selectable рисует прямоугольную подсветку, поэтому её мы гасим
-// и рисуем свою — мягкую, с закруглением и акцентной рамкой.
-static bool RoundedMenuItem(const char* label, const glm::vec3& accent) {
-    const ImVec2 itemPos = ImGui::GetCursorScreenPos();
-    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    const bool pressed = ImGui::Selectable(label, false, ImGuiSelectableFlags_None);
+static constexpr float kContextRowPadX = 8.0f;
+static constexpr float kContextRowPadY = 4.0f;
+static constexpr float kContextMenuPadding = 7.0f;
+static constexpr float kContextRowGap = 2.0f;
+
+static bool RoundedMenuItem(const char* label, const glm::vec3& accent, const bool* check = nullptr) {
+    const ImVec2 textSize = ImGui::CalcTextSize(label);
+    const ImVec2 rowSize(std::max(ImGui::GetContentRegionAvail().x, textSize.x + kContextRowPadX * 2.0f + (check ? 20.0f : 0.0f)),
+                         textSize.y + kContextRowPadY * 2.0f);
+    const ImVec4 clear(0, 0, 0, 0);
+    ImGui::PushStyleColor(ImGuiCol_Header, clear);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, clear);
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, clear);
+    ImGui::PushStyleColor(ImGuiCol_Text, clear);
+    const bool pressed = ImGui::Selectable(label, false, ImGuiSelectableFlags_NoPadWithHalfSpacing, rowSize);
     ImGui::PopStyleColor(4);
 
-    const ImVec2 itemMin = ImGui::GetItemRectMin();
-    const ImVec2 itemMax = ImGui::GetItemRectMax();
-    const bool hovered = ImGui::IsItemHovered();
-    const bool active = ImGui::IsItemActive();
+    const ImVec2 min = ImGui::GetItemRectMin();
+    const ImVec2 max = ImGui::GetItemRectMax();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float rounding = 7.0f;
-    if (hovered || active) {
-        dl->AddRectFilled(itemMin, itemMax,
-                          ImColor(accent.r, accent.g, accent.b, active ? 0.38f : 0.20f), rounding);
-        dl->AddRect(itemMin, itemMax,
-                    ImColor(accent.r, accent.g, accent.b, active ? 0.52f : 0.26f),
-                    rounding, 0, 1.0f);
+    const bool active = ImGui::IsItemActive();
+    if (active || ImGui::IsItemHovered()) {
+        dl->AddRectFilled(min, max, ImColor(accent.r, accent.g, accent.b, active ? 0.28f : 0.17f), 7.0f);
     }
-
-    const ImVec2 textSize = ImGui::CalcTextSize(label);
-    dl->AddText(ImVec2(itemPos.x, itemPos.y + (itemMax.y - itemMin.y - textSize.y) * 0.5f),
-                ImGui::GetColorU32(ImGuiCol_Text), label);
+    const ImVec2 textPos(std::round(min.x + kContextRowPadX), std::round((min.y + max.y - textSize.y) * 0.5f));
+    const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+    dl->AddText(textPos, ink, label);
+    if (check && *check) {
+        const float x = max.x - kContextRowPadX - 10.0f;
+        const float y = (min.y + max.y) * 0.5f;
+        dl->PathLineTo(ImVec2(x, y));
+        dl->PathLineTo(ImVec2(x + 3.0f, y + 3.0f));
+        dl->PathLineTo(ImVec2(x + 9.0f, y - 3.0f));
+        dl->PathStroke(ink, 0, 1.6f);
+    }
     return pressed;
 }
 
@@ -2809,46 +2935,85 @@ int main() {
         const char* bPath = fs::exists(fontBoldPath) ? fontBoldPath : fontPath;
         const char* sbPath = fs::exists(fontSemiboldPath) ? fontSemiboldPath : bPath;
 
+        // Единый растеризатор для всех шрифтов интерфейса: обычный hinting и
+        // нативная растеризация 1:1. RasterizerDensity > 1 рассчитан на
+        // соответствующее увеличение framebuffer scale; при 1:1 он даёт
+        // дробные координаты глифов и срезает их верхние пиксели.
+        ImFontConfig uiFontConfig;
+        uiFontConfig.FontBuilderFlags = 0;
+        uiFontConfig.RasterizerDensity = 1.0f;
+
+        // Segoe UI не содержит музыкальные ноты (U+266A). Подмешиваем
+        // Segoe UI Symbol, иначе ImGui рисует вместо них знак вопроса.
+        const char* symbolFontPath = "C:\\Windows\\Fonts\\seguisym.ttf";
+        const bool hasSymbolFont = fs::exists(symbolFontPath);
+        static const ImWchar musicRanges[] = {0x2660, 0x266F, 0};
+        const auto addFont = [&](const char* path, float size, const ImWchar* ranges) -> ImFont* {
+            ImFont* font = io.Fonts->AddFontFromFileTTF(path, size, &uiFontConfig, ranges);
+            if (font && hasSymbolFont) {
+                ImFontConfig mergeConfig = uiFontConfig;
+                mergeConfig.MergeMode = true;
+                io.Fonts->AddFontFromFileTTF(symbolFontPath, size, &mergeConfig, musicRanges);
+            }
+            return font;
+        };
+
+        g_fontLibraryToggle = addFont(sbPath, 15.0f, glyphRanges.Data);
+        g_fontLibraryToggleBold = addFont(bPath, 15.0f, glyphRanges.Data);
+        g_fontUiSmallBold = addFont(bPath, 14.0f, glyphRanges.Data);
+        g_fontUiBadge = addFont(bPath, 13.0f, glyphRanges.Data);
+
         // Базовые шрифты (оконный режим ~800p)
-        g_fontMain = io.Fonts->AddFontFromFileTTF(fontPath, 16.0f, nullptr, glyphRanges.Data);
-        g_fontMainBold = io.Fonts->AddFontFromFileTTF(bPath, 16.0f, nullptr, glyphRanges.Data);
-        g_fontTitleBold = io.Fonts->AddFontFromFileTTF(bPath, 23.0f, nullptr, glyphRanges.Data);
-        g_fontArtistMedium = io.Fonts->AddFontFromFileTTF(sbPath, 17.0f, nullptr, glyphRanges.Data);
-        g_fontLyricsRegular = io.Fonts->AddFontFromFileTTF(fontPath, 24.0f, nullptr, glyphRanges.Data);
-        g_fontKaraokeBold = io.Fonts->AddFontFromFileTTF(bPath, 30.0f, nullptr, glyphRanges.Data);
+        g_fontMain = addFont(sbPath, 16.0f, glyphRanges.Data);
+        g_fontMainBold = addFont(bPath, 16.0f, glyphRanges.Data);
+        g_fontTitleBold = addFont(bPath, 23.0f, glyphRanges.Data);
+        g_fontArtistMedium = addFont(sbPath, 17.0f, glyphRanges.Data);
+        g_fontLyricsRegular = addFont(sbPath, 24.0f, glyphRanges.Data);
+        g_fontLyricsRegularBold = addFont(bPath, 24.0f, glyphRanges.Data);
 
         // Средние шрифты (1080p Fullscreen)
-        g_fontMainMed = io.Fonts->AddFontFromFileTTF(fontPath, 19.0f, nullptr, glyphRanges.Data);
-        g_fontTitleMed = io.Fonts->AddFontFromFileTTF(bPath, 28.0f, nullptr, glyphRanges.Data);
-        g_fontArtistMed = io.Fonts->AddFontFromFileTTF(sbPath, 20.0f, nullptr, glyphRanges.Data);
-        g_fontLyricsMed = io.Fonts->AddFontFromFileTTF(fontPath, 29.0f, nullptr, glyphRanges.Data);
-        g_fontKaraokeMed = io.Fonts->AddFontFromFileTTF(bPath, 37.0f, nullptr, glyphRanges.Data);
+        g_fontMainMed = addFont(sbPath, 19.0f, glyphRanges.Data);
+        g_fontTitleMed = addFont(bPath, 28.0f, glyphRanges.Data);
+        g_fontArtistMed = addFont(sbPath, 20.0f, glyphRanges.Data);
+        g_fontLyricsMed = addFont(sbPath, 29.0f, glyphRanges.Data);
+        g_fontLyricsMedBold = addFont(bPath, 29.0f, glyphRanges.Data);
 
         // Крупные шрифты (1440p / 2560x1440 и 4K Fullscreen)
-        g_fontMainLarge = io.Fonts->AddFontFromFileTTF(fontPath, 22.0f, nullptr, glyphRanges.Data);
-        g_fontTitleLarge = io.Fonts->AddFontFromFileTTF(bPath, 34.0f, nullptr, glyphRanges.Data);
-        g_fontArtistLarge = io.Fonts->AddFontFromFileTTF(sbPath, 24.0f, nullptr, glyphRanges.Data);
-        g_fontLyricsLarge = io.Fonts->AddFontFromFileTTF(fontPath, 35.0f, nullptr, glyphRanges.Data);
-        g_fontKaraokeLarge = io.Fonts->AddFontFromFileTTF(bPath, 45.0f, nullptr, glyphRanges.Data);
+        g_fontMainLarge = addFont(sbPath, 22.0f, glyphRanges.Data);
+        g_fontTitleLarge = addFont(bPath, 34.0f, glyphRanges.Data);
+        g_fontArtistLarge = addFont(sbPath, 24.0f, glyphRanges.Data);
+        g_fontLyricsLarge = addFont(sbPath, 35.0f, glyphRanges.Data);
+        g_fontLyricsLargeBold = addFont(bPath, 35.0f, glyphRanges.Data);
     } else {
         g_fontMain = io.Fonts->AddFontDefault();
         g_fontMainBold = g_fontMain;
+        g_fontLibraryToggle = g_fontMain;
+        g_fontLibraryToggleBold = g_fontMain;
+        g_fontUiSmallBold = g_fontMain;
+        g_fontUiBadge = g_fontMain;
         g_fontTitleBold = g_fontMain;
         g_fontArtistMedium = g_fontMain;
         g_fontLyricsRegular = g_fontMain;
-        g_fontKaraokeBold = g_fontMain;
+        g_fontLyricsRegularBold = g_fontMainBold;
 
         g_fontMainMed = g_fontMain;
         g_fontTitleMed = g_fontMain;
         g_fontArtistMed = g_fontMain;
         g_fontLyricsMed = g_fontMain;
-        g_fontKaraokeMed = g_fontMain;
+        g_fontLyricsMedBold = g_fontMainBold;
 
         g_fontMainLarge = g_fontMain;
         g_fontTitleLarge = g_fontMain;
         g_fontArtistLarge = g_fontMain;
         g_fontLyricsLarge = g_fontMain;
-        g_fontKaraokeLarge = g_fontMain;
+        g_fontLyricsLargeBold = g_fontMainBold;
+    }
+
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 330");
+    if (ImGui_ImplOpenGL3_CreateDeviceObjects()) {
+        // The GL texture keeps the bitmap. Keep font sources for a possible rebuild.
+        io.Fonts->ClearTexData();
     }
 
     ImGuiStyle& style = ImGui::GetStyle();
@@ -2861,13 +3026,6 @@ int main() {
     style.FrameBorderSize = 0.0f;
     style.ItemSpacing = ImVec2(8, 6);
     style.WindowPadding = ImVec2(0, 0);
-
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
-    ImGui_ImplOpenGL3_Init("#version 330");
-    if (ImGui_ImplOpenGL3_CreateDeviceObjects()) {
-        // The GL texture keeps the bitmap. Keep font sources for a possible rebuild.
-        io.Fonts->ClearTexData();
-    }
 
     io.GetClipboardTextFn = AppGetClipboardText;
     io.SetClipboardTextFn = AppSetClipboardText;
@@ -2924,11 +3082,13 @@ int main() {
         for (auto& download : YandexMusicManager::instance().pollCompletedDownloads()) {
             const auto path = normalizedTrackPath(download.localPath);
             if (!download.error.empty() || path.empty()) {
+                g_downloadOrigins.erase(download.trackId);
                 showNotice("Не удалось скачать «" + download.title + "»: " + download.error);
                 continue;
             }
             const auto known = g_trackPaths.find(path);
             if (known != g_trackPaths.end() && known->second >= 0) {
+                g_downloadOrigins.erase(download.trackId);
                 const int index = known->second;
                 if (applyDownloadedMetadata(g_playlist[index], download)) {
                     invalidateTrackBadge(index);
@@ -2940,6 +3100,57 @@ int main() {
                 g_waitingDownloads.insert_or_assign(path, std::move(download));
             }
         }
+    };
+
+    enum class RemovalPhase { Idle, Pressed, Dragging, Returning, Removing };
+    RemovalPhase removalPhase = RemovalPhase::Idle;
+    Renderer::ShelfRemoval removal;
+    int pressedTrack = -1;
+    ImVec2 pressPosition;
+    float grabOffsetX = 0.0f;
+    float releaseDistance = 0.0f;
+    float exitDistance = 0.0f;
+    float removalZoneAlpha = 0.0f;
+    float removalZoneHeat = 0.0f;
+    bool removalFromDrag = false;
+    double releaseTime = 0.0;
+    const auto removeFromCollection = [&](int index) {
+        if (g_pendingPlayback.path == g_playlist[index].widePath) {
+            g_pendingPlayback = {};
+            audio.cancelPendingFile();
+        }
+        if (g_activePlayingTrack == index) {
+            stopPlayback(audio);
+            g_activePlayingTrack = -1;
+            g_selectedTrack = -1;
+            g_lyricsInspectMode = false;
+        } else if (g_activePlayingTrack > index) {
+            g_activePlayingTrack--;
+        }
+        if (g_selectedTrack == index) g_selectedTrack = -1;
+        if (g_selectedTrack > index) {
+            g_selectedTrack--;
+        }
+        g_texOrder.erase(std::remove(g_texOrder.begin(), g_texOrder.end(), index), g_texOrder.end());
+        for (auto& v : g_texOrder) {
+            if (v > index) --v;
+        }
+        if (index >= 0 && index < static_cast<int>(g_texTracked.size())) {
+            g_texTracked.erase(g_texTracked.begin() + index);
+        }
+        g_trackPaths.erase(g_playlist[index].widePath);
+        MetadataParser::cleanup(g_playlist[index]);
+        g_playlist.erase(g_playlist.begin() + index);
+        reindexPlaylist();
+        g_hoverWeights.erase(g_hoverWeights.begin() + index);
+        std::erase(g_activeHover, index);
+        for (auto& hovered : g_activeHover) {
+            if (hovered > index) --hovered;
+        }
+        g_lastHoverIndex = -1;
+        g_searchDirty = true;
+        savePlaylistToDisk();
+        rebuildVisibleIndicesIfNeeded();
     };
 
     while (!glfwWindowShouldClose(window)) {
@@ -3026,7 +3237,7 @@ int main() {
         processDownloads();
 
         // Асинхронный поиск в Яндекс Музыке с дебаунсом 280 мс
-        if (g_searchSource == SearchSource::Yandex) {
+        if (g_searchSource != SearchSource::Local) {
             const std::string_view curQuery = g_searchQuery;
             if (curQuery != g_ymLastSearchQuery) {
                 resetYandexSearch();
@@ -3052,6 +3263,17 @@ int main() {
         glfwGetFramebufferSize(window, &w, &h);
         if (w <= 0 || h <= 0) continue;
         renderer.resize(w, h);
+        io.FontDefault = (g_boldInterfaceFont && g_fontMainBold) ? g_fontMainBold : g_fontMain;
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        if (!g_lyricsInspectMode) {
+            g_annotationActiveLine = -1;
+            g_annotationCardHasSnapshot = false;
+            g_annotationCardSnapshot.clear();
+            g_annotationCardRectValid = false;
+            g_annotationCardAnim = 0.0f;
+        }
         const float themeTarget = g_lightTheme ? 1.0f : 0.0f;
         const bool themeMoving = themeProgress != themeTarget;
         themeProgress = Animation::advance(themeProgress, themeTarget, dt / 0.58f);
@@ -3081,7 +3303,7 @@ int main() {
         float normMouseX = (w > 0) ? static_cast<float>((mouseX - w * 0.5) / (w * 0.5)) : 0.0f;
         float normMouseY = (h > 0) ? static_cast<float>((mouseY - h * 0.5) / (h * 0.5)) : 0.0f;
         bool parallaxActive = !g_lyricsInspectMode && !isMinimized && (mouseX >= 0 && mouseX <= w && mouseY >= 0 && mouseY <= h);
-        renderer.updateParallax(normMouseX, normMouseY, dt, parallaxActive);
+        if (removalPhase == RemovalPhase::Idle) renderer.updateParallax(normMouseX, normMouseY, dt, parallaxActive);
 
         const bool visibleTracksChanged = rebuildVisibleIndicesIfNeeded();
 
@@ -3143,7 +3365,7 @@ int main() {
         }
 
         // Скролл полки мышью и плавный автоскролл у краёв (отключён, когда открыт режим осмотра задней стороны бокса)
-        if (!io.WantCaptureMouse && !g_visibleIndices.empty() && !g_roulette.active && g_inspectProgress < 0.1f) {
+        if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_visibleIndices.empty() && !g_roulette.active && g_inspectProgress < 0.1f) {
             if (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
                 g_targetScroll -= io.MouseDelta.x * 0.0045f;
                 lastActiveTime = now;
@@ -3162,7 +3384,9 @@ int main() {
         }
 
         bool isScrolling = false;
-        if (!g_visibleIndices.empty()) {
+        if (removalPhase != RemovalPhase::Idle) {
+            g_targetScroll = g_shelfScroll;
+        } else if (!g_visibleIndices.empty()) {
             float maxScroll = (std::max)(0.0f, (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
             const float overscroll = kSpacing * 1.5f;
             g_targetScroll = std::clamp(g_targetScroll, -overscroll, maxScroll + overscroll);
@@ -3200,6 +3424,188 @@ int main() {
             hoverIndex = cachedPickIndex;
         } else {
             hoverIndex = cachedPickIndex;
+        }
+
+        constexpr float dockH = 92.0f;
+        constexpr float dockBottom = 18.0f;
+        constexpr float dockCoverSize = 60.0f;
+        constexpr float dockCoverInset = 16.0f;
+        const float dockW = std::min(932.0f, static_cast<float>(w) - 32.0f);
+        const float dockX = (w - dockW) * 0.5f;
+        const float dockRestY = static_cast<float>(h) - dockH - dockBottom;
+        const float zoneWidth = std::clamp(w * 0.18f, 90.0f, 240.0f);
+        const ImVec2 zoneMin(14.0f, 82.0f);
+        const ImVec2 zoneMax(std::min(w - 12.0f, zoneWidth), std::max(95.0f, dockRestY - 26.0f));
+        const auto insideZone = [&](float x, float y) {
+            return x >= zoneMin.x && x <= zoneMax.x && y >= zoneMin.y && y <= zoneMax.y;
+        };
+        const auto captureRemovalPose = [&](int track) {
+            const auto slot = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), track);
+            if (slot == g_visibleIndices.end()) return false;
+            const float lift = track == g_activePlayingTrack
+                ? (1.0f - std::cos(static_cast<float>(now) * 6.4f)) * 0.011f : 0.0f;
+            removal = renderer.removalPose(track, static_cast<int>(slot - g_visibleIndices.begin()),
+                                           g_shelfScroll, g_hoverWeights[track], lift);
+            return true;
+        };
+        const auto finishRemoval = [&](bool remove) {
+            removalPhase = remove ? RemovalPhase::Removing : RemovalPhase::Returning;
+            releaseTime = now;
+            releaseDistance = removal.distance;
+            exitDistance = renderer.removalDistance(removal, -w * 0.65f);
+            lastActiveTime = now;
+        };
+
+        if (visibleTracksChanged && removal.track >= 0) {
+            const auto slot = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), removal.track);
+            removal.slot = slot == g_visibleIndices.end() ? -1 : static_cast<int>(slot - g_visibleIndices.begin());
+        }
+
+        if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_roulette.active &&
+            !g_lyricsInspectMode && g_inspectProgress < 0.01f && hoverIndex >= 0 &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            removalPhase = RemovalPhase::Pressed;
+            pressPosition = ImVec2(static_cast<float>(mouseX), static_cast<float>(mouseY));
+            pressedTrack = hoverIndex;
+        }
+
+        bool zoneArmed = removalFromDrag && removalPhase == RemovalPhase::Removing;
+        const bool shelfInterrupted = glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_FALSE ||
+                                      g_lyricsInspectMode || g_roulette.active;
+        if (removalPhase == RemovalPhase::Pressed) {
+            const float dx = static_cast<float>(mouseX) - pressPosition.x;
+            const float dy = static_cast<float>(mouseY) - pressPosition.y;
+            if (shelfInterrupted || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                removalPhase = RemovalPhase::Idle;
+            } else if (dx <= -6.0f && -dx >= std::abs(dy) * 0.65f && captureRemovalPose(pressedTrack)) {
+                grabOffsetX = renderer.removalCenter(removal, 0.0f).x - pressPosition.x;
+                removalFromDrag = true;
+                removalPhase = RemovalPhase::Dragging;
+            } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                removalPhase = RemovalPhase::Idle;
+                if (!io.WantCaptureMouse && hoverIndex == pressedTrack && dx * dx + dy * dy < 36.0f) {
+                    if (playbackNavigationIndex() == pressedTrack) {
+                        togglePlayback(audio, pressedTrack);
+                        focusTrackOnShelf(pressedTrack, g_visibleIndices);
+                    } else if (requestTrackPlayback(pressedTrack, audio)) {
+                        focusTrackOnShelf(pressedTrack, g_visibleIndices);
+                    }
+                    lastActiveTime = now;
+                }
+            } else if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                removalPhase = RemovalPhase::Idle;
+            }
+        }
+
+        if (removalPhase == RemovalPhase::Dragging) {
+            const float x = static_cast<float>(mouseX);
+            removal.distance = renderer.removalDistance(removal, x + grabOffsetX);
+            zoneArmed = removal.distance > 0.0f && insideZone(x, static_cast<float>(mouseY));
+            if (shelfInterrupted || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                zoneArmed = false;
+                finishRemoval(false);
+            } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                finishRemoval(zoneArmed);
+            } else if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                finishRemoval(false);
+            }
+        }
+
+        if (removalPhase == RemovalPhase::Returning || removalPhase == RemovalPhase::Removing) {
+            const bool removing = removalPhase == RemovalPhase::Removing;
+            const float progress = std::clamp(static_cast<float>(now - releaseTime) /
+                                              (removing ? 0.42f : 0.24f), 0.0f, 1.0f);
+            const float ease = Animation::smootherStep(progress);
+            removal.distance = std::lerp(releaseDistance, removing ? std::max(exitDistance, releaseDistance) : 0.0f, ease);
+            if (removing) {
+                removal.opacity = 1.0f - glm::smoothstep(0.37f, 0.95f, progress);
+                removal.gap = glm::smoothstep(0.15f, 1.0f, progress);
+            }
+            if (progress >= 1.0f) {
+                if (removing) {
+                    removeFromCollection(removal.track);
+                } else {
+                    const int track = removal.track;
+                    const float lift = track == g_activePlayingTrack
+                        ? (1.0f - std::cos(static_cast<float>(now) * 6.4f)) * 0.011f : 0.0f;
+                    g_hoverWeights[track] = std::clamp((removal.lift - lift) / 0.22f, 0.0f, 1.0f);
+                    if (std::find(g_activeHover.begin(), g_activeHover.end(), track) == g_activeHover.end())
+                        g_activeHover.push_back(track);
+                }
+                removal = {};
+                removalPhase = RemovalPhase::Idle;
+                cachedPickIndex = -1;
+                hoverIndex = -1;
+            }
+        }
+
+        if (removalPhase != RemovalPhase::Idle || removalZoneAlpha > 0.0f) lastActiveTime = now;
+        const bool showRemovalZone = removalFromDrag &&
+            (removalPhase == RemovalPhase::Dragging || removalPhase == RemovalPhase::Removing);
+        removalZoneAlpha = Animation::advance(removalZoneAlpha, showRemovalZone ? 1.0f : 0.0f, dt / 0.16f);
+        removalZoneHeat = Animation::advance(removalZoneHeat, zoneArmed ? 1.0f : 0.0f, dt / 0.12f);
+        if (removal.track >= 0) hoverIndex = -1;
+        if (removalZoneAlpha > 0.0f) {
+            auto* draw = ImGui::GetBackgroundDrawList();
+            const float neutral = g_lightTheme ? 0.18f : 0.93f;
+            const ImVec4 red = g_lightTheme ? ImVec4(0.82f, 0.18f, 0.22f, 1.0f) : ImVec4(0.98f, 0.36f, 0.38f, 1.0f);
+            const auto ink = [&](float baseAlpha, float hotAlpha) {
+                return ImGui::GetColorU32(ImLerp(ImVec4(neutral, neutral, neutral, baseAlpha * removalZoneAlpha),
+                    ImVec4(red.x, red.y, red.z, hotAlpha * removalZoneAlpha), removalZoneHeat));
+            };
+            const float radius = std::min({10.0f, (zoneMax.x - zoneMin.x) * 0.5f, (zoneMax.y - zoneMin.y) * 0.5f});
+            if (radius > 0) {
+                draw->AddRectFilled(zoneMin, zoneMax, ImColor(red.x, red.y, red.z,
+                                    0.075f * removalZoneAlpha * removalZoneHeat), radius);
+                const ImU32 border = ink(0.32f, 0.75f);
+                const float thickness = std::lerp(1.0f, 1.45f, removalZoneHeat);
+                const ImVec2 corners[] = {
+                    {zoneMax.x - radius, zoneMin.y + radius}, {zoneMax.x - radius, zoneMax.y - radius},
+                    {zoneMin.x + radius, zoneMax.y - radius}, {zoneMin.x + radius, zoneMin.y + radius}
+                };
+                const auto point = [&](int corner, float segment) {
+                    const float angle = (static_cast<float>(corner) - 1.0f + segment) * IM_PI * 0.5f;
+                    return ImVec2(corners[corner].x + std::cos(angle) * radius,
+                                  corners[corner].y + std::sin(angle) * radius);
+                };
+                constexpr float dash = 6.0f;
+                constexpr float gap = 5.0f;
+                float phase = 0.0f;
+                ImVec2 previous = point(0, 0.0f);
+                for (int corner = 0; corner <= 4; ++corner) {
+                    for (int step = 0; step <= (corner == 4 ? 0 : 6); ++step) {
+                        const ImVec2 next = point(corner % 4, step / 6.0f);
+                        const ImVec2 delta(next.x - previous.x, next.y - previous.y);
+                        const float length = std::hypot(delta.x, delta.y);
+                        for (float offset = 0; offset < length;) {
+                            const bool visible = phase < dash;
+                            const float end = visible ? dash : dash + gap;
+                            const float advance = std::min(length - offset, end - phase);
+                            if (visible && advance > 0)
+                                draw->AddLine(ImLerp(previous, next, offset / length),
+                                              ImLerp(previous, next, (offset + advance) / length), border, thickness);
+                            offset += advance;
+                            phase += advance;
+                            if (end - phase < 0.0001f) phase = visible ? dash : 0.0f;
+                            if (length - offset < 0.0001f) break;
+                        }
+                        previous = next;
+                    }
+                }
+            }
+            const ImVec2 icon((zoneMin.x + zoneMax.x) * 0.5f, (zoneMin.y + zoneMax.y) * 0.5f);
+            const auto color = ink(0.66f, 0.95f);
+            draw->PathLineTo(ImVec2(icon.x - 8.0f, icon.y - 4.0f));
+            draw->PathLineTo(ImVec2(icon.x - 6.5f, icon.y + 9.0f));
+            draw->PathLineTo(ImVec2(icon.x + 6.5f, icon.y + 9.0f));
+            draw->PathLineTo(ImVec2(icon.x + 8.0f, icon.y - 4.0f));
+            draw->PathStroke(color, 0, 1.6f);
+            draw->AddLine(ImVec2(icon.x - 10.0f, icon.y - 5.5f), ImVec2(icon.x + 10.0f, icon.y - 5.5f), color, 1.6f);
+            draw->AddRect(ImVec2(icon.x - 3.2f, icon.y - 9.0f), ImVec2(icon.x + 3.2f, icon.y - 5.5f),
+                          color, 1.5f, ImDrawFlags_RoundCornersTop, 1.5f);
+            for (float x : {-2.6f, 2.6f}) {
+                draw->AddLine(ImVec2(icon.x + x, icon.y - 1.3f), ImVec2(icon.x + x, icon.y + 5.7f), color, 1.2f);
+            }
         }
 
         // Hover-анимация: в списке только реально анимируемые треки.
@@ -3301,29 +3707,34 @@ int main() {
             gpuQueryActive = true;
         }
 
+        RenderProfiler* renderProfiler = g_showDebugOverlay ? &g_renderProfiler : nullptr;
+        if (renderProfiler) renderProfiler->beginFrame();
         int rouletteHi = g_roulette.active ? g_roulette.currentTrack : -1;
         const bool visibleTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
 
+        const float dockY = dockRestY + (1.0f - hudAlpha) * 45.0f;
+        const glm::vec2 dockCoverCenter(dockX + dockCoverInset + dockCoverSize * 0.5f, dockY + dockH * 0.5f);
         const auto renderShelf = [&] {
             renderer.renderShelf(g_playlist, g_coverTextures, g_visibleIndices, g_hoverWeights, g_shelfScroll,
                                  g_selectedTrack, g_activePlayingTrack, rouletteHi,
                                  discFlightProgress, g_inspectProgress, g_inspectFrontFlip,
-                                 static_cast<float>(now), targetAccent);
+                                 static_cast<float>(now), targetAccent, removal, dockCoverCenter, dockCoverSize, renderProfiler);
         };
         // A modal editor keeps the settled backdrop while its controls are rendered live.
-        const bool stableBackdrop = g_showTrackEditor && !g_editorClosing && g_editorAnim >= 1.0f && !themeMoving &&
+        const bool stableBackdrop = removalPhase == RemovalPhase::Idle &&
+                                    g_showTrackEditor && !g_editorClosing && g_editorAnim >= 1.0f && !themeMoving &&
                                     !libraryChanged && !visibleTracksChanged && !visibleTexturesPending &&
                                     !renderer.isAccentTransitioning() && !isScrolling;
         const bool reuseBackdrop = stableBackdrop && g_screenBlur.reusable &&
                                    g_screenBlur.w == w && g_screenBlur.h == h &&
                                    g_screenBlur.activeTrack == g_activePlayingTrack &&
-                                   g_screenBlur.playing == audio.isPlaying();
+                                   g_screenBlur.playing == audio.isPlaying() &&
+                                   g_screenBlur.antialiasing == renderer.getAAMode() &&
+                                   g_screenBlur.reflections == renderer.isReflectionsEnabled() &&
+                                   g_screenBlur.coverRevision == g_coverTextures.revision() &&
+                                   g_screenBlur.badgeRevision == g_badgeRevision;
+        if (renderProfiler) renderProfiler->cachedBackdrop(reuseBackdrop);
         if (!reuseBackdrop) renderShelf();
-
-        io.FontDefault = (g_boldInterfaceFont && g_fontMainBold) ? g_fontMainBold : g_fontMain;
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        ImGui::NewFrame();
 
         // Синхронизация состояния воспроизведения с SMTC и кнопками миниатюры панели задач
         syncSmtcPlaybackState(audio);
@@ -3428,6 +3839,7 @@ int main() {
             // Текст песни / Оборот бокса: L
             if (ImGui::IsKeyPressed(ImGuiKey_L) && !g_playlist.empty()) {
                 g_lyricsInspectMode = !g_lyricsInspectMode;
+                g_annotationActiveLine = -1;
                 g_inspectShowFront = false;
                 if (g_lyricsInspectMode) {
                     triggerAutoLyricsForTrack(displayTrackIdx, audio);
@@ -3457,6 +3869,8 @@ int main() {
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 if (g_showSettingsWindow) {
                     g_showSettingsWindow = false;
+                } else if (g_lyricsInspectMode && g_annotationActiveLine >= 0) {
+                    g_annotationActiveLine = -1;
                 } else if (g_lyricsInspectMode) {
                     g_lyricsInspectMode = false;
                 } else if (g_searchQuery[0] != '\0') {
@@ -3499,10 +3913,9 @@ int main() {
                                     (scaleTier == 1 && g_fontTitleMed) ? g_fontTitleMed : g_fontTitleBold;
                 ImFont* fontArtist = (scaleTier == 2 && g_fontArtistLarge) ? g_fontArtistLarge :
                                      (scaleTier == 1 && g_fontArtistMed) ? g_fontArtistMed : g_fontArtistMedium;
-                ImFont* fontLyrics = (scaleTier == 2 && g_fontLyricsLarge) ? g_fontLyricsLarge :
-                                     (scaleTier == 1 && g_fontLyricsMed) ? g_fontLyricsMed : g_fontLyricsRegular;
-                ImFont* fontKaraoke = (scaleTier == 2 && g_fontKaraokeLarge) ? g_fontKaraokeLarge :
-                                      (scaleTier == 1 && g_fontKaraokeMed) ? g_fontKaraokeMed : g_fontKaraokeBold;
+                ImFont* fontLyrics = g_boldInterfaceFont
+                    ? (scaleTier == 2 ? g_fontLyricsLargeBold : scaleTier == 1 ? g_fontLyricsMedBold : g_fontLyricsRegularBold)
+                    : (scaleTier == 2 ? g_fontLyricsLarge : scaleTier == 1 ? g_fontLyricsMed : g_fontLyricsRegular);
 
                 ImGui::SetNextWindowPos(ImVec2(boxRect.x, boxRect.y), ImGuiCond_Always);
                 ImGui::SetNextWindowSize(ImVec2(boxW, boxH), ImGuiCond_Always);
@@ -3558,33 +3971,28 @@ int main() {
                 std::string hdrTitle = truncateUtf8(curTrack.title, maxTitleLen);
                 std::string hdrArtist = truncateUtf8(curTrack.artist, maxArtistLen);
 
-                // Кнопка закрытия [X] в правом верхнем углу прямо на карте
-                float btnSz = (scaleTier == 2) ? 30.0f : ((scaleTier == 1) ? 26.0f : 24.0f);
-                float closeBtnX = boxW - btnSz - (scaleTier == 2 ? 16.0f : 12.0f);
-                float btnY = (scaleTier == 2) ? 12.0f : ((scaleTier == 1) ? 11.0f : 10.0f);
-                ImVec4 buttonText = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-                buttonText.w *= backAlpha;
-                ImGui::PushStyleColor(ImGuiCol_Text, buttonText);
-                ImGui::SetCursorPos(ImVec2(closeBtnX, btnY));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.08f * backAlpha));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.22f, 0.28f, 0.85f * backAlpha));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.75f, 0.15f, 0.20f, 0.95f * backAlpha));
-                if (ImGui::Button("X##CloseInspectBox", ImVec2(btnSz, btnSz))) {
-                    g_lyricsInspectMode = false;
-                }
-                ImGui::PopStyleColor(3);
+                const float btnSz = (scaleTier == 2) ? 30.0f : ((scaleTier == 1) ? 26.0f : 24.0f);
+                const float closeBtnX = boxW - btnSz - (scaleTier == 2 ? 16.0f : 12.0f);
+                const float btnY = (scaleTier == 2) ? 12.0f : ((scaleTier == 1) ? 11.0f : 10.0f);
+                const float retryBtnX = closeBtnX - btnSz - 6.0f;
+                const ImVec2 buttonSize(btnSz, btnSz);
+                const ImVec4 buttonAccent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f);
 
-                // Кнопка повторного поиска текста [R]
-                float retryBtnX = closeBtnX - btnSz - 6.0f;
+                ImGui::SetCursorPos(ImVec2(closeBtnX, btnY));
+                if (IconButton("##CloseInspectBox", IconType::CloseWin, buttonSize, false, buttonAccent, backAlpha)) {
+                    g_lyricsInspectMode = false;
+                    g_annotationActiveLine = -1;
+                    lastActiveTime = now;
+                }
+                if (ImGui::IsItemHovered()) showItemTooltip("Закрыть текст песни");
+
                 ImGui::SetCursorPos(ImVec2(retryBtnX, btnY));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.07f * backAlpha));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.70f * backAlpha));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.90f * backAlpha));
-                if (ImGui::Button("R##RetryLyrics", ImVec2(btnSz, btnSz))) {
+                if (IconButton("##RetryLyrics", IconType::Refresh, buttonSize, false, buttonAccent, backAlpha)) {
                     int durSec = static_cast<int>(std::round(audio.getDuration()));
                     g_lyricsFetcher.forceRefresh(curTrack.widePath, curTrack.title, curTrack.artist, durSec, curTrack.hasEmbeddedLyrics);
+                    lastActiveTime = now;
                 }
-                ImGui::PopStyleColor(4);
+                if (ImGui::IsItemHovered()) showItemTooltip("Найти текст заново");
 
                 // Бейдж режима (KARAOKE • LRCLIB / TEXT • GENIUS)
                 std::string badgeStr = lyr.sourceBadge.empty() ? "LYRICS" : lyr.sourceBadge;
@@ -3702,28 +4110,64 @@ int main() {
 
                 static std::wstring lyricsScrollPath;
                 static LyricsStatus lyricsScrollStatus = LyricsStatus::None;
+                static float manualScrollTarget = 0.0f;
+                static float manualScrollFrom = 0.0f;
+                static double manualScrollStarted = 0.0;
+                static double lyricsManualUntil = 0.0;
+                static bool followingKaraoke = false;
+                static float autoScrollFrom = 0.0f;
+                static float autoScrollTarget = 0.0f;
+                static double autoScrollStarted = 0.0;
+                static float autoScrollDuration = 0.25f;
                 const bool lyricsReady = lyr.status == LyricsStatus::FoundPlain || lyr.status == LyricsStatus::FoundSynced;
                 if (lyricsScrollPath != curTrack.widePath || (lyricsReady && lyricsScrollStatus != lyr.status)) {
                     lyricsScrollPath = curTrack.widePath;
                     lyricsScrollStatus = lyr.status;
+                    g_annotationActiveLine = -1;
+                    g_annotationCardHasSnapshot = false;
+                    g_annotationCardSnapshot.clear();
+                    g_annotationCardRectValid = false;
+                    g_annotationCardAnim = 0.0f;
+                    manualScrollTarget = manualScrollFrom = 0.0f;
+                    manualScrollStarted = now;
+                    followingKaraoke = false;
+                    lyricsManualUntil = 0.0;
                     ImGui::SetNextWindowScroll(ImVec2(0, 0));
                 }
-                ImGui::BeginChild("##LyricsScrollRegion", ImVec2(boxW - platePadX * 2.0f, contentH), false, ImGuiWindowFlags_NoScrollbar);
-                float regionW = ImGui::GetWindowWidth() - 16.0f;
+
+                if (lyr.status == LyricsStatus::FoundPlain && g_annotationActiveLine >= 0) {
+                    bool activeValid = false;
+                    for (const auto& ann : lyr.annotations) {
+                        if (ann.lineStart >= 0 && ann.lineStart <= g_annotationActiveLine &&
+                            ann.lineEnd >= g_annotationActiveLine) {
+                            activeValid = true;
+                            break;
+                        }
+                    }
+                    if (!activeValid) g_annotationActiveLine = -1;
+                }
+                if (lyr.status != LyricsStatus::FoundPlain) {
+                    g_annotationCardHasSnapshot = false;
+                    g_annotationCardSnapshot.clear();
+                    g_annotationCardRectValid = false;
+                    g_annotationCardAnim = 0.0f;
+                }
+                ImGui::BeginChild("##LyricsScrollRegion", ImVec2(boxW - platePadX * 2.0f, contentH), false,
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                const float regionW = ImGui::GetContentRegionAvail().x;
                 static LyricsLayout lyricsLayout;
                 const bool syncedLyrics = lyr.status == LyricsStatus::FoundSynced;
-                float wrapWidth = regionW - (syncedLyrics ? 24.0f : 20.0f);
+                float karaokeScroll = -1.0f;
+                float wrapWidth = regionW - 24.0f;
                 // Reuse layout across nearby widths while the back of the box is moving.
                 if (g_inspectProgress != targetInspect || g_inspectFrontFlip != targetFrontFlip) {
                     wrapWidth = std::floor(wrapWidth / 24.0f) * 24.0f;
                 }
                 ImFont* regular = fontLyrics ? fontLyrics : ImGui::GetFont();
-                ImFont* activeFont = fontKaraoke ? fontKaraoke : ImGui::GetFont();
                 ImFont* headingFont = fontTitle ? fontTitle : ImGui::GetFont();
-                const float fontScale = ImGui::GetFontSize() / ImGui::GetFont()->FontSize;
                 if (!lyr.lines.empty()) {
                     lyricsLayout.update(lyricsSnapshot, std::max(1.0f, std::floor(wrapWidth)), scaleTier,
-                                        regular, activeFont, headingFont, fontScale);
+                                        regular, headingFont);
                 }
 
                 if (lyr.status == LyricsStatus::Loading) {
@@ -3772,17 +4216,14 @@ int main() {
                     const ImVec2 origin = ImGui::GetCursorScreenPos();
                     ImDrawList* cdl = ImGui::GetWindowDrawList();
                     const auto [first, end] = lyricsLayout.visibleRows(cdl->GetClipRectMin().y - origin.y - 4.0f,
-                                                                     cdl->GetClipRectMax().y - origin.y + 4.0f, activeIdx);
+                                                                     cdl->GetClipRectMax().y - origin.y + 4.0f);
 
                     for (int i = first; i < end; ++i) {
                         bool isCurrent = (i == activeIdx);
                         int dist = (activeIdx >= 0) ? std::abs(i - activeIdx) : i;
-                        ImFont* curFont = isCurrent ? activeFont : regular;
-                        const std::string& txt = lyr.lines[i].text;
                         const auto& row = lyricsLayout.row(i);
-                        const ImVec2 wrapSz = isCurrent ? row.activeText : row.text;
-                        const float rowH = isCurrent ? row.activeHeight : row.height;
-                        ImGui::SetCursorPosY(originY + lyricsLayout.offset(i, activeIdx));
+                        const float rowH = row.height;
+                        ImGui::SetCursorPosY(originY + lyricsLayout.offset(i));
 
                         ImGui::PushID(i);
                         ImVec2 rowScreenPos = ImGui::GetCursorScreenPos();
@@ -3795,64 +4236,7 @@ int main() {
                         bool lineHovered = ImGui::IsItemHovered();
                         ImGui::PopID();
 
-                        if (isCurrent) {
-                            float nextTime = (i + 1 < static_cast<int>(lyr.lines.size()))
-                                ? lyr.lines[i + 1].timeSec
-                                : (lyr.lines[i].timeSec + 5.0f);
-                            float segDur = std::max(0.4f, nextTime - lyr.lines[i].timeSec);
-                            float segProg = std::clamp((curSec - lyr.lines[i].timeSec) / segDur, 0.0f, 1.0f);
-
-                            // Эфирный горизонтальный градиентный ореол за поющей строкой
-                            float bloomH = rowH + 6.0f;
-                            float bloomY = rowScreenPos.y - 3.0f;
-                            float midX = rowScreenPos.x + regionW * 0.5f;
-                            float glowHalfW = std::min(regionW * 0.46f, wrapSz.x * 0.60f + 36.0f);
-
-                            cdl->AddRectFilledMultiColor(
-                                ImVec2(midX - glowHalfW, bloomY),
-                                ImVec2(midX, bloomY + bloomH),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.0f),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.22f * backAlpha),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.22f * backAlpha),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.0f)
-                            );
-                            cdl->AddRectFilledMultiColor(
-                                ImVec2(midX, bloomY),
-                                ImVec2(midX + glowHalfW, bloomY + bloomH),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.22f * backAlpha),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.0f),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.0f),
-                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.22f * backAlpha)
-                            );
-
-                            // Изящная лазерная полоска прогресса строки непосредственно под напечатанным текстом
-                            float barW = std::min(wrapSz.x + 12.0f, regionW - 24.0f);
-                            float barX = rowScreenPos.x + (regionW - barW) * 0.5f;
-                            float barThickness = (scaleTier == 2) ? 3.0f : 2.0f;
-                            float dotRadius = (scaleTier == 2) ? 3.5f : 2.5f;
-                            float barY = rowScreenPos.y + rowH - barThickness;
-
-                            cdl->AddRectFilled(
-                                ImVec2(barX, barY),
-                                ImVec2(barX + barW, barY + barThickness),
-                                ImColor(1.0f, 1.0f, 1.0f, 0.12f * backAlpha),
-                                1.0f
-                            );
-                            float progW = barW * segProg;
-                            if (progW > 1.0f) {
-                                cdl->AddRectFilled(
-                                    ImVec2(barX, barY),
-                                    ImVec2(barX + progW, barY + barThickness),
-                                    ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.95f * backAlpha),
-                                    1.0f
-                                );
-                                cdl->AddCircleFilled(
-                                    ImVec2(barX + progW, barY + barThickness * 0.5f),
-                                    dotRadius,
-                                    ImColor(1.0f, 1.0f, 1.0f, 0.95f * backAlpha)
-                                );
-                            }
-                        } else if (lineHovered) {
+                        if (!isCurrent && lineHovered) {
                             cdl->AddRectFilled(
                                 ImVec2(rowScreenPos.x + 8.0f, rowScreenPos.y + 1.0f),
                                 ImVec2(rowScreenPos.x + regionW - 8.0f, rowScreenPos.y + rowH - 1.0f),
@@ -3869,31 +4253,18 @@ int main() {
                             ? ImVec4(1.0f, 1.0f, 1.0f, backAlpha)
                             : ImVec4(0.88f, 0.92f, 0.98f, lineAlpha * backAlpha);
 
-                        float textX = std::max(12.0f, (regionW - wrapSz.x) * 0.5f);
-                        const float textY = rowScreenPos.y + (rowH - wrapSz.y) * 0.5f - (isCurrent ? 2.0f : 0.0f);
-                        cdl->AddText(curFont, curFont->FontSize * fontScale, ImVec2(rowScreenPos.x + textX, textY),
-                                     ImColor(textCol), txt.data(), txt.data() + txt.size(), lyricsLayout.textWidth());
+                        const float textY = rowScreenPos.y + (rowH - row.text.y) * 0.5f - 2.0f;
+                        lyricsLayout.drawCentered(cdl, i, regular, rowScreenPos.x + regionW * 0.5f,
+                                                  textY, ImColor(textCol));
                     }
 
-                    ImGui::SetCursorPosY(originY + lyricsLayout.offset(static_cast<int>(lyr.lines.size()), activeIdx));
+                    ImGui::SetCursorPosY(originY + lyricsLayout.offset(static_cast<int>(lyr.lines.size())));
                     ImGui::Dummy(ImVec2(1.0f, contentH * 0.40f));
 
-                    // Плавная автопрокрутка караоке к текущей строке (если пользователь не крутит колесо вручную)
-                    if (activeIdx >= 0 && io.MouseWheel == 0.0f) {
-                        const float activeLineCenterY = originY + lyricsLayout.offset(activeIdx, activeIdx) +
-                                                        lyricsLayout.row(activeIdx).activeHeight * 0.5f;
-                        const float targetScrollY = std::clamp(std::round(activeLineCenterY - contentH * 0.45f),
-                                                               0.0f, ImGui::GetScrollMaxY());
-                        const float curScrollY = ImGui::GetScrollY();
-                        if (curScrollY != targetScrollY) {
-                            float newScrollY = Animation::follow(curScrollY, targetScrollY,
-                                                                 Animation::followWeight(8.0f, dt), 1.0f);
-                            // ImGui округляет прокрутку до пикселя: короткий шаг иначе теряется.
-                            if (std::abs(newScrollY - curScrollY) < 0.5f) {
-                                newScrollY = Animation::advance(curScrollY, targetScrollY, 1.0f);
-                            }
-                            ImGui::SetScrollY(newScrollY);
-                        }
+                    if (activeIdx >= 0) {
+                        karaokeScroll = originY + lyricsLayout.offset(activeIdx) +
+                                        lyricsLayout.row(activeIdx).height * 0.5f - contentH * 0.45f;
+                        karaokeScroll = std::max(0.0f, karaokeScroll);
                     }
                 } else {
                     // --- ОБЫЧНЫЙ ТЕКСТ ПЕСНИ (GENIUS / LRCLIB PLAIN) ---
@@ -3901,33 +4272,132 @@ int main() {
                     ImDrawList* cdl = ImGui::GetWindowDrawList();
                     const float originY = ImGui::GetCursorPosY();
                     const ImVec2 origin = ImGui::GetCursorScreenPos();
+                    const ImVec2 savedCursor = ImGui::GetCursorPos();
                     const auto [first, end] = lyricsLayout.visibleRows(cdl->GetClipRectMin().y - origin.y,
-                                                                     cdl->GetClipRectMax().y - origin.y, -1);
+                                                                     cdl->GetClipRectMax().y - origin.y);
+                    const bool mouseOverCard = g_annotationCardRectValid &&
+                        ImGui::IsMouseHoveringRect(g_annotationCardRectMin, g_annotationCardRectMax);
+                    int hoveredLine = -1;
                     for (int i = first; i < end; ++i) {
                         const std::string& txt = lyr.lines[i].text;
                         if (txt.empty()) continue;
                         const auto& row = lyricsLayout.row(i);
-                        ImFont* font = row.heading ? headingFont : regular;
+                        const bool annotated = std::any_of(lyr.annotations.begin(), lyr.annotations.end(),
+                            [i](const LyricAnnotation& a) {
+                                return a.lineStart >= 0 && a.lineStart <= i && a.lineEnd >= i;
+                            });
                         const float centerX = origin.x + regionW * 0.5f;
-                        const float textX = centerX - row.text.x * 0.5f;
+                        const float rowW = std::min(std::max(row.text.x + 28.0f, 80.0f), std::max(1.0f, regionW - 8.0f));
+                        const ImVec2 rowMin(centerX - rowW * 0.5f, origin.y + row.offset);
+                        const ImVec2 rowMax(centerX + rowW * 0.5f, origin.y + row.offset + row.height);
+                        bool hovered = false;
+                        if (annotated) {
+                            ImGui::PushID(i);
+                            ImGui::SetCursorScreenPos(rowMin);
+                            ImGui::InvisibleButton("##annLine", ImVec2(std::max(1.0f, rowW), std::max(1.0f, row.height)));
+                            hovered = ImGui::IsItemHovered() && !mouseOverCard;
+                            ImGui::PopID();
+                        }
+                        if (hovered) {
+                            hoveredLine = i;
+                            g_annotationActiveLine = i;
+                            g_annotationHoverTime = now;
+                            g_annotationAnchor = ImVec2(centerX + row.text.x * 0.5f + 6.0f,
+                                                        rowMin.y + row.height * 0.5f);
+                            g_annotationAnchorValid = true;
+                            lastActiveTime = now;
+                        } else if (annotated && g_annotationActiveLine == i) {
+                            g_annotationAnchor = ImVec2(centerX + row.text.x * 0.5f + 6.0f,
+                                                        rowMin.y + row.height * 0.5f);
+                            g_annotationAnchorValid = true;
+                        }
+                        const bool active = annotated && g_annotationActiveLine == i;
+                        if (annotated) {
+                            const float bgAlpha = active ? 0.12f : (hovered ? 0.09f : 0.045f);
+                            cdl->AddRectFilled(rowMin, rowMax,
+                                ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b,
+                                        bgAlpha * backAlpha), 10.0f);
+                            const float markerX = std::clamp(centerX - row.text.x * 0.5f - 11.0f,
+                                                             rowMin.x + 5.0f, rowMax.x - 5.0f);
+                            const float markerH = std::max(14.0f, row.height - 12.0f);
+                            const float markerY = rowMin.y + (row.height - markerH) * 0.5f;
+                            cdl->AddRectFilled(ImVec2(markerX - 1.0f, markerY),
+                                               ImVec2(markerX + 1.0f, markerY + markerH),
+                                               ImColor(currentThemeAccent.r, currentThemeAccent.g,
+                                                       currentThemeAccent.b, (hovered || active ? 0.85f : 0.55f) * backAlpha),
+                                               1.0f);
+                        }
+                        ImFont* font = row.heading ? headingFont : regular;
                         const float textY = origin.y + row.offset + (row.heading ? 10.0f : 0.0f);
                         const ImColor color = row.heading
                             ? ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, backAlpha)
                             : ImColor(0.94f, 0.96f, 1.0f, 0.95f * backAlpha);
-                        cdl->AddText(font, font->FontSize * fontScale, ImVec2(textX, textY), color,
-                                     txt.data(), txt.data() + txt.size(), lyricsLayout.textWidth());
+                        lyricsLayout.drawCentered(cdl, i, font, centerX, textY, color);
                         if (row.heading) {
-                            const float lineHalfWidth = std::min(row.text.x + 24.0f, regionW - 20.0f) * 0.5f;
+                            const float lineHalfWidth = std::min(row.text.x + 16.0f, regionW - 24.0f) * 0.5f;
                             const float lineY = textY + row.text.y + 5.0f;
                             cdl->AddLine(ImVec2(centerX - lineHalfWidth, lineY), ImVec2(centerX + lineHalfWidth, lineY),
                                          ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.50f * backAlpha),
                                          scaleTier == 2 ? 2.0f : 1.5f);
                         }
                     }
-                    ImGui::SetCursorPosY(originY + lyricsLayout.offset(static_cast<int>(lyr.lines.size()), -1));
+                    if (hoveredLine < 0 && g_annotationActiveLine >= 0) {
+                        if (mouseOverCard) {
+                            g_annotationHoverTime = now;
+                        } else if (now - g_annotationHoverTime > 0.12) {
+                            g_annotationActiveLine = -1;
+                        }
+                    }
+                    ImGui::SetCursorPos(savedCursor);
+                    ImGui::SetCursorPosY(originY + lyricsLayout.offset(static_cast<int>(lyr.lines.size())));
                     ImGui::Dummy(ImVec2(1.0f, 20.0f));
                 }
 
+                const float scrollMax = ImGui::GetScrollMaxY();
+                const float currentScroll = ImGui::GetScrollY();
+                if (ImGui::IsWindowHovered() && io.MouseWheel != 0.0f && scrollMax > 0.0f) {
+                    if (followingKaraoke || now >= lyricsManualUntil) {
+                        manualScrollTarget = currentScroll;
+                    }
+                    const float step = std::clamp(contentH * 0.132f, 39.6f, 83.6f);
+                    manualScrollFrom = currentScroll;
+                    manualScrollTarget -= io.MouseWheel * step;
+                    manualScrollStarted = now;
+                    lyricsManualUntil = now + 2.2;
+                    followingKaraoke = false;
+                }
+
+                float nextScroll = currentScroll;
+                if (karaokeScroll >= 0.0f && now >= lyricsManualUntil) {
+                    const float target = std::round(std::clamp(karaokeScroll, 0.0f, scrollMax));
+                    if (!followingKaraoke || target != autoScrollTarget) {
+                        autoScrollFrom = currentScroll;
+                        autoScrollTarget = target;
+                        autoScrollStarted = now;
+                        autoScrollDuration = std::clamp(
+                            0.22f + std::abs(target - currentScroll) * 0.00055f, 0.22f, 0.48f);
+                        followingKaraoke = true;
+                    }
+                    const float progress = std::clamp(
+                        static_cast<float>(now - autoScrollStarted) / autoScrollDuration, 0.0f, 1.0f);
+                    nextScroll = ImLerp(autoScrollFrom, autoScrollTarget, Animation::smoothStep(progress));
+                } else {
+                    if (followingKaraoke) {
+                        manualScrollTarget = manualScrollFrom = currentScroll;
+                        followingKaraoke = false;
+                    }
+                    manualScrollTarget = std::clamp(manualScrollTarget, 0.0f, scrollMax);
+                    constexpr float manualScrollDuration = 0.18f;
+                    const float progress = std::clamp(
+                        static_cast<float>(now - manualScrollStarted) / manualScrollDuration, 0.0f, 1.0f);
+                    const float remaining = 1.0f - progress;
+                    nextScroll = ImLerp(manualScrollFrom, manualScrollTarget, 1.0f - remaining * remaining);
+                }
+                nextScroll = std::round(std::clamp(nextScroll, 0.0f, scrollMax));
+                if (nextScroll != currentScroll) {
+                    ImGui::SetScrollY(nextScroll);
+                    lastActiveTime = now;
+                }
                 ImGui::EndChild();
 
                 // Градиентные затухания сверху и снизу области прокрутки (растворение в матовую бумагу вкладыша)
@@ -4025,6 +4495,166 @@ int main() {
                 if (fontBase) ImGui::PopFont();
                 ImGui::End();
                 ImGui::PopStyleColor(7);
+
+                bool annotationCardLive = false;
+                if (lyr.status == LyricsStatus::FoundPlain && g_annotationActiveLine >= 0 &&
+                    g_annotationAnchorValid) {
+                    g_annotationCardSnapshot.clear();
+                    g_annotationCardAnyVerified = false;
+                    for (const auto& ann : lyr.annotations) {
+                        if (ann.lineStart >= 0 && ann.lineStart <= g_annotationActiveLine &&
+                            ann.lineEnd >= g_annotationActiveLine) {
+                            g_annotationCardSnapshot.push_back(ann);
+                            if (ann.verified) g_annotationCardAnyVerified = true;
+                        }
+                    }
+                    if (!g_annotationCardSnapshot.empty()) {
+                        annotationCardLive = true;
+                        g_annotationCardHasSnapshot = true;
+                    } else {
+                        g_annotationActiveLine = -1;
+                        g_annotationCardSnapshot.clear();
+                    }
+                }
+
+                if (annotationCardLive) {
+                    ImFont* bodyFont = g_fontMainMed ? g_fontMainMed : (g_fontMain ? g_fontMain : ImGui::GetFont());
+                    ImFont* smallFont = g_fontUiSmallBold ? g_fontUiSmallBold : bodyFont;
+                    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+                    const float padX = 16.0f, padY = 12.0f;
+                    float cardW = 360.0f;
+                    cardW = std::min(cardW, std::max(1.0f, disp.x - 24.0f));
+                    const float wrapW = std::max(80.0f, cardW - padX * 2.0f);
+                    auto measure = [&](ImFont* f, const std::string& s) -> float {
+                        if (!f || s.empty()) return 0.0f;
+                        return f->CalcTextSizeA(f->FontSize, 1e9f, wrapW, s.c_str()).y;
+                    };
+                    const float headerH = g_annotationCardAnyVerified
+                        ? (smallFont->FontSize + 5.0f)
+                        : smallFont->FontSize;
+                    float estimatedH = padY * 2.0f + headerH + 4.0f;
+                    for (size_t ai = 0; ai < g_annotationCardSnapshot.size(); ++ai) {
+                        if (ai > 0) estimatedH += 12.0f;
+                        const auto& ann = g_annotationCardSnapshot[ai];
+                        estimatedH += measure(smallFont, ann.fragment) + 2.0f + measure(bodyFont, ann.text);
+                    }
+                    const float maxH = std::max(1.0f, disp.y - 24.0f);
+                    const float cardH = std::min(std::max(estimatedH + 10.0f, 76.0f), maxH);
+                    float cardX = g_annotationAnchor.x + 18.0f;
+                    float cardY = g_annotationAnchor.y - cardH * 0.45f;
+                    cardX = std::clamp(cardX, 10.0f, std::max(10.0f, disp.x - cardW - 10.0f));
+                    cardY = std::clamp(cardY, 10.0f, std::max(10.0f, disp.y - cardH - 10.0f));
+                    g_annotationCardRectMin = ImVec2(cardX, cardY);
+                    g_annotationCardRectMax = ImVec2(cardX + cardW, cardY + cardH);
+                    g_annotationCardRectValid = true;
+                } else {
+                    g_annotationCardRectValid = false;
+                }
+
+                if (g_annotationCardHasSnapshot) {
+                    const float target = annotationCardLive ? 1.0f : 0.0f;
+                    g_annotationCardAnim = Animation::follow(g_annotationCardAnim, target,
+                                                             Animation::followWeight(18.0f, dt));
+                    const float appear = Animation::smoothStep(std::clamp(g_annotationCardAnim, 0.0f, 1.0f));
+                    const ImVec4 cardAcc(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f);
+                    const float cardAlpha = backAlpha * appear;
+                    const float cardW = g_annotationCardRectMax.x - g_annotationCardRectMin.x;
+                    const float cardH = g_annotationCardRectMax.y - g_annotationCardRectMin.y;
+                    const float padX = 16.0f, padY = 12.0f;
+                    const ImVec2 cardPos(g_annotationCardRectMin.x + (1.0f - appear) * 8.0f,
+                                         g_annotationCardRectMin.y + (1.0f - appear) * 2.0f);
+                    ImGui::SetNextWindowPos(cardPos);
+                    ImGui::SetNextWindowSize(ImVec2(cardW, cardH));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 15.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 2.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(cardAcc.x, cardAcc.y, cardAcc.z, 0.34f * cardAlpha));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.945f, 0.962f, 1.0f, 0.97f * cardAlpha));
+                    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(cardAcc.x, cardAcc.y, cardAcc.z, 0.35f * cardAlpha));
+                    if (ImGui::Begin("##GeniusAnnotationCard", nullptr,
+                                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNav |
+                                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground |
+                                     ImGuiWindowFlags_Tooltip)) {
+                        ImDrawList* adl = ImGui::GetWindowDrawList();
+                        const ImVec2 wpos = ImGui::GetWindowPos();
+                        const ImVec2 wsize = ImGui::GetWindowSize();
+                        adl->AddRectFilled(wpos, ImVec2(wpos.x + wsize.x, wpos.y + wsize.y),
+                                           ImColor(0.048f, 0.058f, 0.082f, 0.96f * cardAlpha), 15.0f);
+                        adl->AddRect(wpos, ImVec2(wpos.x + wsize.x, wpos.y + wsize.y),
+                                     ImColor(cardAcc.x, cardAcc.y, cardAcc.z, 0.34f * cardAlpha),
+                                     15.0f, 0, 1.0f);
+                        if (appear > 0.002f) {
+                            const ImVec2 headerOrigin = ImGui::GetCursorScreenPos();
+                            if (g_fontUiSmallBold) ImGui::PushFont(g_fontUiSmallBold);
+                            ImGui::TextColored(ImVec4(cardAcc.x, cardAcc.y, cardAcc.z, 0.95f * cardAlpha), "ПОЯСНЕНИЕ");
+                            const ImVec2 titleMin = ImGui::GetItemRectMin();
+                            const ImVec2 titleSize = ImGui::GetItemRectSize();
+                            float headerH = titleSize.y;
+                            if (g_annotationCardAnyVerified) {
+                                const char* badgeText = "Verified";
+                                const ImVec2 ts = ImGui::CalcTextSize(badgeText);
+                                const float bw = ts.x + 14.0f;
+                                const float bh = ts.y + 5.0f;
+                                const ImVec2 bp(titleMin.x + titleSize.x + 8.0f,
+                                                titleMin.y + (titleSize.y - bh) * 0.5f);
+                                adl->AddRectFilled(bp, ImVec2(bp.x + bw, bp.y + bh),
+                                                   ImColor(cardAcc.x, cardAcc.y, cardAcc.z, 0.14f * cardAlpha), bh * 0.5f);
+                                adl->AddRect(bp, ImVec2(bp.x + bw, bp.y + bh),
+                                             ImColor(cardAcc.x, cardAcc.y, cardAcc.z, 0.38f * cardAlpha), bh * 0.5f,
+                                             0, 1.0f);
+                                adl->AddText(ImVec2(bp.x + 7.0f, bp.y + 2.5f),
+                                             ImColor(std::min(1.0f, cardAcc.x + 0.12f),
+                                                     std::min(1.0f, cardAcc.y + 0.12f),
+                                                     std::min(1.0f, cardAcc.z + 0.12f), 0.95f * cardAlpha),
+                                             badgeText);
+                                headerH = std::max(headerH, bh);
+                            }
+                            if (g_fontUiSmallBold) ImGui::PopFont();
+
+                            const float closeSz = 24.0f;
+                            ImGui::SetCursorScreenPos(ImVec2(wpos.x + wsize.x - padX - closeSz,
+                                                             wpos.y + padY - 5.0f));
+                            if (IconButton("##CloseAnnotationCard", IconType::CloseWin, ImVec2(closeSz, closeSz),
+                                           false, cardAcc, cardAlpha)) {
+                                g_annotationActiveLine = -1;
+                                annotationCardLive = false;
+                            }
+                            ImGui::SetCursorScreenPos(ImVec2(headerOrigin.x, headerOrigin.y + headerH + 4.0f));
+
+                            for (size_t ai = 0; ai < g_annotationCardSnapshot.size(); ++ai) {
+                                const LyricAnnotation& ann = g_annotationCardSnapshot[ai];
+                                if (ai > 0) ImGui::Dummy(ImVec2(1.0f, 8.0f));
+                                if (!ann.fragment.empty()) {
+                                    if (g_fontUiSmallBold) ImGui::PushFont(g_fontUiSmallBold);
+                                    ImGui::PushTextWrapPos(0.0f);
+                                    ImGui::TextColored(ImVec4(cardAcc.x, cardAcc.y, cardAcc.z, 0.86f * cardAlpha),
+                                                       "%s", ann.fragment.c_str());
+                                    ImGui::PopTextWrapPos();
+                                    if (g_fontUiSmallBold) ImGui::PopFont();
+                                }
+                                if (g_fontMainMed) ImGui::PushFont(g_fontMainMed);
+                                ImGui::PushTextWrapPos(0.0f);
+                                ImGui::TextUnformatted(ann.text.c_str());
+                                ImGui::PopTextWrapPos();
+                                if (g_fontMainMed) ImGui::PopFont();
+                            }
+                        }
+                    }
+                    ImGui::End();
+                    ImGui::PopStyleColor(4);
+                    ImGui::PopStyleVar(4);
+
+                    if (!annotationCardLive && g_annotationCardAnim < 0.01f) {
+                        g_annotationCardHasSnapshot = false;
+                        g_annotationCardSnapshot.clear();
+                        g_annotationCardRectValid = false;
+                        g_annotationCardAnim = 0.0f;
+                    }
+                }
             }
         }
 
@@ -4035,7 +4665,7 @@ int main() {
             auto considerHover = [&](int index) {
                 if (index < 0 || index >= static_cast<int>(g_hoverWeights.size()) ||
                     g_hoverWeights[index] <= bestHoverWeight) return;
-                const auto slot = std::lower_bound(g_visibleIndices.begin(), g_visibleIndices.end(), index);
+                const auto slot = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), index);
                 if (slot != g_visibleIndices.end() && *slot == index) {
                     bestHoverWeight = g_hoverWeights[index];
                     bestHoverSlot = static_cast<int>(slot - g_visibleIndices.begin());
@@ -4110,7 +4740,6 @@ int main() {
         const float itemH = 30.0f;
         const float itemY = (topBarH - itemH) * 0.5f;
 
-        // Левая капсула: кнопка случайного включения песни (Рулетка), стилизованная точно так же, как кнопки управления окном
         const float leftCtrlW = 50.0f;
         ImGui::SetNextWindowPos(ImVec2(18.0f, topBarY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
@@ -4121,6 +4750,7 @@ int main() {
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoScrollbar);
         {
+            DrawWindowMaterial(rouletteLight);
             const float btnW = 32.0f;
             const float btnH = 30.0f;
             const float bx = (leftCtrlW - btnW) * 0.5f;
@@ -4139,8 +4769,7 @@ int main() {
         ImGui::End();
         ImGui::PopStyleColor(2);
 
-        // Вторая левая капсула: кнопка Настроек (Шестерёнка), прямо под кнопкой рулетки
-        const float setPillX = 18.0f + leftCtrlW + 4.0f;
+        const float setPillX = 18.0f + leftCtrlW + 6.0f;
         const float setPillY = topBarY;
         ImGui::SetNextWindowPos(ImVec2(setPillX, setPillY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
@@ -4151,6 +4780,7 @@ int main() {
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoScrollbar);
         {
+            DrawWindowMaterial(gearLight);
             const float btnW = 32.0f;
             const float btnH = 30.0f;
             const float bx = (leftCtrlW - btnW) * 0.5f;
@@ -4175,68 +4805,57 @@ int main() {
         if (g_settingsAnimProgress > 0.005f) {
             const float setEase = Animation::smoothStep(g_settingsAnimProgress);
             float setWinW = 380.0f;
-            float setWinH = 382.0f;
             float startX = 18.0f + leftCtrlW + 10.0f;
             float curWinX = startX - (1.0f - setEase) * 20.0f;
             float curWinY = topBarY + topBarH + 8.0f;
 
             ImGui::SetNextWindowPos(ImVec2(curWinX, curWinY), ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(setWinW, setWinH), ImGuiCond_Always);
+            const float maxHeight = std::max(1.0f, io.DisplaySize.y - curWinY - 8.0f);
+            ImGui::SetNextWindowSize(ImVec2(setWinW, 0.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSizeConstraints(ImVec2(setWinW, 1.0f), ImVec2(setWinW, maxHeight));
 
-            glm::vec3 setAcc = renderer.getAccentAtScreenPos(glm::vec2(curWinX + setWinW * 0.5f, curWinY + setWinH * 0.5f));
+            const float sampleX = curWinX + setWinW * 0.5f;
+            const float sampleY = curWinY + std::min(maxHeight * 0.5f, 150.0f);
+            glm::vec3 setAcc = renderer.getAccentAtScreenPos(glm::vec2(sampleX, sampleY));
 
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 16.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 9.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 9.0f));
 
-            const float settingsLight = surfaceLight(curWinX + setWinW * 0.5f, curWinY + setWinH * 0.5f);
+            const float settingsLight = surfaceLight(sampleX, sampleY);
             const ImVec4 settingsInk = ImLerp(ImVec4(0.85f, 0.88f, 0.95f, setEase), ImVec4(0.13f, 0.16f, 0.22f, setEase), settingsLight);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.96f * setEase),
-                                  ImVec4(0.96f, 0.97f, 0.98f, 0.74f * setEase),
+                                  ImVec4(0.96f, 0.97f, 0.98f, 0.88f * setEase),
                                   settingsLight));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.40f * setEase));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImLerp(ImVec4(1, 1, 1, 0.13f * setEase), ImVec4(0.13f, 0.16f, 0.22f, 0.16f * setEase), settingsLight));
             ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.95f, 0.97f, 1.0f, setEase), settingsInk, settingsLight));
 
             ImGui::Begin("##PlayerSettingsFlyout", nullptr,
                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
             {
-                ImDrawList* sdl = ImGui::GetWindowDrawList();
-                ImVec2 swp = ImGui::GetWindowPos();
-                float scrollY = ImGui::GetScrollY();
+                DrawWindowMaterial(settingsLight, setEase);
+                const float contentWidth = ImGui::GetContentRegionAvail().x;
+                const float contentRight = ImGui::GetCursorPosX() + contentWidth;
+                const ImVec4 accent(setAcc.r, setAcc.g, setAcc.b, 1.0f);
+                constexpr float controlH = 24.0f;
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                    ImVec2(8.0f, std::max(0.0f, (controlH - ImGui::GetFontSize()) * 0.5f)));
 
-                // Шапка настроек
-                ImGui::SetCursorPos(ImVec2(18.0f, 14.0f));
-                ImGui::TextColored(ImLerp(ImVec4(setAcc.r, setAcc.g, setAcc.b, setEase), settingsInk, settingsLight), "НАСТРОЙКИ");
-
-                // Кнопка закрытия [X]
-                ImGui::SetCursorPos(ImVec2(setWinW - 32.0f, 10.0f));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.08f * setEase));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.22f, 0.28f, 0.85f * setEase));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.75f, 0.15f, 0.20f, 0.95f * setEase));
-                if (ImGui::Button("X##CloseSettings", ImVec2(22.0f, 22.0f))) {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(settingsInk, "Сглаживание сцены");
+                ImGui::SameLine(contentRight - controlH);
+                if (IconButton("##CloseSettings", IconType::CloseWin, ImVec2(controlH, controlH),
+                               false, accent, setEase, false, 0.0f, settingsLight)) {
                     g_showSettingsWindow = false;
                     lastActiveTime = now;
                 }
-                ImGui::PopStyleColor(3);
 
-                // Акцентная линия разделителя — синхронно перемещается при скролле настроек
-                sdl->AddLine(
-                    ImVec2(swp.x + 16.0f, swp.y + 40.0f - scrollY),
-                    ImVec2(swp.x + setWinW - 16.0f, swp.y + 40.0f - scrollY),
-                    ImColor(setAcc.r, setAcc.g, setAcc.b, 0.25f * setEase),
-                    1.0f
-                );
-
-                ImGui::SetCursorPosY(48.0f);
-
-                // 1. Сглаживание (Anti-aliasing)
-                ImGui::TextColored(settingsInk, "Сглаживание сцены:");
                 AAMode curAA = renderer.getAAMode();
-                const float segW = (setWinW - 36.0f - 12.0f) / 3.0f;
+                const float segW = (contentWidth - 16.0f) / 3.0f;
                 const float segH = 26.0f;
 
-                auto renderSegBtn = [&](const char* label, const char* id, bool isSel, AAMode targetMode) {
+                auto renderSegBtn = [&](const char* id, bool isSel, AAMode targetMode) {
                     ImVec4 btnBg = isSel
                         ? ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.85f * setEase)
                         : ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.07f * setEase), ImVec4(0.12f, 0.15f, 0.20f, 0.12f * setEase), settingsLight);
@@ -4253,91 +4872,78 @@ int main() {
                     if (ImGui::Button(id, ImVec2(segW, segH))) {
                         renderer.setAAMode(targetMode);
                         g_savedAAMode = targetMode;
-                                saveSettingsToDisk(audio);
+                        saveSettingsToDisk(audio);
                         lastActiveTime = now;
                     }
                     ImGui::PopStyleVar();
                     ImGui::PopStyleColor(4);
                 };
 
-                renderSegBtn("2x MSAA", "2x MSAA##AA_MSAA", curAA == AAMode::MSAA, AAMode::MSAA);
-                ImGui::SameLine(0, 6.0f);
-                renderSegBtn("FXAA", "FXAA##AA_FXAA", curAA == AAMode::FXAA, AAMode::FXAA);
-                ImGui::SameLine(0, 6.0f);
-                renderSegBtn("Выкл", "Выкл##AA_OFF", curAA == AAMode::Off, AAMode::Off);
+                renderSegBtn("2x MSAA##AA_MSAA", curAA == AAMode::MSAA, AAMode::MSAA);
+                ImGui::SameLine(0, 8.0f);
+                renderSegBtn("FXAA##AA_FXAA", curAA == AAMode::FXAA, AAMode::FXAA);
+                ImGui::SameLine(0, 8.0f);
+                renderSegBtn("Выкл##AA_OFF", curAA == AAMode::Off, AAMode::Off);
 
-                ImGui::Spacing();
 
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Светлая тема:");
-                ImGui::SameLine(setWinW - 66.0f);
-                if (AnimatedToggle("##LightThemeToggle", &g_lightTheme, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                ImGui::PushStyleColor(ImGuiCol_Separator, ImGui::GetStyleColorVec4(ImGuiCol_Border));
+                ImGui::Separator();
+                ImGui::PopStyleColor();
+
+                auto settingsToggle = [&](const char* label, const char* id, bool& value) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(settingsInk, "%s", label);
+                    ImGui::SameLine(contentRight - 46.0f);
+                    return AnimatedToggle(id, &value, accent, setEase, settingsLight);
+                };
+
+                if (settingsToggle("Светлая тема", "##LightThemeToggle", g_lightTheme)) {
                     g_screenBlur.reusable = false;
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
-                ImGui::Spacing();
 
                 // 2. Отражения под боксами
                 bool reflOn = renderer.isReflectionsEnabled();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Отражения под боксами:");
-                ImGui::SameLine(setWinW - 66.0f);
-                if (AnimatedToggle("##ReflToggle", &reflOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                if (settingsToggle("Отражения под боксами", "##ReflToggle", reflOn)) {
                     renderer.setReflectionsEnabled(reflOn);
                     g_savedReflections = reflOn;
-                        saveSettingsToDisk(audio);
+                    saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
 
-                ImGui::Spacing();
 
                 // 3. Жирный шрифт интерфейса
                 bool boldOn = g_boldInterfaceFont;
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Жирный шрифт интерфейса:");
-                ImGui::SameLine(setWinW - 66.0f);
-                if (AnimatedToggle("##BoldToggle", &boldOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                if (settingsToggle("Жирный шрифт интерфейса", "##BoldToggle", boldOn)) {
                     g_boldInterfaceFont = boldOn;
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
 
-                ImGui::Spacing();
 
                 // 4. Параллакс камеры
                 bool parallaxOn = renderer.isParallaxEnabled();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Параллакс камеры:");
-                ImGui::SameLine(setWinW - 66.0f);
-                if (AnimatedToggle("##ParallaxToggle", &parallaxOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                if (settingsToggle("Параллакс камеры", "##ParallaxToggle", parallaxOn)) {
                     renderer.setParallaxEnabled(parallaxOn);
                     g_savedParallax = parallaxOn;
-                        saveSettingsToDisk(audio);
+                    saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
 
-                ImGui::Spacing();
 
                 // 5. Плавный переход между треками
                 bool crossfadeOn = audio.isCrossfadeEnabled();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Плавный переход между треками:");
-                ImGui::SameLine(setWinW - 66.0f);
-                if (AnimatedToggle("##CrossfadeToggle", &crossfadeOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                if (settingsToggle("Плавный переход между треками", "##CrossfadeToggle", crossfadeOn)) {
                     audio.setCrossfadeEnabled(crossfadeOn);
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
 
-                ImGui::Spacing();
 
                 // 6. Улучшение звука (Студийный Crystalizer + 32-bit Soft Limiter)
                 bool enhanceOn = audio.isAudioEnhanceEnabled();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Улучшение звука:");
-                ImGui::SameLine(setWinW - 66.0f);
-                if (AnimatedToggle("##AudioEnhanceToggle", &enhanceOn, ImVec4(setAcc.r, setAcc.g, setAcc.b, 1.0f), setEase)) {
+                if (settingsToggle("Улучшение звука", "##AudioEnhanceToggle", enhanceOn)) {
                     audio.setAudioEnhanceEnabled(enhanceOn);
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
@@ -4345,7 +4951,10 @@ int main() {
                 if (ImGui::IsItemHovered()) {
                     showItemTooltip("Студийный Crystalizer (воздух и прозрачность) + 32-bit Soft Limiter (защита от клиппинга)");
                 }
+                ImGui::PopStyleVar();
             }
+            const ImVec2 settingsPos = ImGui::GetWindowPos();
+            const ImVec2 settingsSize = ImGui::GetWindowSize();
             ImGui::End();
             ImGui::PopStyleColor(3);
             ImGui::PopStyleVar(3);
@@ -4353,7 +4962,8 @@ int main() {
             // Клик снаружи закрывает окно
             if (ImGui::IsMouseClicked(0)) {
                 ImVec2 m = io.MousePos;
-                bool inSetWin = (m.x >= curWinX && m.x <= curWinX + setWinW && m.y >= curWinY && m.y <= curWinY + setWinH);
+                bool inSetWin = (m.x >= settingsPos.x && m.x <= settingsPos.x + settingsSize.x &&
+                                      m.y >= settingsPos.y && m.y <= settingsPos.y + settingsSize.y);
                 bool inSetPill = (m.x >= setPillX && m.x <= setPillX + leftCtrlW && m.y >= setPillY && m.y <= setPillY + topBarH);
                 if (!inSetWin && !inSetPill) {
                     g_showSettingsWindow = false;
@@ -4362,6 +4972,13 @@ int main() {
             }
         }
 
+        static float yandexDropdownHeight = 0.0f;
+        static float dropdownFrom = 0.0f;
+        static float dropdownTarget = 0.0f;
+        static double dropdownStarted = 0.0;
+        static std::shared_ptr<const YmSearchResult> dropdownResult;
+        static std::string dropdownQuery;
+        static bool resetDropdownScroll = false;
         const float topBarW = 890.0f;
         ImGui::SetNextWindowPos(ImVec2((w - topBarW) * 0.5f, topBarY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(topBarW, topBarH), ImGuiCond_Always);
@@ -4372,34 +4989,39 @@ int main() {
         const ImVec4 topInk(0.14f, 0.17f, 0.22f, 1.0f);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.90f),
                               ImVec4(0.82f + 0.14f * topBarAcc.r, 0.83f + 0.14f * topBarAcc.g, 0.85f + 0.14f * topBarAcc.b, 0.63f), topLight));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImLerp(ImVec4(1, 1, 1, 0.13f),
+                                                    ImVec4(0.20f, 0.23f, 0.30f, 0.13f), topLight));
         ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.95f, 0.96f, 0.99f, 1.0f), topInk, topLight));
-        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImLerp(ImVec4(0.52f, 0.56f, 0.65f, 1.0f), ImVec4(0.28f, 0.32f, 0.38f, 1.0f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImLerp(ImVec4(0.64f, 0.68f, 0.76f, 1.0f), ImVec4(0.34f, 0.38f, 0.44f, 1.0f), topLight));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(topBarAcc.r * 0.8f, topBarAcc.g * 0.8f, topBarAcc.b * 0.8f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.08f), ImVec4(0.12f, 0.15f, 0.20f, 0.08f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.08f), kLightSearchSurface, topLight));
 
         float fontH = ImGui::GetFontSize();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, (itemH - fontH) * 0.5f));
 
         ImGui::Begin("TopBarClean", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+        DrawWindowMaterial(topLight);
 
         float curX = 10.0f;
         ImVec4 accCol(topBarAcc.r, topBarAcc.g, topBarAcc.b, 1.0f);
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImVec4(1, 1, 1, 0.10f), kLightSearchSurface, topLight));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(ImVec4(1, 1, 1, 0.20f), ImVec4(0.12f, 0.15f, 0.20f, 0.20f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImLerp(ImVec4(1, 1, 1, 0.26f), ImVec4(0.12f, 0.15f, 0.20f, 0.26f), topLight));
         if (ImGui::Button("+ Файлы", ImVec2(74.0f, itemH))) {
             fileDialog = FileDialog::Tracks;
         }
-        ImGui::PopStyleColor();
+        ImGui::PopStyleColor(3);
         curX += 74.0f + 6.0f;
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.10f), ImVec4(0.12f, 0.15f, 0.20f, 0.10f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.10f), kLightSearchSurface, topLight));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.20f), ImVec4(0.12f, 0.15f, 0.20f, 0.20f), topLight));
         if (ImGui::Button("+ Папка", ImVec2(74.0f, itemH))) {
             fileDialog = FileDialog::Folder;
@@ -4411,7 +5033,7 @@ int main() {
         std::string ymUser = YandexMusicManager::instance().getUserName();
         const float ymBtnW = 34.0f;
 
-        const float toggleW = 144.0f;
+        const float toggleW = kSearchToggleWidth;
 
         char countBuf[32];
         std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
@@ -4425,24 +5047,49 @@ int main() {
         if (searchW < 120.0f) searchW = 120.0f;
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
+        const ImVec4 searchSurface = ImLerp(ImVec4(0.145f, 0.155f, 0.195f, 1),
+                                            ImVec4(0.83f, 0.85f, 0.88f, 1), topLight);
+        const ImVec4 searchBorder = ImLerp(ImVec4(1, 1, 1, 0.12f),
+                                           ImVec4(0.13f, 0.16f, 0.22f, 0.15f), topLight);
+        constexpr float searchRadius = 11.0f;
+        const bool attachedSearch = yandexDropdownHeight >= 2.0f;
+        if (attachedSearch) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImVec2 min = ImGui::GetCursorScreenPos();
+            const float panelTop = min.y + itemH - 1.0f;
+            const float barBottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
+            const float joinBottom = std::min(barBottom, panelTop + std::floor(yandexDropdownHeight));
+            const ImVec2 joinMax(min.x + searchW, joinBottom);
+            // Paint through the top bar's lower border, even when it is above the results in draw order.
+            dl->PushClipRect(min, joinMax, false);
+            dl->AddRectFilled(min, joinMax, ImColor(searchSurface), searchRadius, ImDrawFlags_RoundCornersTop);
+            const ImVec2 borderMax(joinMax.x, joinMax.y + 2.0f);
+            dl->AddRect(min, borderMax, ImColor(searchBorder), searchRadius, ImDrawFlags_RoundCornersTop);
+            dl->PopClipRect();
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+        }
+
         ImGui::SetNextItemWidth(searchW);
         if (g_focusSearchInput) {
             ImGui::SetKeyboardFocusHere();
             g_focusSearchInput = false;
         }
-        const char* searchHint = (g_searchSource == SearchSource::Yandex)
-            ? "Поиск в Яндекс Музыке..."
-            : "Поиск по медиатеке...";
+        const char* searchHint = g_searchSource == SearchSource::SoundCloud ? "Поиск в SoundCloud…" :
+            g_searchSource == SearchSource::Yandex ? "Поиск в Яндекс Музыке…" : "Поиск по медиатеке…";
         if (ImGui::InputTextWithHint("##SearchInput", searchHint, g_searchQuery, sizeof(g_searchQuery), ImGuiInputTextFlags_EnterReturnsTrue)) {
             g_searchDirty = true;
-            if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
+            if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                 submitYandexSearch();
             }
         } else if (ImGui::IsItemEdited()) {
             g_searchDirty = true;
         }
 
-        bool searchActive = ImGui::IsItemActive();
+        const ImVec2 searchMin = ImGui::GetItemRectMin();
+        const ImVec2 searchMax = ImGui::GetItemRectMax();
+        const bool searchActive = ImGui::IsItemActive();
+        if (attachedSearch) ImGui::PopStyleColor();
+        if (ImGui::IsItemClicked()) g_onlineSearchDismissed = false;
         ImGui::PushStyleColor(ImGuiCol_PopupBg, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_PopupBg),
                                                     ImVec4(0.95f, 0.96f, 0.98f, 0.97f), topLight));
         if (ImGui::BeginPopupContextItem("##SearchInputCtx")) {
@@ -4451,7 +5098,7 @@ int main() {
                 if (!clip.empty()) {
                     strncpy_s(g_searchQuery, sizeof(g_searchQuery), clip.c_str(), _TRUNCATE);
                     g_searchDirty = true;
-                    if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
+                    if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                         submitYandexSearch();
                     }
                 }
@@ -4473,14 +5120,12 @@ int main() {
             if (!clip.empty()) {
                 strncpy_s(g_searchQuery, sizeof(g_searchQuery), clip.c_str(), _TRUNCATE);
                 g_searchDirty = true;
-                if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
+                if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                     submitYandexSearch();
                 }
             }
         }
 
-        ImVec2 searchMin = ImGui::GetItemRectMin();
-        ImVec2 searchMax = ImGui::GetItemRectMax();
         curX += searchW + 6.0f;
 
         if (hasClearBtn) {
@@ -4499,7 +5144,7 @@ int main() {
             g_searchDirty = true;
             lastActiveTime = now;
             resetYandexSearch();
-            if (g_searchSource == SearchSource::Yandex && g_searchQuery[0] != '\0') {
+            if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                 submitYandexSearch();
             }
         }
@@ -4507,7 +5152,7 @@ int main() {
 
         // Кнопка Яндекс Музыки (аккуратная круглая иконка со статусом)
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        if (DrawYandexAuthButton("##YmTopAuthBtn", ImVec2(ymBtnW, itemH), ymAuth, ymUser, 1.0f)) {
+        if (DrawYandexAuthButton("##YmTopAuthBtn", ImVec2(ymBtnW, itemH), ymAuth, ymUser, 1.0f, topLight)) {
             g_showYmAuthModal = true;
         }
 
@@ -4518,204 +5163,260 @@ int main() {
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(8);
 
-        // ------------------ ОНЛАЙН-РЕЗУЛЬТАТЫ ЯНДЕКС МУЗЫКИ (ВСПЛЫВАЮЩИЙ СПИСОК) ------------------
+        // Results use the search field's exact bounds and share its surface.
+        constexpr float rowH = 46.0f;
+        constexpr float rowGap = 4.0f;
+        const bool hasOnlineQuery = g_searchSource != SearchSource::Local && !g_ymSubmittedQuery.empty() &&
+                                    g_ymSubmittedQuery == g_searchQuery;
+        if (hasOnlineQuery && attachedSearch && !g_onlineSearchDismissed &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const ImVec2 toolbarMin((w - topBarW) * 0.5f, topBarY);
+            const ImVec2 toolbarMax(toolbarMin.x + topBarW, toolbarMin.y + topBarH);
+            const ImVec2 resultsMin(searchMin.x, searchMax.y - 1.0f);
+            const ImVec2 resultsMax(searchMax.x, resultsMin.y + std::floor(yandexDropdownHeight));
+            const bool overToolbar = ImGui::IsMouseHoveringRect(toolbarMin, toolbarMax, false);
+            const bool overResults = ImGui::IsMouseHoveringRect(resultsMin, resultsMax, false);
+            g_onlineSearchDismissed = !overToolbar && !overResults;
+        }
+        const bool showYandexResults = hasOnlineQuery && !g_onlineSearchDismissed;
         bool yandexSearchPending = false;
-        static std::vector<std::wstring_view> visibleThumbnails;
-        visibleThumbnails.clear();
-        if (g_searchSource == SearchSource::Yandex && !g_ymSubmittedQuery.empty() && g_ymSubmittedQuery == g_searchQuery) {
-            auto& yandex = YandexMusicManager::instance();
-            const auto result = yandex.getSearchResult();
-            const auto& ymResults = result->tracks;
-            yandexSearchPending = result->pending;
-            const auto& searchError = result->error;
-            float popupW = std::clamp(searchMax.x - searchMin.x + 160.0f, 540.0f, 720.0f);
-            float popupH = std::clamp(64.0f + static_cast<float>(ymResults.size()) * 48.0f, 100.0f, 400.0f);
-
-            ImGui::SetNextWindowPos(ImVec2(searchMin.x - 30.0f, searchMax.y + 8.0f), ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(popupW, popupH), ImGuiCond_Always);
-
-            const float resultsLight = surfaceLight(searchMin.x - 30.0f + popupW * 0.5f, searchMax.y + 8.0f + popupH * 0.5f);
-            const auto resultsInk = [&](const ImVec4& dark) { return ImLerp(dark, ImVec4(0.17f, 0.19f, 0.23f, dark.w), resultsLight); };
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.96f), ImVec4(0.96f, 0.96f, 0.96f, 0.97f), resultsLight));
-            ImGui::PushStyleColor(ImGuiCol_Text, resultsInk(ImVec4(0.94f, 0.96f, 1, 1)));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.40f));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
-
-            ImGuiWindowFlags ddFlags = ImGuiWindowFlags_NoTitleBar |
-                                      ImGuiWindowFlags_NoResize |
-                                      ImGuiWindowFlags_NoMove |
-                                      ImGuiWindowFlags_NoFocusOnAppearing |
-                                      ImGuiWindowFlags_NoNavFocus |
-                                      ImGuiWindowFlags_NoBringToFrontOnFocus;
-
-            ImGui::Begin("##YmOnlineSearchResultsDropdown", nullptr, ddFlags);
-
-            ImDrawList* ddl = ImGui::GetWindowDrawList();
-            ImVec2 dropHeaderP = ImGui::GetCursorScreenPos();
-
-            // Круглая иконка Яндекса в шапке выпадающего списка
-            ImVec2 dIconC(dropHeaderP.x + 10.0f, dropHeaderP.y + 10.0f);
-            ddl->AddCircleFilled(dIconC, 8.5f, ImColor(0.988f, 0.235f, 0.118f, 1.0f), 24);
-            if (g_fontMainBold) {
-                const char* letter = "Я";
-                ImVec2 tSz = g_fontMainBold->CalcTextSizeA(12.5f, FLT_MAX, -1.0f, letter);
-                ddl->AddText(g_fontMainBold, 12.5f,
-                             ImVec2(dIconC.x - tSz.x * 0.5f, dIconC.y - tSz.y * 0.5f - 0.5f),
-                             ImColor(1.0f, 1.0f, 1.0f, 1.0f), letter);
+        float targetDropdownHeight = 0.0f;
+        if (showYandexResults) {
+            if (dropdownQuery != g_ymSubmittedQuery) {
+                dropdownQuery = g_ymSubmittedQuery;
+                resetDropdownScroll = true;
             }
-
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 26.0f);
-            ImGui::TextColored(resultsInk(ImVec4(0.98f, 0.99f, 1.0f, 1.0f)), "Яндекс Музыка");
-            ImGui::SameLine();
-            if (yandexSearchPending) {
-                float pulse = 0.5f + 0.5f * sinf(static_cast<float>(glfwGetTime()) * 5.0f);
-                ImVec4 pulseCol = ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.6f + 0.4f * pulse);
-                ImGui::TextColored(ImLerp(pulseCol, ImVec4(pulseCol.x * 0.59f, pulseCol.y * 0.59f, pulseCol.z * 0.59f, pulseCol.w), resultsLight), "Поиск по каталогу...");
-            } else if (!searchError.empty()) {
-                ImGui::TextColored(resultsInk(ImVec4(0.98f, 0.60f, 0.56f, 1.0f)), "Ошибка поиска");
-                ImGui::TextWrapped("%s", searchError.c_str());
-            } else if (ymResults.empty()) {
-                ImGui::TextColored(resultsInk(ImVec4(0.60f, 0.65f, 0.78f, 1)), "Ничего не найдено");
-            } else {
-                ImGui::TextColored(resultsInk(ImVec4(0.60f, 0.65f, 0.78f, 1.0f)), "(найдено: %d)", static_cast<int>(ymResults.size()));
+            dropdownResult = YandexMusicManager::instance().getSearchResult();
+            yandexSearchPending = dropdownResult->pending;
+            const float headerHeight = ImGui::GetTextLineHeight() + 17.0f;
+            const float room = std::clamp(io.DisplaySize.y - searchMax.y - 24.0f, 0.0f, 364.0f);
+            float contentHeight = headerHeight;
+            if (!dropdownResult->tracks.empty()) {
+                contentHeight += static_cast<float>(dropdownResult->tracks.size()) * (rowH + rowGap) + 10.0f;
+            } else if (!dropdownResult->error.empty()) {
+                contentHeight += ImGui::CalcTextSize(dropdownResult->error.c_str(), nullptr, false,
+                                                      searchMax.x - searchMin.x - 24.0f).y + 8.0f;
             }
-
-            ImGui::SameLine(popupW - 140.0f);
-            ImGui::TextColored(resultsInk(ImVec4(0.48f, 0.52f, 0.64f, 0.90f)), "[Esc] Закрыть");
-
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::BeginChild("##YmTrackListScroll", ImVec2(0, 0), false, ImGuiWindowFlags_AlwaysVerticalScrollbar);
-            constexpr float rowH = 50.0f;
-            ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(ymResults.size()), rowH + ImGui::GetStyle().ItemSpacing.y);
-            while (clipper.Step()) {
-                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-                const auto& t = ymResults[row];
-                int shelfIdx = findTrackByYmId(t.id);
-                bool onShelf = (shelfIdx >= 0);
-                bool isDownloading = YandexMusicManager::instance().isTrackDownloading(t.id);
-                std::string durStr = formatTime(static_cast<float>(t.duration));
-
-                std::string itemTitle = truncateUtf8(t.title, 34);
-                std::string itemArtist = truncateUtf8(t.artist + (t.album.empty() ? "" : " - " + t.album), 38);
-
-                std::string rowId = "##ym_track_" + t.id;
-                ImGui::PushID(rowId.c_str());
-
-                float availW = ImGui::GetContentRegionAvail().x;
-                ImVec2 rowPos = ImGui::GetCursorScreenPos();
-
-                bool rowClicked = ImGui::InvisibleButton("##RowClick", ImVec2(availW, rowH));
-                bool isRowHovered = ImGui::IsItemHovered();
-
-                ImDrawList* listDl = ImGui::GetWindowDrawList();
-
-                // Отрисовка фона строки с эффектом подсветки при наведении
-                if (isRowHovered) {
-                    listDl->AddRectFilled(rowPos, ImVec2(rowPos.x + availW, rowPos.y + rowH),
-                                          ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.16f), 8.0f);
-                    listDl->AddRect(rowPos, ImVec2(rowPos.x + availW, rowPos.y + rowH),
-                                    ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.32f), 8.0f, 0, 1.0f);
-                } else {
-                    listDl->AddRectFilled(rowPos, ImVec2(rowPos.x + availW, rowPos.y + rowH),
-                                          ImColor(ImLerp(ImVec4(1, 1, 1, 0.025f), ImVec4(0.12f, 0.14f, 0.17f, 0.055f), resultsLight)), 8.0f);
-                }
-
-                // Загрузка миниатюры обложки при наличии
-                if (!t.thumbnailKey.empty()) visibleThumbnails.emplace_back(t.thumbnailKey);
-                const GLuint thumbTex = g_yandexThumbnails.textureFor(std::wstring_view(t.thumbnailKey));
-
-                // Обложка трека (38x38 со скруглением)
-                ImVec2 thumbMin(rowPos.x + 8.0f, rowPos.y + (rowH - 38.0f) * 0.5f);
-                ImVec2 thumbMax(thumbMin.x + 38.0f, thumbMin.y + 38.0f);
-                if (thumbTex != 0) {
-                    listDl->AddImageRounded((ImTextureID)(intptr_t)thumbTex, thumbMin, thumbMax,
-                                           ImVec2(0, 1), ImVec2(1, 0), IM_COL32_WHITE, 6.0f);
-                    listDl->AddRect(thumbMin, thumbMax, ImColor(1.0f, 1.0f, 1.0f, 0.14f), 6.0f, 0, 1.0f);
-                } else {
-                    listDl->AddRectFilled(thumbMin, thumbMax, ImColor(0.11f, 0.13f, 0.18f, 0.95f), 6.0f);
-                    listDl->AddRect(thumbMin, thumbMax, ImColor(1.0f, 1.0f, 1.0f, 0.10f), 6.0f, 0, 1.0f);
-                    ImVec2 discC(thumbMin.x + 19.0f, thumbMin.y + 19.0f);
-                    listDl->AddCircleFilled(discC, 12.0f, ImColor(0.18f, 0.20f, 0.28f, 1.0f), 24);
-                    listDl->AddCircleFilled(discC, 3.5f, ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.85f), 16);
-                }
-
-                // Текст названия и исполнителя
-                float textLeft = rowPos.x + 56.0f;
-                if (g_fontMainBold) {
-                    listDl->AddText(g_fontMainBold, 15.0f, ImVec2(textLeft, rowPos.y + 7.0f),
-                                    ImColor(resultsInk(ImVec4(0.96f, 0.98f, 1.0f, 1.0f))), itemTitle.c_str());
-                } else {
-                    listDl->AddText(ImVec2(textLeft, rowPos.y + 7.0f),
-                                    ImColor(resultsInk(ImVec4(0.96f, 0.98f, 1.0f, 1.0f))), itemTitle.c_str());
-                }
-
-                listDl->AddText(ImVec2(textLeft, rowPos.y + 27.0f),
-                                ImColor(resultsInk(ImVec4(0.65f, 0.70f, 0.82f, 0.92f))), itemArtist.c_str());
-
-                // Длительность трека
-                ImVec2 durSz = ImGui::CalcTextSize(durStr.c_str());
-                float rightMargin = 12.0f;
-                float btnW = 96.0f;
-                float durX = rowPos.x + availW - rightMargin - btnW - 14.0f - durSz.x;
-                listDl->AddText(ImVec2(durX, rowPos.y + (rowH - durSz.y) * 0.5f),
-                                ImColor(resultsInk(ImVec4(0.55f, 0.60f, 0.72f, 1.0f))), durStr.c_str());
-
-                // Кнопка статуса справа
-                ImVec2 btnMin(rowPos.x + availW - rightMargin - btnW, rowPos.y + (rowH - 28.0f) * 0.5f);
-                ImVec2 btnMax(btnMin.x + btnW, btnMin.y + 28.0f);
-
-                if (isDownloading) {
-                    listDl->AddRectFilled(btnMin, btnMax, ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.35f), 14.0f);
-                    listDl->AddRect(btnMin, btnMax, ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.65f), 14.0f, 0, 1.0f);
-                    const char* txt = "Загрузка...";
-                    ImVec2 txtSz = ImGui::CalcTextSize(txt);
-                    listDl->AddText(ImVec2(btnMin.x + (btnW - txtSz.x) * 0.5f, btnMin.y + (28.0f - txtSz.y) * 0.5f),
-                                    ImColor(resultsInk(ImVec4(1, 1, 1, 1))), txt);
-                } else if (onShelf) {
-                    listDl->AddRectFilled(btnMin, btnMax, ImColor(0.18f, 0.75f, 0.40f, 0.25f), 14.0f);
-                    listDl->AddRect(btnMin, btnMax, ImColor(0.25f, 0.85f, 0.45f, 0.50f), 14.0f, 0, 1.0f);
-                    const char* txt = "На полке";
-                    ImVec2 txtSz = ImGui::CalcTextSize(txt);
-                    listDl->AddText(ImVec2(btnMin.x + (btnW - txtSz.x) * 0.5f, btnMin.y + (28.0f - txtSz.y) * 0.5f),
-                                    ImColor(ImLerp(ImVec4(0.40f, 0.95f, 0.55f, 1), ImVec4(0.10f, 0.38f, 0.20f, 1), resultsLight)), txt);
-                } else {
-                    ImU32 btnBg = isRowHovered ? ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.35f)
-                                               : ImColor(ImLerp(ImVec4(1, 1, 1, 0.08f), ImVec4(0.12f, 0.14f, 0.17f, 0.09f), resultsLight));
-                    listDl->AddRectFilled(btnMin, btnMax, btnBg, 14.0f);
-                    listDl->AddRect(btnMin, btnMax, ImColor(1.0f, 1.0f, 1.0f, 0.16f), 14.0f, 0, 1.0f);
-                    const char* txt = "Скачать";
-                    ImVec2 txtSz = ImGui::CalcTextSize(txt);
-                    listDl->AddText(ImVec2(btnMin.x + (btnW - txtSz.x) * 0.5f, btnMin.y + (28.0f - txtSz.y) * 0.5f),
-                                    ImColor(resultsInk(ImVec4(0.92f, 0.95f, 1.0f, 1.0f))), txt);
-                }
-
-                if (rowClicked) {
-                    if (onShelf) {
-                        if (requestTrackPlayback(shelfIdx, audio)) {
-                            focusTrackOnShelf(shelfIdx, g_visibleIndices);
-                        }
-                    } else if (!isDownloading) {
-                        YandexMusicManager::instance().downloadTrackAsync(t);
-                    }
-                }
-
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndChild();
-            g_yandexThumbnails.update(visibleThumbnails);
-
-            ImGui::End();
-            ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor(3);
-        } else {
-            g_yandexThumbnails.update({});
+            targetDropdownHeight = std::min(room, contentHeight);
+        }
+        if (targetDropdownHeight != dropdownTarget) {
+            dropdownFrom = yandexDropdownHeight;
+            dropdownTarget = targetDropdownHeight;
+            dropdownStarted = now;
+        }
+        const float duration = dropdownTarget > dropdownFrom ? 0.23f : 0.17f;
+        const float progress = std::clamp(static_cast<float>(now - dropdownStarted) / duration, 0.0f, 1.0f);
+        const float remaining = 1.0f - progress;
+        const float nextDropdownHeight = ImLerp(dropdownFrom, dropdownTarget, 1.0f - remaining * remaining);
+        if (nextDropdownHeight != yandexDropdownHeight) lastActiveTime = now;
+        yandexDropdownHeight = nextDropdownHeight;
+        if (!showYandexResults && yandexDropdownHeight < 2.0f) {
+            dropdownResult.reset();
+            dropdownQuery.clear();
         }
 
+        static std::vector<std::wstring_view> visibleThumbnails;
+        visibleThumbnails.clear();
+        if (attachedSearch && yandexDropdownHeight >= 2.0f && dropdownResult) {
+            auto& yandex = YandexMusicManager::instance();
+            const auto& ymResults = dropdownResult->tracks;
+            const auto& searchError = dropdownResult->error;
+            const ImVec2 panelMin(searchMin.x, searchMax.y - 1.0f);
+            const ImVec2 panelSize(searchMax.x - searchMin.x, std::floor(yandexDropdownHeight));
+            ImGui::SetNextWindowPos(panelMin, ImGuiCond_Always);
+            ImGui::SetNextWindowSize(panelSize, ImGuiCond_Always);
+
+            const auto resultsInk = [&](const ImVec4& dark) {
+                return ImLerp(dark, ImVec4(0.17f, 0.19f, 0.23f, dark.w), topLight);
+            };
+            const ImVec4 muted = ImLerp(ImVec4(0.68f, 0.73f, 0.83f, 1),
+                                        ImVec4(0.35f, 0.39f, 0.46f, 1), topLight);
+            ImGui::PushStyleColor(ImGuiCol_Text, resultsInk(ImVec4(0.94f, 0.96f, 1, 1)));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, rowGap));
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 7.0f);
+            ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNavFocus |
+                ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings |
+                ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+            if (!showYandexResults) flags |= ImGuiWindowFlags_NoInputs;
+
+            ImGui::Begin("##YmOnlineSearchResultsDropdown", nullptr, flags);
+            ImGuiWindow* resultsWindow = ImGui::GetCurrentWindow();
+            if (ImGuiWindow* lyricsWindow = ImGui::FindWindowByName("##BackOfBoxLyricsSurface")) {
+                ImGui::BringWindowToDisplayBehind(lyricsWindow, resultsWindow);
+            }
+            ImDrawList* panel = ImGui::GetWindowDrawList();
+            const ImVec2 panelMax(panelMin.x + panelSize.x, panelMin.y + panelSize.y);
+            panel->PushClipRect(panelMin, panelMax, false);
+            panel->AddRectFilled(panelMin, panelMax, ImColor(searchSurface), searchRadius, ImDrawFlags_RoundCornersBottom);
+            DrawMatteFinish(*panel, ImVec2(panelMin.x, std::max(panelMin.y, topBarY + topBarH - 1.0f)),
+                            panelMax, searchRadius, topLight, 1.0f, ImDrawFlags_RoundCornersBottom, true);
+            panel->PushClipRect(ImVec2(panelMin.x, panelMin.y + 1.0f), panelMax, true);
+            panel->AddRect(panelMin, panelMax, ImColor(searchBorder), searchRadius, ImDrawFlags_RoundCornersBottom);
+            panel->PopClipRect();
+            panel->PopClipRect();
+            DrawPanelDepth(panelMin, panelMax, searchRadius, topLight,
+                           std::min(yandexDropdownHeight / 30.0f, 1.0f), true);
+
+            ImGui::Indent(4.0f);
+            if (dropdownResult->pending) {
+                ImGui::TextColored(muted, "%s", g_searchSource == SearchSource::SoundCloud ? "Поиск в SoundCloud…" : "Поиск в Яндекс Музыке…");
+            } else if (!searchError.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, muted);
+                ImGui::TextWrapped("%s", searchError.c_str());
+                ImGui::PopStyleColor();
+            } else if (ymResults.empty()) {
+                ImGui::TextColored(muted, "Ничего не найдено");
+            } else {
+                ImGui::TextColored(muted, "Найдено: %d", static_cast<int>(ymResults.size()));
+            }
+            ImGui::Unindent(4.0f);
+
+            if (!ymResults.empty() && ImGui::GetContentRegionAvail().y >= 4.0f) {
+                if (resetDropdownScroll) {
+                    ImGui::SetNextWindowScroll(ImVec2(0, 0));
+                    resetDropdownScroll = false;
+                }
+                if (ImGui::BeginChild("##YmTrackListScroll", ImVec2(0, 0))) {
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(ymResults.size()), rowH + rowGap);
+                    while (clipper.Step()) {
+                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                            const auto& track = ymResults[row];
+                            const int shelfIndex = findTrackByYmId(track.id);
+                            const bool onShelf = shelfIndex >= 0;
+                            const int progress = yandex.downloadProgress(track.id);
+                            const bool downloading = progress >= -1;
+                            ImGui::PushID(track.id.c_str());
+                            const float width = ImGui::GetContentRegionAvail().x;
+                            const ImVec2 pos = ImGui::GetCursorScreenPos();
+                            const bool clicked = ImGui::InvisibleButton("##RowClick", ImVec2(width, rowH));
+                            const bool hovered = ImGui::IsItemHovered();
+                            ImDrawList* dl = ImGui::GetWindowDrawList();
+                            const ImVec4 rowBg = ImLerp(ImVec4(1, 1, 1, hovered ? 0.10f : 0.035f),
+                                ImVec4(0.13f, 0.16f, 0.22f, hovered ? 0.12f : 0.045f), topLight);
+                            dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + rowH), ImColor(rowBg), 8.0f);
+
+                            constexpr float artworkSize = 32.0f;
+                            const ImVec2 artMin(pos.x + 7.0f, pos.y + (rowH - artworkSize) * 0.5f);
+                            const ImVec2 artMax(artMin.x + artworkSize, artMin.y + artworkSize);
+                            if (!track.thumbnailKey.empty()) visibleThumbnails.emplace_back(track.thumbnailKey);
+                            const GLuint thumb = g_yandexThumbnails.textureFor(std::wstring_view(track.thumbnailKey));
+                            if (thumb != 0) {
+                                dl->AddImageRounded((ImTextureID)(intptr_t)thumb, artMin, artMax,
+                                    ImVec2(0, 1), ImVec2(1, 0), IM_COL32_WHITE, 5.0f);
+                            } else {
+                                dl->AddRectFilled(artMin, artMax, ImColor(rowBg), 5.0f);
+                                const ImVec2 center((artMin.x + artMax.x) * 0.5f, (artMin.y + artMax.y) * 0.5f);
+                                dl->AddCircle(center, 7.0f, ImColor(muted), 16, 1.2f);
+                                dl->AddCircleFilled(center, 1.5f, ImColor(muted));
+                            }
+
+                            const std::string action = downloading ? (progress < 0 ? "…" : std::to_string(progress) + "%") :
+                                (onShelf ? "На полке" : "Скачать");
+                            const ImVec2 actionText = ImGui::CalcTextSize(action.c_str());
+                            constexpr float chipWidth = 82.0f;
+                            const float chipX = pos.x + width - chipWidth - 7.0f;
+                            const std::string duration = formatTime(static_cast<float>(track.duration));
+                            const ImVec2 durSize = ImGui::CalcTextSize(duration.c_str());
+                            const float durX = chipX - durSize.x - 9.0f;
+                            const float textLeft = artMax.x + 8.0f;
+                            const bool showDuration = durX - textLeft > 68.0f;
+                            const float textRight = (showDuration ? durX : chipX) - 8.0f;
+                            const auto drawLabel = [&](const std::string& label, float y, const ImVec4& color) {
+                                if (textRight <= textLeft) return;
+                                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                                ImGui::RenderTextEllipsis(dl, ImVec2(textLeft, y),
+                                    ImVec2(textRight, y + ImGui::GetFontSize()), textRight, textRight,
+                                    label.data(), label.data() + label.size(), nullptr);
+                                ImGui::PopStyleColor();
+                            };
+                            drawLabel(track.title, pos.y + 5.0f, resultsInk(ImVec4(0.95f, 0.97f, 1, 1)));
+                            const std::string subtitle = track.album.empty() ? track.artist : track.artist + " · " + track.album;
+                            drawLabel(subtitle, pos.y + 24.0f, muted);
+                            if (showDuration) {
+                                dl->AddText(ImVec2(durX, pos.y + (rowH - durSize.y) * 0.5f),
+                                            ImColor(muted), duration.c_str());
+                            }
+
+                            const ImVec4 chipBg = hovered && !onShelf && !downloading
+                                ? ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 0.27f)
+                                : ImLerp(ImVec4(1, 1, 1, 0.08f), ImVec4(0.13f, 0.16f, 0.22f, 0.09f), topLight);
+                            const ImVec2 chipMin(chipX, pos.y + (rowH - 26.0f) * 0.5f);
+                            dl->AddRectFilled(chipMin, ImVec2(chipMin.x + chipWidth, chipMin.y + 26.0f),
+                                              ImColor(chipBg), 8.0f);
+                            if (downloading) {
+                                const float innerWidth = chipWidth - 14.0f;
+                                const float x = chipMin.x + 7.0f;
+                                const float y = chipMin.y + 22.0f;
+                                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + innerWidth, y + 2.0f), ImColor(muted.x, muted.y, muted.z, 0.20f), 1.0f);
+                                const float left = progress < 0 ? static_cast<float>(std::fmod(now, 0.9) / 0.9) * (innerWidth - 14.0f) : 0.0f;
+                                const float right = progress < 0 ? left + 14.0f : innerWidth * (progress / 100.0f);
+                                dl->AddRectFilled(ImVec2(x + left, y), ImVec2(x + right, y + 2.0f),
+                                                 ImColor(topBarAcc.r, topBarAcc.g, topBarAcc.b, 0.95f), 1.0f);
+                                lastActiveTime = now;
+                            }
+                            dl->AddText(ImVec2(chipMin.x + (chipWidth - actionText.x) * 0.5f,
+                                               chipMin.y + (26.0f - actionText.y) * 0.5f - (downloading ? 2.0f : 0.0f)),
+                                        ImColor(onShelf ? muted : resultsInk(ImVec4(0.93f, 0.95f, 1, 1))), action.c_str());
+
+                            if (clicked && showYandexResults) {
+                                if (onShelf) {
+                                    if (requestTrackPlayback(shelfIndex, audio)) {
+                                        focusTrackOnShelf(shelfIndex, g_visibleIndices);
+                                    }
+                                } else if (!downloading) {
+                                    g_downloadOrigins[track.id] = ImVec2((artMin.x + artMax.x) * 0.5f,
+                                                                           (artMin.y + artMax.y) * 0.5f);
+                                    yandex.downloadTrackAsync(track);
+                                }
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+                ImGui::EndChild();
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(4);
+            ImGui::PopStyleColor(3);
+        }
+        g_yandexThumbnails.update(visibleThumbnails);
+
+        std::erase_if(g_downloadArrivals, [&](const DownloadArrival& arrival) { return now - arrival.started >= 0.58; });
+        if (!g_showTrackEditor && !g_showYmAuthModal) {
+            for (const auto& arrival : g_downloadArrivals) {
+                const auto track = g_trackPaths.find(arrival.path);
+                if (track == g_trackPaths.end() || track->second < 0) continue;
+                const auto position = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), track->second);
+                if (position == g_visibleIndices.end()) continue;
+                const int slot = static_cast<int>(position - g_visibleIndices.begin());
+                const glm::vec2 top = renderer.getBoxTopScreenPos(slot, 0.0f, g_shelfScroll);
+                const glm::vec2 bottom = renderer.getBoxBottomScreenPos(slot, 0.0f, g_shelfScroll);
+                const float progress = static_cast<float>((now - arrival.started) / 0.58);
+                const float ease = Animation::smoothStep(progress);
+                const ImVec2 center(ImLerp(arrival.origin.x, (top.x + bottom.x) * 0.5f, ease),
+                                    ImLerp(arrival.origin.y, (top.y + bottom.y) * 0.5f, ease) -
+                                        std::sin(progress * 3.14159265f) * 24.0f);
+                const float radius = ImLerp(16.0f, 28.0f, ease);
+                const ImVec2 min(center.x - radius, center.y - radius);
+                const ImVec2 max(center.x + radius, center.y + radius);
+                const float opacity = 1.0f - Animation::smoothStep(std::clamp((progress - 0.55f) / 0.45f, 0.0f, 1.0f));
+                const TrackData& item = g_playlist[track->second];
+                ImDrawList* dl = ImGui::GetForegroundDrawList();
+                const GLuint cover = g_coverTextures.textureFor(item);
+                if (cover) {
+                    dl->AddImageRounded((ImTextureID)(intptr_t)cover, min, max, ImVec2(0, 1), ImVec2(1, 0),
+                                        ImColor(1.0f, 1.0f, 1.0f, opacity), 6.0f);
+                }
+                dl->AddRect(min, max, ImColor(item.accentColor.r, item.accentColor.g, item.accentColor.b, opacity), 6.0f);
+                lastActiveTime = now;
+            }
+        }
 
         // Правая капсула управления окном
         const float winCtrlW = 126.0f;
@@ -4728,6 +5429,7 @@ int main() {
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoScrollbar);
         {
+            DrawWindowMaterial(windowLight);
             const float btnW = 32.0f;
             const float btnH = 30.0f;
             const float by = (topBarH - btnH) * 0.5f;
@@ -4788,25 +5490,21 @@ int main() {
         }
 
         // ================== 4. НИЖНИЙ БАР ПЛЕЕРА ==================
-        if (hudAlpha > 0.01f && !g_playlist.empty()) {
-            const float dockW = std::min(880.0f, static_cast<float>(w) - 32.0f);
-            const float dockH = 84.0f;
-            const float slideY = (1.0f - hudAlpha) * 45.0f;
-            const float dockX = (w - dockW) * 0.5f;
-            const float dockY = static_cast<float>(h) - dockH - 18.0f + slideY;
+        const bool dockVisible = hudAlpha > 0.01f && !g_playlist.empty();
+        if (dockVisible) {
 
             glm::vec3 dockAccent = renderer.getAccentAtScreenPos(glm::vec2(dockX + dockW * 0.5f, dockY + dockH * 0.5f));
             ImVec4 barBgColor(
-                dockAccent.r * 0.14f + 0.06f,
-                dockAccent.g * 0.14f + 0.07f,
-                dockAccent.b * 0.14f + 0.09f,
-                0.92f * hudAlpha
+                dockAccent.r * 0.10f + 0.06f,
+                dockAccent.g * 0.10f + 0.07f,
+                dockAccent.b * 0.10f + 0.09f,
+                0.84f * hudAlpha
             );
             ImVec4 barBorderColor(
-                dockAccent.r * 0.55f + 0.30f,
-                dockAccent.g * 0.55f + 0.30f,
-                dockAccent.b * 0.55f + 0.30f,
-                0.35f * hudAlpha
+                dockAccent.r * 0.32f + 0.36f,
+                dockAccent.g * 0.32f + 0.36f,
+                dockAccent.b * 0.32f + 0.36f,
+                0.25f * hudAlpha
             );
             ImVec4 accentRGBA(dockAccent.r, dockAccent.g, dockAccent.b, hudAlpha);
 
@@ -4818,8 +5516,8 @@ int main() {
             ImGui::SetNextWindowPos(ImVec2(dockX, dockY), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(dockW, dockH), ImGuiCond_Always);
 
-            const ImVec4 lightBarBg(dockAccent.r * 0.14f + 0.82f, dockAccent.g * 0.14f + 0.83f,
-                                    dockAccent.b * 0.14f + 0.85f, 0.54f * hudAlpha);
+            const ImVec4 lightBarBg(dockAccent.r * 0.10f + 0.82f, dockAccent.g * 0.10f + 0.83f,
+                                    dockAccent.b * 0.10f + 0.85f, 0.49f * hudAlpha);
             const float dockLight = surfaceLight(w * 0.5f, dockY + dockH * 0.5f);
             const ImVec4 dockInk(0.16f, 0.19f, 0.25f, hudAlpha);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(barBgColor, lightBarBg, dockLight));
@@ -4829,13 +5527,14 @@ int main() {
             ImGui::Begin("LiquidGlassDockBar", nullptr,
                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
+            DrawWindowMaterial(dockLight, hudAlpha);
 
             const auto& curTrack = g_playlist[displayTrackIdx];
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 winPos = ImGui::GetWindowPos();
 
-            const float coverSz = 56.0f;
-            const float coverX = 16.0f;
+            const float coverSz = dockCoverSize;
+            const float coverX = dockCoverInset;
             const float coverY = (dockH - coverSz) * 0.5f;
 
             ImGui::SetCursorPos(ImVec2(coverX, coverY));
@@ -4862,48 +5561,45 @@ int main() {
                 dl->AddRect(pMin, pMax, ImColor(1.0f, 1.0f, 1.0f, 0.22f * hudAlpha), 12.0f, 0, 1.0f);
             }
 
-            float lineH = ImGui::GetTextLineHeight();
-            float textBlockH = lineH * 2.0f + 4.0f;
-            float textStartY = (dockH - textBlockH) * 0.5f;
-            float textX = coverX + coverSz + 14.0f;
-
-            float eqWidth = 18.0f;
-            ImVec2 eqBase(winPos.x + textX, winPos.y + textStartY + lineH - 2.0f);
-            for (int b = 0; b < 4; ++b) {
-                float barRatio = audio.isPlaying()
-                    ? (0.28f + 0.72f * std::abs(std::sin(static_cast<float>(now) * (5.5f + b * 1.7f) + b * 1.1f)))
-                    : 0.22f;
-                float bh = barRatio * (lineH - 3.0f);
-                float bx = eqBase.x + b * 4.2f;
-                dl->AddRectFilled(ImVec2(bx, eqBase.y - bh), ImVec2(bx + 2.8f, eqBase.y), ImColor(getUICol(textX + b * 4.2f, textStartY)), 1.2f);
-            }
-
-            std::string safeTitle = truncateUtf8(curTrack.title, 20);
-            std::string subLine = truncateUtf8(curTrack.artist, 20) + "  |  " + curTrack.formatBadge;
-
-            ImGui::SetCursorPos(ImVec2(textX + eqWidth + 4.0f, textStartY));
-            ImGui::TextColored(ImLerp(ImVec4(0.98f, 0.99f, 1.0f, hudAlpha), dockInk, dockLight), "%s", safeTitle.c_str());
-
-            ImGui::SetCursorPos(ImVec2(textX, textStartY + lineH + 4.0f));
-            ImGui::TextColored(ImLerp(ImVec4(0.70f, 0.76f, 0.86f, hudAlpha), dockInk, dockLight), "%s", subLine.c_str());
-
-            // Центральные кнопки (Shuffle, Prev, Play/Pause, Next, Repeat, Roulette, Lyrics Back-of-Box)
             const float centerAxisX = dockW * 0.5f;
-            const float row1CenterY = 26.0f;
-            const float secBtnSz = 30.0f;
+            const float row1CenterY = 29.0f;
+            const float row2CenterY = 67.0f;
+            const float secBtnSz = 32.0f;
             const float mainBtnSz = 36.0f;
-            const float btnGap = 8.0f;
+            const float btnGap = 6.0f;
             const float totalBtnsW = secBtnSz * 5.0f + mainBtnSz + btnGap * 5.0f;
+            const float textX = coverX + coverSz + 16.0f;
+            const float textRight = centerAxisX - totalBtnsW * 0.5f - 10.0f;
+            auto drawTrackLine = [&](const std::string& text, float x, float centerY, const ImVec4& color) {
+                if (x >= textRight || text.empty()) return;
+                const float right = std::floor(winPos.x + textRight);
+                const ImVec2 pos(std::round(winPos.x + x), std::round(winPos.y + centerY - ImGui::GetFontSize() * 0.5f));
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                ImGui::RenderTextEllipsis(dl, pos, ImVec2(right, pos.y + ImGui::GetFontSize()),
+                                          right, right, text.c_str(), text.c_str() + text.size(), nullptr);
+                ImGui::PopStyleColor();
+            };
+
+            const float coverCenterY = coverY + coverSz * 0.5f;
+            const float trackLineOffset = (ImGui::GetTextLineHeight() + 4.0f) * 0.5f;
+            const bool useSemiboldTitle = !g_boldInterfaceFont && g_fontArtistMedium;
+            if (useSemiboldTitle) ImGui::PushFont(g_fontArtistMedium);
+            drawTrackLine(curTrack.title, textX, coverCenterY - trackLineOffset,
+                          ImLerp(ImVec4(0.98f, 0.99f, 1.0f, hudAlpha), dockInk, dockLight));
+            if (useSemiboldTitle) ImGui::PopFont();
+            drawTrackLine(curTrack.artist, textX, coverCenterY + trackLineOffset,
+                          ImLerp(ImVec4(0.70f, 0.76f, 0.86f, hudAlpha),
+                                 ImVec4(0.30f, 0.34f, 0.41f, hudAlpha), dockLight));
             float bx = centerAxisX - totalBtnsW * 0.5f;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##ShuffleBtn", IconType::Shuffle, ImVec2(secBtnSz, secBtnSz), g_isShuffle, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
+            if (IconButton("##ShuffleBtn", IconType::Shuffle, ImVec2(secBtnSz, secBtnSz), g_isShuffle, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
                 g_isShuffle = !g_isShuffle;
             }
             bx += secBtnSz + btnGap;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##PrevBtn", IconType::Prev, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
+            if (IconButton("##PrevBtn", IconType::Prev, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
                 if (g_pendingPlayback.path.empty() && audio.getPlaybackPosition() > 3.0f) {
                     audio.seekTo(0.0f);
                 } else {
@@ -4924,7 +5620,7 @@ int main() {
             bx += mainBtnSz + btnGap;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##NextBtn", IconType::Next, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
+            if (IconButton("##NextBtn", IconType::Next, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
                 const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
                 int nextIdx = getNextTrackIndex(listToUse, true);
                 if (nextIdx >= 0 && requestTrackPlayback(nextIdx, audio)) {
@@ -4936,7 +5632,7 @@ int main() {
             LoopMode lm = audio.getLoopMode();
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
             ImVec4 loopCol = getUICol(bx + secBtnSz * 0.5f, row1CenterY);
-            if (IconButton("##LoopBtn", IconType::Repeat, ImVec2(secBtnSz, secBtnSz), lm != LoopMode::None, loopCol, hudAlpha, false, 0.0f, dockLight)) {
+            if (IconButton("##LoopBtn", IconType::Repeat, ImVec2(secBtnSz, secBtnSz), lm != LoopMode::None, loopCol, hudAlpha, false, 0.0f, dockLight, true)) {
                 if (lm == LoopMode::All) audio.setLoopMode(LoopMode::Track);
                 else if (lm == LoopMode::Track) audio.setLoopMode(LoopMode::None);
                 else audio.setLoopMode(LoopMode::All);
@@ -4944,13 +5640,20 @@ int main() {
             }
             if (lm == LoopMode::Track) {
                 ImVec2 rMin = ImGui::GetItemRectMin();
-                dl->AddText(ImVec2(rMin.x + 12.0f, rMin.y + 7.0f), ImColor(loopCol), "1");
+                ImFont* font = g_fontUiSmallBold ? g_fontUiSmallBold : ImGui::GetFont();
+                const float fontSize = font->FontSize;
+                const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, "1");
+                const ImVec2 pos(std::round(rMin.x + (secBtnSz - textSize.x) * 0.5f),
+                                 std::round(rMin.y + (secBtnSz - textSize.y) * 0.5f));
+                const ImVec4 ink = ImLerp(loopCol, ImVec4(loopCol.x * 0.68f, loopCol.y * 0.68f,
+                                                         loopCol.z * 0.68f, loopCol.w), dockLight);
+                dl->AddText(font, fontSize, pos, ImColor(ink), "1");
             }
             bx += secBtnSz + btnGap;
 
             // Кнопка «Оборот бокса / Текст песни (Караоке)» в нижнем баре
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
-            if (IconButton("##LyricsFlipBtn", IconType::Lyrics, ImVec2(secBtnSz, secBtnSz), g_lyricsInspectMode, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight)) {
+            if (IconButton("##LyricsFlipBtn", IconType::Lyrics, ImVec2(secBtnSz, secBtnSz), g_lyricsInspectMode, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
                 g_lyricsInspectMode = !g_lyricsInspectMode;
                 g_inspectShowFront = false;
                 if (g_lyricsInspectMode) {
@@ -4958,7 +5661,6 @@ int main() {
                 }
             }
 
-            const float row2CenterY = 61.0f;
             const float barW = 260.0f;
             const float barH = 16.0f;
             const float barX = centerAxisX - barW * 0.5f;
@@ -5002,7 +5704,7 @@ int main() {
             IconType volIcon = (audio.isMuted() || curVol <= 0.001f) ? IconType::Mute : IconType::Volume;
 
             ImGui::SetCursorPos(ImVec2(muteBtnX, rightCenterY - muteBtnSz * 0.5f));
-            if (IconButton("##MuteBtn", volIcon, ImVec2(muteBtnSz, muteBtnSz), audio.isMuted(), getUICol(muteBtnX + muteBtnSz * 0.5f, rightCenterY), hudAlpha, false, curVol, dockLight)) {
+            if (IconButton("##MuteBtn", volIcon, ImVec2(muteBtnSz, muteBtnSz), audio.isMuted(), getUICol(muteBtnX + muteBtnSz * 0.5f, rightCenterY), hudAlpha, false, curVol, dockLight, true)) {
                 audio.toggleMute();
             }
 
@@ -5027,18 +5729,34 @@ int main() {
                         lastActiveTime = now;
                     }
                 }
-            } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hoverIndex != -1 && !g_playlist.empty()) {
-                int targetIdx = std::clamp(hoverIndex, 0, static_cast<int>(g_playlist.size()) - 1);
-                if (playbackNavigationIndex() == targetIdx) {
-                    togglePlayback(audio, targetIdx);
-                    focusTrackOnShelf(targetIdx, g_visibleIndices);
-                } else if (requestTrackPlayback(targetIdx, audio)) {
-                    focusTrackOnShelf(targetIdx, g_visibleIndices);
-                }
-                lastActiveTime = now;
-            } else if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+            } else if (removalPhase == RemovalPhase::Idle && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
                        glm::length(glm::vec2(io.MouseDelta.x, io.MouseDelta.y)) < 2.0f) {
                 g_contextMenuTrack = hoverIndex;
+                constexpr float edgeGap = 8.0f;
+                const bool onTrack = hoverIndex >= 0;
+                const float rows = onTrack ? 7.0f : 3.0f;
+                const float lineHeight = ImGui::GetTextLineHeight();
+                const float menuHeight = 2.0f * kContextMenuPadding +
+                    rows * (lineHeight + 2.0f * kContextRowPadY + kContextRowGap) +
+                    (onTrack ? lineHeight + 2.0f * kContextRowGap + 2.0f : 0.0f);
+                float menuContentWidth = ImGui::CalcTextSize(onTrack ? "Редактор трека"
+                                                                    : "Сортировать по исполнителю").x;
+                if (onTrack && hoverIndex < static_cast<int>(g_playlist.size())) {
+                    const std::string title = truncateUtf8(g_playlist[hoverIndex].title, 26);
+                    menuContentWidth = std::max(menuContentWidth, ImGui::CalcTextSize(title.c_str()).x);
+                }
+                const float menuWidth = menuContentWidth + 2.0f * (kContextMenuPadding + kContextRowPadX);
+                const ImVec2 click = io.MousePos;
+                const float maxX = std::max(edgeGap, io.DisplaySize.x - menuWidth - edgeGap);
+                const float menuX = std::clamp(click.x, edgeGap, maxX);
+                const bool aboveDock = dockVisible && menuX < dockX + dockW && menuX + menuWidth > dockX;
+                const float bottom = (aboveDock ? dockY : io.DisplaySize.y) - edgeGap;
+                const float maxY = std::max(edgeGap, bottom - menuHeight);
+                float menuY = std::clamp(click.y, edgeGap, maxY);
+                if (click.y > maxY && click.y - menuHeight >= edgeGap) {
+                    menuY = std::min(click.y - menuHeight, maxY);
+                }
+                ImGui::SetNextWindowPos(ImVec2(menuX, menuY), ImGuiCond_Appearing);
                 ImGui::OpenPopup("TrackContextMenu");
                 lastActiveTime = now;
             }
@@ -5048,14 +5766,14 @@ int main() {
             ? g_playlist[g_contextMenuTrack].accentColor
             : currentThemeAccent;
 
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 18.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.5f);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 7.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kContextMenuPadding, kContextMenuPadding));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, kContextRowGap));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
 
         ImGui::PushStyleColor(ImGuiCol_PopupBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.97f), ImVec4(0.95f, 0.96f, 0.98f, 0.97f), themeEase));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.45f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.25f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.96f, 0.98f, 1.0f, 1.0f), ImVec4(0.13f, 0.16f, 0.22f, 1.0f), themeEase));
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.30f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.45f));
@@ -5066,7 +5784,9 @@ int main() {
             lastActiveTime = now;
             if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_playlist.size())) {
                 const auto& ct = g_playlist[g_contextMenuTrack];
+                ImGui::Indent(8.0f);
                 ImGui::TextColored(ImVec4(ct.accentColor.r * (1.0f - themeEase * 0.4f), ct.accentColor.g * (1.0f - themeEase * 0.4f), ct.accentColor.b * (1.0f - themeEase * 0.4f), 1.0f), "%s", truncateUtf8(ct.title, 26).c_str());
+                ImGui::Unindent(8.0f);
                 ImGui::Separator();
                 if (RoundedMenuItem("Воспроизвести", menuAccent)) {
                     if (requestTrackPlayback(g_contextMenuTrack, audio)) {
@@ -5093,79 +5813,30 @@ int main() {
                 if (RoundedMenuItem(ct.hasRealCover ? "Обновить обложку из сети" : "Найти обложку в сети", menuAccent)) {
                     g_coverFetcher.requestCover(ct.widePath, ct.artist, ct.title, ct.album, true);
                 }
-                if (RoundedMenuItem("Редактор трека: обложка и текст…", menuAccent)) {
+                if (RoundedMenuItem("Редактор трека", menuAccent)) {
                     openTrackEditor(g_contextMenuTrack);
                 }
-                ImGui::Separator();
             }
 
-            if (RoundedMenuItem("Сортировать по исполнителю", menuAccent)) {
-                std::wstring curPlayPath = (g_activePlayingTrack >= 0) ? g_playlist[g_activePlayingTrack].widePath : L"";
-                std::sort(g_playlist.begin(), g_playlist.end(), [](const TrackData& a, const TrackData& b) {
-                    if (a.artist != b.artist) return a.artist < b.artist;
-                    return a.title < b.title;
-                });
-                reindexPlaylist();
-                // После сортировки текстуры «переехали» вместе с треками:
-                // перестраиваем LRU-порядок под новые индексы.
-                g_activeHover.clear();
-                g_lastHoverIndex = -1;
-                std::fill(g_hoverWeights.begin(), g_hoverWeights.end(), 0.0f);
-                g_texOrder.clear();
-                g_texTracked.assign(g_playlist.size(), 0);
-                for (size_t i = 0; i < g_playlist.size(); ++i) {
-                    if (g_playlist[i].badgeTex) {
-                        g_texOrder.push_back(static_cast<int>(i));
-                        g_texTracked[i] = 1;
-                    }
-                }
-                g_activePlayingTrack = -1;
-                for (size_t i = 0; i < g_playlist.size(); ++i) {
-                    if (g_playlist[i].widePath == curPlayPath) {
-                        g_activePlayingTrack = static_cast<int>(i);
-                        break;
-                    }
-                }
-                g_selectedTrack = g_activePlayingTrack;
+            if (RoundedMenuItem("Сортировать по исполнителю", menuAccent, &g_sortShelfByArtist)) {
+                g_sortShelfByArtist = !g_sortShelfByArtist;
                 g_searchDirty = true;
-                savePlaylistToDisk();
+                rebuildVisibleIndicesIfNeeded();
+                if (g_contextMenuTrack >= 0) focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
+                saveSettingsToDisk(audio);
             }
 
             if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_playlist.size())) {
-                ImGui::Separator();
                 if (RoundedMenuItem("Удалить из коллекции", menuAccent)) {
-                    if (g_activePlayingTrack == g_contextMenuTrack) {
-                        stopPlayback(audio);
-                        g_activePlayingTrack = -1;
-                        g_selectedTrack = -1;
-                        g_lyricsInspectMode = false;
-                    } else if (g_activePlayingTrack > g_contextMenuTrack) {
-                        g_activePlayingTrack--;
+                    if (removalPhase == RemovalPhase::Idle && captureRemovalPose(g_contextMenuTrack)) {
+                        removalFromDrag = false;
+                        removalZoneAlpha = removalZoneHeat = 0.0f;
+                        finishRemoval(true);
                     }
-                    if (g_selectedTrack > g_contextMenuTrack) {
-                        g_selectedTrack--;
-                    }
-                    g_texOrder.erase(std::remove(g_texOrder.begin(), g_texOrder.end(), g_contextMenuTrack), g_texOrder.end());
-                    for (auto& v : g_texOrder) {
-                        if (v > g_contextMenuTrack) --v;
-                    }
-                    if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_texTracked.size())) {
-                        g_texTracked.erase(g_texTracked.begin() + g_contextMenuTrack);
-                    }
-                    g_trackPaths.erase(g_playlist[g_contextMenuTrack].widePath);
-                    MetadataParser::cleanup(g_playlist[g_contextMenuTrack]);
-                    g_playlist.erase(g_playlist.begin() + g_contextMenuTrack);
-                    reindexPlaylist();
-                    g_hoverWeights.erase(g_hoverWeights.begin() + g_contextMenuTrack);
-                    g_activeHover.clear();
-                    g_lastHoverIndex = -1;
-                    std::fill(g_hoverWeights.begin(), g_hoverWeights.end(), 0.0f);
-                        g_searchDirty = true;
-                    savePlaylistToDisk();
                     g_contextMenuTrack = -1;
+                    ImGui::CloseCurrentPopup();
                 }
             } else {
-                ImGui::Separator();
                 if (RoundedMenuItem("+ Добавить файлы...", menuAccent)) {
                     fileDialog = FileDialog::Tracks;
                 }
@@ -5235,259 +5906,139 @@ int main() {
         ImGui::PopStyleVar(2);
 
         // ------------------ МОДАЛЬНОЕ ОКНО АВТОРИЗАЦИИ ЯНДЕКС МУЗЫКИ ------------------
+        const ImVec4 dialogInk = ImLerp(ImVec4(0.95f, 0.96f, 0.99f, 1),
+                                       ImVec4(0.14f, 0.17f, 0.22f, 1), themeEase);
+        const ImVec4 dialogMuted = ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1),
+                                         ImVec4(0.34f, 0.38f, 0.45f, 1), themeEase);
+        const ImVec4 dialogBorder = ImLerp(ImVec4(1, 1, 1, 0.12f),
+                                          ImVec4(0.13f, 0.16f, 0.22f, 0.16f), themeEase);
+        const auto dialogNeutral = [&](float alpha) {
+            return ImLerp(ImVec4(1, 1, 1, alpha), ImVec4(0.13f, 0.16f, 0.22f, alpha), themeEase);
+        };
+        const auto dialogSurface = [&](const ImVec4& dark, const ImVec4& light) { return ImLerp(dark, light, themeEase); };
+        ImFont* dialogTitle = g_boldInterfaceFont ? g_fontTitleBold : g_fontArtistMed;
+        const ImVec4 dialogBg = dialogSurface(ImVec4(0.08f, 0.09f, 0.13f, 0.97f),
+                                               ImVec4(0.94f, 0.95f, 0.97f, 0.97f));
+        const ImVec4 dialogField = dialogSurface(ImVec4(0.045f, 0.052f, 0.073f, 0.94f),
+                                                  ImVec4(0.81f, 0.83f, 0.87f, 0.66f));
+        const auto pushDialogPalette = [&] {
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, dialogBg);
+            ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg,
+                                  dialogSurface(ImVec4(0.02f, 0.025f, 0.04f, 0.50f), ImVec4(0.06f, 0.07f, 0.10f, 0.32f)));
+            ImGui::PushStyleColor(ImGuiCol_Border, dialogBorder);
+            ImGui::PushStyleColor(ImGuiCol_Separator, dialogBorder);
+            ImGui::PushStyleColor(ImGuiCol_Text, dialogInk);
+            ImGui::PushStyleColor(ImGuiCol_TextDisabled, dialogMuted);
+            ImGui::PushStyleColor(ImGuiCol_Button, dialogNeutral(0.09f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dialogNeutral(0.17f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, dialogNeutral(0.23f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, dialogField);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, dialogNeutral(0.12f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, dialogNeutral(0.16f));
+        };
+        const auto dialogPrimary = [&](const char* label, ImVec2 size) {
+            const ImVec4 base = dialogSurface(ImVec4(0.17f, 0.19f, 0.24f, 1), ImVec4(0.82f, 0.84f, 0.88f, 1));
+            const ImVec4 accent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(base, accent, 0.25f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(base, accent, 0.38f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImLerp(base, accent, 0.48f));
+            const bool pressed = ImGui::Button(label, size);
+            ImGui::PopStyleColor(3);
+            return pressed;
+        };
         if (g_showYmAuthModal) {
-            ImGui::OpenPopup("Яндекс Музыка##AuthModal");
-        }
-        ImGui::SetNextWindowSize(ImVec2(560.0f, 440.0f), ImGuiCond_Appearing);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 22.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.08f, 0.09f, 0.13f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.40f));
+            if (!ImGui::IsPopupOpen("Яндекс Музыка##AuthModal")) ImGui::OpenPopup("Яндекс Музыка##AuthModal");
+            const float yandexWidth = std::min(480.0f, std::max(320.0f, io.DisplaySize.x - 24.0f));
+            ImGui::SetNextWindowSize(ImVec2(yandexWidth, 0.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+                                    ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
+            pushDialogPalette();
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
 
-        if (ImGui::BeginPopupModal("Яндекс Музыка##AuthModal", &g_showYmAuthModal,
-                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar)) {
-            ImDrawList* mdl = ImGui::GetWindowDrawList();
-            ImVec2 mMin = ImGui::GetWindowPos();
-
-            // Кастомный верхний заголовок
-            ImVec2 ymIconC(mMin.x + 36.0f, mMin.y + 36.0f);
-            mdl->AddCircleFilled(ymIconC, 12.0f, ImColor(0.988f, 0.247f, 0.114f, 1.0f), 24);
-            if (g_fontMainBold) {
-                const char* letter = "Я";
-                ImVec2 tSz = g_fontMainBold->CalcTextSizeA(18.0f, FLT_MAX, -1.0f, letter);
-                mdl->AddText(g_fontMainBold, 18.0f, ImVec2(ymIconC.x - tSz.x * 0.5f, ymIconC.y - tSz.y * 0.5f - 1.0f),
-                             ImColor(1.0f, 1.0f, 1.0f, 1.0f), letter);
-            }
-
-            ImGui::SetCursorPos(ImVec2(56.0f, 18.0f));
-            if (g_fontTitleBold) ImGui::PushFont(g_fontTitleBold);
-            ImGui::TextColored(ImVec4(0.98f, 0.99f, 1.0f, 1.0f), "Яндекс Музыка");
-            if (g_fontTitleBold) ImGui::PopFont();
-
-            // Кнопка закрытия окна (крестик) в правом верхнем углу
-            ImGui::SetCursorPos(ImVec2(560.0f - 42.0f, 18.0f));
-            if (IconButton("##CloseYmModal", IconType::CloseWin, ImVec2(28.0f, 28.0f), false, ImVec4(1.0f, 1.0f, 1.0f, 0.75f), 1.0f) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                g_showYmAuthModal = false;
-                ImGui::CloseCurrentPopup();
-            }
-
-            ImGui::SetCursorPos(ImVec2(56.0f, 44.0f));
-            ImGui::TextColored(ImVec4(0.60f, 0.65f, 0.78f, 1.0f), "Интеграция каталога, обложек и прямого скачивания на 3D-полку");
-
-            ImGui::SetCursorPosY(74.0f);
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            bool isAuth = YandexMusicManager::instance().isAuthenticated();
-            std::string uName = YandexMusicManager::instance().getUserName();
-
-            if (isAuth) {
-                // Карточка подключённого профиля
-                ImVec2 cardP = ImGui::GetCursorScreenPos();
-                float cardW = ImGui::GetContentRegionAvail().x;
-                float cardH = 150.0f;
-
-                mdl->AddRectFilled(cardP, ImVec2(cardP.x + cardW, cardP.y + cardH),
-                                  ImColor(0.10f, 0.22f, 0.16f, 0.40f), 14.0f);
-                mdl->AddRect(cardP, ImVec2(cardP.x + cardW, cardP.y + cardH),
-                             ImColor(0.20f, 0.85f, 0.45f, 0.40f), 14.0f, 0, 1.2f);
-
-                // Зелёная статусная точка с галочкой
-                ImVec2 statBadgeC(cardP.x + 28.0f, cardP.y + 32.0f);
-                mdl->AddCircleFilled(statBadgeC, 10.0f, ImColor(0.18f, 0.82f, 0.42f, 1.0f), 20);
-                mdl->AddLine(ImVec2(statBadgeC.x - 4.0f, statBadgeC.y + 0.5f),
-                             ImVec2(statBadgeC.x - 1.0f, statBadgeC.y + 3.5f), ImColor(1.0f, 1.0f, 1.0f, 1.0f), 1.8f);
-                mdl->AddLine(ImVec2(statBadgeC.x - 1.0f, statBadgeC.y + 3.5f),
-                             ImVec2(statBadgeC.x + 4.5f, statBadgeC.y - 3.0f), ImColor(1.0f, 1.0f, 1.0f, 1.0f), 1.8f);
-
-                mdl->AddText(ImVec2(cardP.x + 48.0f, cardP.y + 24.0f),
-                             ImColor(0.35f, 0.92f, 0.50f, 1.0f), "Аккаунт успешно подключён!");
-
-                std::string userDisplay = "Пользователь: " + (uName.empty() ? std::string("Активен") : uName);
-                if (g_fontMainBold) {
-                    mdl->AddText(g_fontMainBold, 17.0f, ImVec2(cardP.x + 22.0f, cardP.y + 56.0f),
-                                 ImColor(0.96f, 0.98f, 1.0f, 1.0f), userDisplay.c_str());
-                } else {
-                    mdl->AddText(ImVec2(cardP.x + 22.0f, cardP.y + 56.0f),
-                                 ImColor(0.96f, 0.98f, 1.0f, 1.0f), userDisplay.c_str());
-                }
-
-                // Информационные бейджи преимуществ
-                float bX = cardP.x + 22.0f;
-                float bY = cardP.y + 95.0f;
-                const char* tags[] = { "MP3 320 kbps", "HD Обложки", "Авто-кэш", "Тексты песен" };
-                for (const char* tg : tags) {
-                    ImVec2 tSz = ImGui::CalcTextSize(tg);
-                    mdl->AddRectFilled(ImVec2(bX, bY), ImVec2(bX + tSz.x + 16.0f, bY + 26.0f),
-                                       ImColor(1.0f, 1.0f, 1.0f, 0.08f), 13.0f);
-                    mdl->AddRect(ImVec2(bX, bY), ImVec2(bX + tSz.x + 16.0f, bY + 26.0f),
-                                 ImColor(1.0f, 1.0f, 1.0f, 0.12f), 13.0f, 0, 1.0f);
-                    mdl->AddText(ImVec2(bX + 8.0f, bY + (26.0f - tSz.y) * 0.5f),
-                                 ImColor(0.80f, 0.85f, 0.95f, 1.0f), tg);
-                    bX += tSz.x + 24.0f;
-                }
-
-                ImGui::Dummy(ImVec2(0, cardH + 16.0f));
-
-                ImGui::TextColored(ImVec4(0.68f, 0.74f, 0.85f, 1.0f),
-                                   "Вам доступен полный каталог Яндекс Музыки прямо в поисковой строке плеера.");
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::Spacing();
-
-                // Кнопки выхода и закрытия
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.22f, 0.25f, 0.20f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.92f, 0.25f, 0.30f, 0.50f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.70f, 0.70f, 1.0f));
-                if (ImGui::Button("Выйти из аккаунта", ImVec2(160.0f, 34.0f))) {
-                    YandexMusicManager::instance().logoutAsync();
-                }
-                ImGui::PopStyleColor(3);
-
-                ImGui::SameLine();
-                ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 144.0f);
-                if (ImGui::Button("Готово", ImVec2(120.0f, 34.0f))) {
+            if (ImGui::BeginPopupModal("Яндекс Музыка##AuthModal", &g_showYmAuthModal,
+                                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar)) {
+                DrawWindowMaterial(themeEase);
+                const float width = ImGui::GetWindowWidth();
+                const ImVec4 accent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1);
+                const auto close = [&] {
                     g_showYmAuthModal = false;
                     ImGui::CloseCurrentPopup();
+                };
+
+                if (dialogTitle) ImGui::PushFont(dialogTitle);
+                ImGui::TextUnformatted("Яндекс Музыка");
+                if (dialogTitle) ImGui::PopFont();
+                ImGui::SameLine(width - 48.0f);
+                if (IconButton("##CloseYmModal", IconType::CloseWin, ImVec2(28, 28), false, accent,
+                               1.0f, false, 0.0f, themeEase) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                    close();
                 }
-            } else {
-                // Шаг 1: Авторизация в браузере
-                ImVec2 card1P = ImGui::GetCursorScreenPos();
-                float cardW = ImGui::GetContentRegionAvail().x;
-                float card1H = 92.0f;
-
-                mdl->AddRectFilled(card1P, ImVec2(card1P.x + cardW, card1P.y + card1H),
-                                  ImColor(1.0f, 1.0f, 1.0f, 0.04f), 12.0f);
-                mdl->AddRect(card1P, ImVec2(card1P.x + cardW, card1P.y + card1H),
-                             ImColor(1.0f, 1.0f, 1.0f, 0.10f), 12.0f, 0, 1.0f);
-
-                // Номер шага 1
-                ImVec2 b1C(card1P.x + 24.0f, card1P.y + 24.0f);
-                mdl->AddCircleFilled(b1C, 10.0f, ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.40f), 20);
-                mdl->AddText(ImVec2(b1C.x - 3.5f, b1C.y - 7.0f), ImColor(1.0f, 1.0f, 1.0f, 1.0f), "1");
-
-                mdl->AddText(ImVec2(card1P.x + 42.0f, card1P.y + 16.0f),
-                             ImColor(0.95f, 0.98f, 1.0f, 1.0f), "Шаг 1: Авторизуйтесь в Яндексе через браузер");
-
-                ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + 42.0f, ImGui::GetCursorPosY() + 42.0f));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.988f, 0.247f, 0.114f, 0.85f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.35f, 0.20f, 1.0f));
-                if (ImGui::Button("Открыть страницу входа Яндекс", ImVec2(cardW - 60.0f, 32.0f))) {
-                    ShellExecuteW(nullptr, L"open",
-                        L"https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d",
-                        nullptr, nullptr, SW_SHOWNORMAL);
-                }
-                ImGui::PopStyleColor(2);
-
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 26.0f);
-
-                // Шаг 2: Ввод ссылки / токена
-                ImVec2 card2P = ImGui::GetCursorScreenPos();
-                float card2H = 110.0f;
-
-                mdl->AddRectFilled(card2P, ImVec2(card2P.x + cardW, card2P.y + card2H),
-                                  ImColor(1.0f, 1.0f, 1.0f, 0.04f), 12.0f);
-                mdl->AddRect(card2P, ImVec2(card2P.x + cardW, card2P.y + card2H),
-                             ImColor(1.0f, 1.0f, 1.0f, 0.10f), 12.0f, 0, 1.0f);
-
-                // Номер шага 2
-                ImVec2 b2C(card2P.x + 24.0f, card2P.y + 24.0f);
-                mdl->AddCircleFilled(b2C, 10.0f, ImColor(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.40f), 20);
-                mdl->AddText(ImVec2(b2C.x - 3.5f, b2C.y - 7.0f), ImColor(1.0f, 1.0f, 1.0f, 1.0f), "2");
-
-                mdl->AddText(ImVec2(card2P.x + 42.0f, card2P.y + 16.0f),
-                             ImColor(0.95f, 0.98f, 1.0f, 1.0f), "Шаг 2: Вставьте URL или токен из адресной строки");
-
-                ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + 42.0f, ImGui::GetCursorPosY() + 42.0f));
-                float ymPasteW = 95.0f;
-                ImGui::SetNextItemWidth(cardW - 60.0f - ymPasteW - 8.0f);
-                bool ymTokenEnter = ImGui::InputTextWithHint("##YmTokenIn", "Вставьте https://music.yandex.ru/#access_token=... или токен",
-                                         g_ymTokenInput, sizeof(g_ymTokenInput), ImGuiInputTextFlags_EnterReturnsTrue);
-                bool ymTokenActive = ImGui::IsItemActive();
-
-                // Контекстное меню ПКМ
-                if (ImGui::BeginPopupContextItem("##YmTokenCtx")) {
-                    if (ImGui::MenuItem("Вставить (Ctrl+V)")) {
-                        std::string clip = AppGetClipboardUtf8Clean();
-                        if (!clip.empty()) {
-                            strncpy_s(g_ymTokenInput, sizeof(g_ymTokenInput), clip.c_str(), _TRUNCATE);
-                        }
-                    }
-                    if (g_ymTokenInput[0] != '\0') {
-                        if (ImGui::MenuItem("Очистить")) {
-                            g_ymTokenInput[0] = '\0';
-                        }
-                    }
-                    ImGui::EndPopup();
-                }
-
-                ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 0.85f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f));
-                if (ImGui::Button("Вставить##YmPasteBtn", ImVec2(ymPasteW, 30.0f))) {
-                    std::string clip = AppGetClipboardUtf8Clean();
-                    if (!clip.empty()) {
-                        strncpy_s(g_ymTokenInput, sizeof(g_ymTokenInput), clip.c_str(), _TRUNCATE);
-                    }
-                }
-                ImGui::PopStyleColor(3);
-
-                // Дополнительный перехват Ctrl+V для любых раскладок клавиатуры (включая русскую)
-                if (ymTokenActive && (ImGui::GetIO().KeyCtrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000)) &&
-                    (ImGui::IsKeyPressed(ImGuiKey_V) || (GetAsyncKeyState(0x56) & 0x0001))) {
-                    std::string clip = AppGetClipboardUtf8Clean();
-                    if (!clip.empty()) {
-                        strncpy_s(g_ymTokenInput, sizeof(g_ymTokenInput), clip.c_str(), _TRUNCATE);
-                    }
-                }
-
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 38.0f);
-
-                // Статусное сообщение
-                std::string authMsg = YandexMusicManager::instance().getAuthMessage();
-                bool busy = YandexMusicManager::instance().isAuthBusy();
-                if (busy) {
-                    ImGui::TextColored(ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f), "Проверка токена в сервисе Яндекс Музыки...");
-                } else if (!authMsg.empty()) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.35f, 1.0f), "%s", authMsg.c_str());
-                } else {
-                    ImGui::TextColored(ImVec4(0.55f, 0.60f, 0.72f, 1.0f), "Токен хранится локально в файле ym_token.txt на вашем ПК.");
-                }
-
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::Spacing();
-
-                // Кнопки сохранения и отмены
-                bool canSubmit = (g_ymTokenInput[0] != '\0') && !busy;
-                if (!canSubmit) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                }
-                if ((ImGui::Button("Сохранить и подключить", ImVec2(200.0f, 34.0f)) || ymTokenEnter) && canSubmit) {
-                    YandexMusicManager::instance().submitTokenAsync(g_ymTokenInput);
-                }
-                // Поле очищаем в UI-потоке после успешной авторизации,
-                // а не в фоновом колбэке (иначе была бы гонка данных).
-                if (g_ymTokenInput[0] != '\0' && YandexMusicManager::instance().isAuthenticated()) {
+                auto& yandex = YandexMusicManager::instance();
+                if (yandex.isAuthenticated()) {
                     g_ymTokenInput[0] = '\0';
-                }
-                if (!canSubmit) {
-                    ImGui::PopStyleColor(2);
+                    const std::string user = yandex.getUserName();
+                    if (!user.empty()) ImGui::TextUnformatted(user.c_str());
+                    ImGui::TextColored(dialogMuted, "%s", user.empty() ? "Вход сохранён" : "Аккаунт подключён");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Выйти из аккаунта", ImVec2(156, 34))) yandex.logoutAsync();
+                    ImGui::SameLine(width - 114.0f);
+                    if (dialogPrimary("Готово", ImVec2(94, 34))) close();
+                } else {
+                    ImGui::TextWrapped("Войдите в Яндекс и скопируйте ссылку из адресной строки после входа.");
+                    if (ImGui::Button("Открыть вход в Яндекс", ImVec2(0, 34))) {
+                        ShellExecuteW(nullptr, L"open",
+                            L"https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d",
+                            nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                    ImGui::Spacing();
+                    constexpr float pasteWidth = 94.0f;
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - pasteWidth - ImGui::GetStyle().ItemSpacing.x);
+                    const bool entered = ImGui::InputTextWithHint("##YmTokenIn", "Ссылка или токен", g_ymTokenInput,
+                        sizeof(g_ymTokenInput), ImGuiInputTextFlags_EnterReturnsTrue);
+                    const bool tokenActive = ImGui::IsItemActive();
+                    const auto pasteToken = [] {
+                        const std::string clip = AppGetClipboardUtf8Clean();
+                        if (!clip.empty()) strncpy_s(g_ymTokenInput, sizeof(g_ymTokenInput), clip.c_str(), _TRUNCATE);
+                    };
+                    if (ImGui::BeginPopupContextItem("##YmTokenCtx")) {
+                        if (ImGui::MenuItem("Вставить (Ctrl+V)")) pasteToken();
+                        if (g_ymTokenInput[0] && ImGui::MenuItem("Очистить")) g_ymTokenInput[0] = '\0';
+                        ImGui::EndPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Вставить", ImVec2(pasteWidth, 0))) pasteToken();
+                    if (tokenActive && (io.KeyCtrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000)) &&
+                        (ImGui::IsKeyPressed(ImGuiKey_V) || (GetAsyncKeyState(0x56) & 0x0001))) {
+                        pasteToken();
+                    }
+                    const bool busy = yandex.isAuthBusy();
+                    const std::string authMessage = yandex.getAuthMessage();
+                    if (busy) {
+                        ImGui::TextColored(dialogMuted, "Подключение…");
+                    } else if (!authMessage.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, dialogMuted);
+                        ImGui::TextWrapped("%s", authMessage.c_str());
+                        ImGui::PopStyleColor();
+                    }
+
+                    const bool canSubmit = g_ymTokenInput[0] != '\0' && !busy;
+                    ImGui::BeginDisabled(!canSubmit);
+                    if ((dialogPrimary("Подключить", ImVec2(132, 34)) || entered) && canSubmit) {
+                        yandex.submitTokenAsync(g_ymTokenInput);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Отмена", ImVec2(94, 34))) close();
                 }
 
-                ImGui::SameLine();
-                if (ImGui::Button("Отмена", ImVec2(110.0f, 34.0f))) {
-                    g_showYmAuthModal = false;
-                    ImGui::CloseCurrentPopup();
-                }
+                ImGui::EndPopup();
             }
-
-            ImGui::EndPopup();
+            ImGui::PopStyleColor(12);
+            ImGui::PopStyleVar(4);
         }
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(2);
 
         if (now < g_noticeUntil) {
             const float maxWidth = std::max(64.0f, std::min(660.0f, static_cast<float>(w) - 56.0f));
@@ -5523,451 +6074,202 @@ int main() {
         bool editorHasTrack = (g_trackEditorIndex >= 0 &&
                                g_trackEditorIndex < static_cast<int>(g_playlist.size()));
         const TrackData* editorTrack = editorHasTrack ? &g_playlist[g_trackEditorIndex] : nullptr;
-        // Оформление редактора использует приглушённый акцент играющего трека.
-        const glm::vec3 rawEditorAccent = currentThemeAccent;
-        const float editorLum = rawEditorAccent.r * 0.299f + rawEditorAccent.g * 0.587f + rawEditorAccent.b * 0.114f;
-        glm::vec3 calmEditorAccent = glm::mix(glm::vec3(editorLum), rawEditorAccent, 0.58f);
-        calmEditorAccent = glm::mix(calmEditorAccent, glm::vec3(0.60f, 0.66f, 0.78f), 0.32f);
-        glm::vec3 editorAccent = glm::mix(rawEditorAccent, calmEditorAccent, 0.90f);
-        const auto editorInk = [&](const ImVec4& dark) { return ImLerp(dark, ImVec4(0.15f, 0.18f, 0.24f, dark.w), themeEase); };
-        const auto editorSurface = [&](const ImVec4& dark, const ImVec4& light) { return ImLerp(dark, light, themeEase); };
-        const ImVec4 editorAcc(editorAccent.r * (1.0f - themeEase * 0.40f), editorAccent.g * (1.0f - themeEase * 0.40f), editorAccent.b * (1.0f - themeEase * 0.40f), 1.0f);
-
-        const ImVec4 editorMuted = editorInk(ImVec4(0.55f, 0.60f, 0.70f, 1.0f));
-        const ImVec4 editorMutedDim = editorInk(ImVec4(0.47f, 0.52f, 0.62f, 0.92f));
-        const float editorWinW = 920.0f;
-        const float editorWinH = 610.0f;
-        const float editorCardTop = 118.0f;
-        const float editorCardH = 466.0f;
-        const float editorLeftW = 330.0f;
-        const float editorRightX = 368.0f;
-        const float editorRightW = editorWinW - editorRightX - 24.0f;
-
         if (g_showTrackEditor) {
-            const ImVec2 editorDisplaySize = ImGui::GetIO().DisplaySize;
-            const float editorSlide = (1.0f - editorEased) * 18.0f;
-            ImGui::SetNextWindowPos(
-                ImVec2(editorDisplaySize.x * 0.5f, editorDisplaySize.y * 0.5f + editorSlide),
-                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        }
-        ImGui::SetNextWindowSize(ImVec2(editorWinW, editorWinH), ImGuiCond_Appearing);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 26.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 26.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 8.0f));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, editorSurface(ImVec4(0.030f, 0.038f, 0.058f, 0.78f), ImVec4(0.95f, 0.96f, 0.98f, 0.93f)));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.20f));
-        ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(0.94f, 0.96f, 1.0f, 1.0f)));
-        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), ImVec4(0.32f, 0.36f, 0.42f, 1.0f), themeEase));
+            const float width = std::min(840.0f, std::max(540.0f, io.DisplaySize.x - 28.0f));
+            constexpr float paddingX = 20.0f;
+            constexpr float paddingY = 16.0f;
+            constexpr float buttonHeight = 32.0f;
+            constexpr float actionGap = 6.0f;
+            const float coverSide = std::clamp(std::floor((width - paddingX * 2.0f) * 0.31f), 154.0f, 238.0f);
+            const float contentHeight = 166.0f + coverSide + buttonHeight * 2.0f + actionGap + 8.0f;
+            const float height = std::min(contentHeight, std::max(300.0f, io.DisplaySize.y - 28.0f));
+            const float slide = (1.0f - editorEased) * 18.0f;
+            ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f + slide),
+                                    ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(paddingX, paddingY));
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
+            pushDialogPalette();
 
-        if (ImGui::BeginPopupModal("Редактор трека##TrackEditor", &g_showTrackEditor,
-                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                                   ImGuiWindowFlags_NoTitleBar)) {
-            ImDrawList* edl = ImGui::GetWindowDrawList();
-            const ImVec2 winPos = ImGui::GetWindowPos();
-            const ImVec2 winSize = ImGui::GetWindowSize();
-            g_editorForegroundDrawLists.push_back(edl);
+            if (ImGui::BeginPopupModal("Редактор трека##TrackEditor", &g_showTrackEditor,
+                                       ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings)) {
+                DrawWindowMaterial(themeEase, editorEased);
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                g_editorForegroundDrawLists.push_back(dl);
+                const ImVec4 accent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1);
+                const float left = ImGui::GetCursorPosX();
+                const float contentWidth = ImGui::GetContentRegionAvail().x;
+                const float right = left + contentWidth;
+                const float lyricsX = left + coverSide + 30.0f;
+                const float lyricsWidth = right - lyricsX;
 
-            bool editorBusy = false;
-            bool editorStatusOk = true;
-            std::string editorStatus;
-            {
-                std::lock_guard<std::mutex> lock(g_editorMutex);
-                editorBusy = g_editorBusy;
-                editorStatusOk = g_editorStatusOk;
-                editorStatus = g_editorStatus;
-            }
-
-            // Мягкое акцентное свечение сверху.
-            edl->AddRectFilledMultiColor(
-                winPos, ImVec2(winPos.x + winSize.x, winPos.y + 136.0f),
-                ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.08f),
-                ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.04f),
-                ImColor(0.0f, 0.0f, 0.0f, 0.0f),
-                ImColor(0.0f, 0.0f, 0.0f, 0.0f));
-
-            const std::string editorSubtitle = editorBusy
-                ? (editorStatus.empty() ? std::string("Обработка…") : editorStatus)
-                : (editorStatus.empty()
-                       ? std::string("Обложка и текст сохраняются прямо в метаданные файла")
-                       : editorStatus);
-            const ImVec4 editorSubtitleColor = editorBusy
-                ? editorInk(ImVec4(0.90f, 0.93f, 1.0f, 1.0f))
-                : (editorStatus.empty()
-                       ? editorMutedDim
-                       : (editorStatusOk ? ImVec4(0.46f, 0.82f, 0.60f, 1.0f)
-                                         : ImVec4(0.95f, 0.48f, 0.52f, 1.0f)));
-
-            ImGui::SetCursorPos(ImVec2(24.0f, 18.0f));
-            if (g_fontTitleBold) ImGui::PushFont(g_fontTitleBold);
-            ImGui::TextColored(editorInk(ImVec4(0.92f, 0.94f, 0.98f, 1.0f)), "Редактор трека");
-            if (g_fontTitleBold) ImGui::PopFont();
-
-            ImGui::SetCursorPos(ImVec2(24.0f, 52.0f));
-            if (editorTrack) {
-                if (g_fontMainBold) ImGui::PushFont(g_fontMainBold);
-                ImGui::TextColored(editorAcc, "%s", truncateUtf8(editorTrack->title, 42).c_str());
-                if (g_fontMainBold) ImGui::PopFont();
-                ImGui::SameLine(0.0f, 6.0f);
-                ImGui::TextColored(editorMuted, "· %s", truncateUtf8(editorTrack->artist, 36).c_str());
-            } else {
-                ImGui::TextColored(editorMuted, "Трек не выбран");
-            }
-            ImGui::SetCursorPos(ImVec2(24.0f, 74.0f));
-            ImGui::TextColored(editorSubtitleColor, "%s",
-                               truncateUtf8(editorSubtitle, 92).c_str());
-
-            // Бейдж формата файла.
-            const std::string editorFormat =
-                (editorTrack && !editorTrack->formatBadge.empty()) ? editorTrack->formatBadge : "AUDIO";
-            const ImVec2 formatTextSize = ImGui::CalcTextSize(editorFormat.c_str());
-            const float formatBadgeW = formatTextSize.x + 22.0f;
-            const ImVec2 formatMax(winPos.x + winSize.x - 84.0f, winPos.y + 47.0f);
-            const ImVec2 formatMin(formatMax.x - formatBadgeW, formatMax.y - 26.0f);
-            edl->AddRectFilled(formatMin, formatMax,
-                               ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.05f), 9.0f);
-            edl->AddRect(formatMin, formatMax,
-                         ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.14f), 9.0f, 0, 1.0f);
-            edl->AddText(ImVec2(formatMin.x + 11.0f, formatMin.y + (26.0f - formatTextSize.y) * 0.5f),
-                         ImColor(editorInk(ImVec4(0.72f, 0.78f, 0.88f, 0.90f))), editorFormat.c_str());
-
-            ImGui::SetCursorPos(ImVec2(winSize.x - 46.0f, 20.0f));
-            if (IconButton("##CloseTrackEditor", IconType::CloseWin, ImVec2(28.0f, 28.0f),
-                           false, ImVec4(1.0f, 1.0f, 1.0f, 0.78f), 1.0f, false, 0.0f, themeEase) ||
-                ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                g_editorClosing = true;
-            }
-
-            edl->AddLine(ImVec2(winPos.x + 24.0f, winPos.y + 108.0f),
-                         ImVec2(winPos.x + winSize.x - 24.0f, winPos.y + 108.0f),
-                         ImColor(1.0f, 1.0f, 1.0f, 0.06f), 1.0f);
-            edl->AddLine(ImVec2(winPos.x + 24.0f, winPos.y + 108.0f),
-                         ImVec2(winPos.x + 190.0f, winPos.y + 108.0f),
-                         ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.16f), 1.4f);
-
-            // ---------- Левая колонка: обложка ----------
-            auto drawEditorSectionIcon = [&](ImDrawList* dl, const ImVec2& p, bool cover) {
-                const ImVec2 p2(p.x + 24.0f, p.y + 24.0f);
-                dl->AddRectFilled(p, p2,
-                                  ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.08f), 8.0f);
-                dl->AddRect(p, p2,
-                            ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.16f), 8.0f, 0, 1.0f);
-                const ImU32 ink = ImColor(editorInk(ImVec4(0.86f, 0.91f, 1.0f, 0.92f)));
-                if (cover) {
-                    dl->AddRect(ImVec2(p.x + 7.0f, p.y + 8.0f), ImVec2(p.x + 17.0f, p.y + 17.0f),
-                                ink, 2.0f, 0, 1.3f);
-                    dl->AddCircleFilled(ImVec2(p.x + 10.2f, p.y + 11.2f), 1.4f, ink, 8);
-                    dl->AddLine(ImVec2(p.x + 7.8f, p.y + 15.8f), ImVec2(p.x + 11.2f, p.y + 12.6f),
-                                ink, 1.2f);
-                    dl->AddLine(ImVec2(p.x + 11.2f, p.y + 12.6f), ImVec2(p.x + 16.4f, p.y + 16.0f),
-                                ink, 1.2f);
-                } else {
-                    for (int i = 0; i < 3; ++i) {
-                        const float y = p.y + 8.0f + static_cast<float>(i) * 4.2f;
-                        const float x2 = p.x + 17.0f - static_cast<float>(i) * 2.6f;
-                        dl->AddLine(ImVec2(p.x + 7.0f, y), ImVec2(x2, y), ink,
-                                    1.2f + (i == 0 ? 0.3f : 0.0f));
-                    }
+                bool busy;
+                bool statusOk;
+                std::string status;
+                {
+                    std::lock_guard<std::mutex> lock(g_editorMutex);
+                    busy = g_editorBusy;
+                    statusOk = g_editorStatusOk;
+                    status = g_editorStatus;
                 }
-            };
 
-            const ImVec2 coverCardMin(winPos.x + 24.0f, winPos.y + editorCardTop);
-            const ImVec2 coverCardMax(coverCardMin.x + editorLeftW, coverCardMin.y + editorCardH);
-            edl->AddRectFilled(coverCardMin, coverCardMax, ImColor(editorSurface(ImVec4(0.075f, 0.085f, 0.115f, 0.42f), ImVec4(1.0f, 1.0f, 1.0f, 0.62f))), 18.0f);
-            edl->AddRect(coverCardMin, coverCardMax,
-                         ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.09f), 18.0f, 0, 1.0f);
-            edl->AddLine(ImVec2(coverCardMin.x + 14.0f, coverCardMin.y + 1.2f),
-                         ImVec2(coverCardMax.x - 14.0f, coverCardMin.y + 1.2f),
-                         ImColor(1.0f, 1.0f, 1.0f, 0.03f), 1.0f);
+                if (dialogTitle) ImGui::PushFont(dialogTitle);
+                ImGui::TextUnformatted("Редактор трека");
+                if (dialogTitle) ImGui::PopFont();
+                ImGui::SameLine(right - 28.0f);
+                if (IconButton("##CloseTrackEditor", IconType::CloseWin, ImVec2(28, 28), false, accent,
+                               1.0f, false, 0.0f, themeEase) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                    g_editorClosing = true;
+                }
+                if (editorTrack) {
+                    constexpr float saveWidth = 100.0f;
+                    const float fieldWidth = (contentWidth - saveWidth - 16.0f) * 0.5f;
+                    ImGui::TextColored(dialogMuted, "Название");
+                    ImGui::SameLine(left + fieldWidth + 8.0f);
+                    ImGui::TextColored(dialogMuted, "Исполнитель");
+                    ImGui::BeginDisabled(busy);
+                    ImGui::SetNextItemWidth(fieldWidth);
+                    ImGui::InputText("##EditorTitle", g_editorTitle, sizeof(g_editorTitle));
+                    ImGui::SameLine(0, 8.0f);
+                    ImGui::SetNextItemWidth(fieldWidth);
+                    ImGui::InputText("##EditorArtist", g_editorArtist, sizeof(g_editorArtist));
+                    ImGui::SameLine(0, 8.0f);
+                    const bool valid = std::string_view(g_editorTitle).find_first_not_of(" \t") != std::string_view::npos &&
+                                       std::string_view(g_editorArtist).find_first_not_of(" \t") != std::string_view::npos;
+                    const bool changed = editorTrack->title != g_editorTitle || editorTrack->artist != g_editorArtist;
+                    ImGui::BeginDisabled(!valid || !changed);
+                    if (dialogPrimary("Сохранить", ImVec2(saveWidth, 0))) {
+                        saveEditorTrackNames(g_trackEditorIndex, audio);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::EndDisabled();
+                }
+                ImGui::Separator();
 
-            ImGui::SetCursorPos(ImVec2(24.0f, editorCardTop));
-            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 18.0f);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::BeginChild("##EditorCoverCol", ImVec2(editorLeftW, editorCardH), false,
-                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            {
-                ImDrawList* cdl = ImGui::GetWindowDrawList();
-                g_editorForegroundDrawLists.push_back(cdl);
-                const ImVec2 cp = ImGui::GetWindowPos();
+                const float sectionY = ImGui::GetCursorPosY();
+                const float headingGap = ImGui::GetTextLineHeightWithSpacing();
+                const float fieldsY = sectionY + headingGap + 2.0f;
+                const float multilineY = fieldsY + ImGui::GetFrameHeightWithSpacing() + 2.0f;
+                const float coverBottomY = fieldsY + coverSide;
+                const float firstActionY = coverBottomY + 8.0f;
+                const float secondActionY = firstActionY + buttonHeight + actionGap;
+                const auto heading = [&](const char* label, float x) {
+                    ImGui::SetCursorPos(ImVec2(x, sectionY));
+                    if (g_fontMainBold) ImGui::PushFont(g_fontMainBold);
+                    ImGui::TextUnformatted(label);
+                    if (g_fontMainBold) ImGui::PopFont();
+                };
 
-                drawEditorSectionIcon(cdl, ImVec2(cp.x + 18.0f, cp.y + 14.0f), true);
-                ImGui::SetCursorPos(ImVec2(50.0f, 16.0f));
-                if (g_fontMainBold) ImGui::PushFont(g_fontMainBold);
-                ImGui::TextColored(editorInk(ImVec4(0.86f, 0.90f, 0.97f, 1.0f)), "ОБЛОЖКА");
-                if (g_fontMainBold) ImGui::PopFont();
-                ImGui::SetCursorPos(ImVec2(18.0f, 38.0f));
-                ImGui::TextColored(editorMutedDim, "JPG / PNG · лучше квадрат 1000×1000");
-
-                ImGui::SetCursorPos(ImVec2(22.0f, 58.0f));
-                ImGui::InvisibleButton("##EditorCoverPreview", ImVec2(286.0f, 286.0f));
-                const ImVec2 imgMin = ImGui::GetItemRectMin();
-                const ImVec2 imgMax = ImGui::GetItemRectMax();
-                cdl->AddRectFilled(ImVec2(imgMin.x - 6.0f, imgMin.y - 6.0f),
-                                   ImVec2(imgMax.x + 6.0f, imgMax.y + 6.0f),
-                                   ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.025f), 20.0f);
-                cdl->AddRectFilled(ImVec2(imgMin.x - 2.0f, imgMin.y - 2.0f),
-                                   ImVec2(imgMax.x + 2.0f, imgMax.y + 2.0f),
-                                   ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.04f), 18.0f);
-                cdl->AddRectFilled(imgMin, imgMax, ImColor(0.020f, 0.025f, 0.038f, 0.62f), 16.0f);
-
+                heading("Обложка", left);
+                ImGui::SetCursorPos(ImVec2(left, fieldsY));
+                const ImVec2 coverMin = ImGui::GetCursorScreenPos();
+                const ImVec2 coverMax(coverMin.x + coverSide, coverMin.y + coverSide);
+                ImGui::Dummy(ImVec2(coverSide, coverSide));
+                dl->AddRectFilled(coverMin, coverMax, ImColor(dialogField), 12.0f);
                 if (g_editorCoverTex != 0) {
-                    const ImVec2 boxMin(imgMin.x + 4.0f, imgMin.y + 4.0f);
-                    const ImVec2 boxMax(imgMax.x - 4.0f, imgMax.y - 4.0f);
-                    const float boxW = boxMax.x - boxMin.x;
-                    const float boxH = boxMax.y - boxMin.y;
-                    const float imgW = (g_editorCoverW > 0) ? static_cast<float>(g_editorCoverW) : boxW;
-                    const float imgH = (g_editorCoverH > 0) ? static_cast<float>(g_editorCoverH) : boxH;
-                    const float fit = (std::min)(boxW / imgW, boxH / imgH);
-                    const float drawW = imgW * fit;
-                    const float drawH = imgH * fit;
-                    const ImVec2 c((boxMin.x + boxMax.x) * 0.5f, (boxMin.y + boxMax.y) * 0.5f);
-                    const ImVec2 drawMin(c.x - drawW * 0.5f, c.y - drawH * 0.5f);
-                    const ImVec2 drawMax(c.x + drawW * 0.5f, c.y + drawH * 0.5f);
-                    cdl->AddImageRounded((ImTextureID)(intptr_t)g_editorCoverTex,
-                                         drawMin, drawMax,
-                                         ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
-                                         ImColor(1.0f, 1.0f, 1.0f, 1.0f), 13.0f);
-
-                    if (g_editorCoverW > 0 && g_editorCoverH > 0) {
-                        char dimText[48];
-                        std::snprintf(dimText, sizeof(dimText), "%d × %d", g_editorCoverW, g_editorCoverH);
-                        const ImVec2 dimSize = ImGui::CalcTextSize(dimText);
-                        const ImVec2 pillMax(imgMax.x - 10.0f, imgMax.y - 10.0f);
-                        const ImVec2 pillMin(pillMax.x - dimSize.x - 16.0f, pillMax.y - 22.0f);
-                        cdl->AddRectFilled(pillMin, pillMax, ImColor(0.02f, 0.025f, 0.04f, 0.74f), 7.0f);
-                        cdl->AddRect(pillMin, pillMax, ImColor(1.0f, 1.0f, 1.0f, 0.13f), 7.0f, 0, 1.0f);
-                        cdl->AddText(ImVec2(pillMin.x + 8.0f, pillMin.y + (22.0f - dimSize.y) * 0.5f),
-                                     ImColor(0.82f, 0.87f, 0.97f, 0.95f), dimText);
-                    }
+                    const float imageW = g_editorCoverW > 0 ? static_cast<float>(g_editorCoverW) : coverSide;
+                    const float imageH = g_editorCoverH > 0 ? static_cast<float>(g_editorCoverH) : coverSide;
+                    const float fit = std::min(coverSide / imageW, coverSide / imageH);
+                    const ImVec2 min(coverMin.x + (coverSide - imageW * fit) * 0.5f,
+                                     coverMin.y + (coverSide - imageH * fit) * 0.5f);
+                    dl->AddImageRounded((ImTextureID)(intptr_t)g_editorCoverTex, min,
+                        ImVec2(min.x + imageW * fit, min.y + imageH * fit), ImVec2(0, 1), ImVec2(1, 0),
+                        IM_COL32_WHITE, 12.0f);
                 } else {
-                    const ImVec2 c((imgMin.x + imgMax.x) * 0.5f, (imgMin.y + imgMax.y) * 0.5f);
-                    cdl->AddCircle(c, 44.0f,
-                                   ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.12f), 48, 2.0f);
-                    cdl->AddCircle(c, 31.0f,
-                                   ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.06f), 40, 1.4f);
-                    cdl->AddCircleFilled(c, 8.0f,
-                                         ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.20f), 24);
-                    cdl->AddLine(ImVec2(c.x - 6.0f, c.y), ImVec2(c.x + 6.0f, c.y),
-                                 ImColor(1.0f, 1.0f, 1.0f, 0.55f), 2.0f);
-                    cdl->AddLine(ImVec2(c.x, c.y - 6.0f), ImVec2(c.x, c.y + 6.0f),
-                                 ImColor(1.0f, 1.0f, 1.0f, 0.55f), 2.0f);
-                    const char* emptyTitle = "НЕТ ОБЛОЖКИ";
-                    const char* emptyHint = "выберите изображение ниже";
-                    const ImVec2 titleSize = ImGui::CalcTextSize(emptyTitle);
-                    const ImVec2 hintSize = ImGui::CalcTextSize(emptyHint);
-                    cdl->AddText(ImVec2(c.x - titleSize.x * 0.5f, c.y + 62.0f),
-                                 ImColor(0.64f, 0.70f, 0.82f, 0.95f), emptyTitle);
-                    cdl->AddText(ImVec2(c.x - hintSize.x * 0.5f, c.y + 82.0f),
-                                 ImColor(0.45f, 0.51f, 0.64f, 0.95f), emptyHint);
+                    const ImVec2 size = ImGui::CalcTextSize("Нет обложки");
+                    dl->AddText(ImVec2(std::round(coverMin.x + (coverSide - size.x) * 0.5f),
+                                       std::round(coverMin.y + (coverSide - size.y) * 0.5f)),
+                                ImColor(dialogMuted), "Нет обложки");
                 }
-                cdl->AddRect(imgMin, imgMax,
-                             ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.12f), 16.0f, 0, 1.0f);
-
-                ImGui::SetCursorPos(ImVec2(22.0f, 358.0f));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.14f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.22f));
-                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(0.80f, 0.85f, 0.93f, 1.0f)));
-                if (ImGui::Button("Выбрать изображение…", ImVec2(286.0f, 36.0f))) {
-                    fileDialog = FileDialog::EditorCover;
-                }
-                ImGui::PopStyleColor(4);
-
-                ImGui::SetCursorPos(ImVec2(22.0f, 404.0f));
-                const bool canEmbedCover = !editorBusy && g_editorCoverTex != 0;
-                if (!canEmbedCover) ImGui::BeginDisabled();
-                ImGui::PushStyleColor(ImGuiCol_Button,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.48f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.66f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                                      ImVec4(editorAccent.r * 0.72f, editorAccent.g * 0.72f,
-                                             editorAccent.b * 0.72f, 0.38f));
-                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)));
-                if (ImGui::Button("Вшить обложку", ImVec2(286.0f, 38.0f))) {
+                dl->AddRect(coverMin, coverMax, ImColor(dialogBorder), 12.0f);
+                ImGui::SetCursorPos(ImVec2(left, firstActionY));
+                if (ImGui::Button("Выбрать изображение…", ImVec2(coverSide, buttonHeight))) fileDialog = FileDialog::EditorCover;
+                ImGui::SetCursorPos(ImVec2(left, secondActionY));
+                ImGui::BeginDisabled(busy || g_editorCoverTex == 0);
+                if (dialogPrimary("Вшить обложку", ImVec2(coverSide, buttonHeight))) {
                     startEditorCoverEmbed(g_trackEditorIndex, audio);
                     lastActiveTime = now;
                 }
-                ImGui::PopStyleColor(4);
-                if (!canEmbedCover) ImGui::EndDisabled();
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-            ImGui::PopStyleVar();
+                ImGui::EndDisabled();
 
-            // ---------- Правая колонка: текст ----------
-            const ImVec2 textCardMin(winPos.x + editorRightX, winPos.y + editorCardTop);
-            const ImVec2 textCardMax(textCardMin.x + editorRightW, textCardMin.y + editorCardH);
-            edl->AddRectFilled(textCardMin, textCardMax, ImColor(editorSurface(ImVec4(0.075f, 0.085f, 0.115f, 0.42f), ImVec4(1.0f, 1.0f, 1.0f, 0.62f))), 18.0f);
-            edl->AddRect(textCardMin, textCardMax,
-                         ImColor(editorAccent.r, editorAccent.g, editorAccent.b, 0.09f), 18.0f, 0, 1.0f);
-            edl->AddLine(ImVec2(textCardMin.x + 14.0f, textCardMin.y + 1.2f),
-                         ImVec2(textCardMax.x - 14.0f, textCardMin.y + 1.2f),
-                         ImColor(1.0f, 1.0f, 1.0f, 0.03f), 1.0f);
-
-            ImGui::SetCursorPos(ImVec2(editorRightX, editorCardTop));
-            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 18.0f);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::BeginChild("##EditorLyricsCol", ImVec2(editorRightW, editorCardH), false,
-                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            {
-                ImDrawList* cdl = ImGui::GetWindowDrawList();
-                g_editorForegroundDrawLists.push_back(cdl);
-                const ImVec2 cp = ImGui::GetWindowPos();
-                const float innerW = editorRightW - 36.0f;
-
-                drawEditorSectionIcon(cdl, ImVec2(cp.x + 18.0f, cp.y + 14.0f), false);
-                ImGui::SetCursorPos(ImVec2(50.0f, 16.0f));
-                if (g_fontMainBold) ImGui::PushFont(g_fontMainBold);
-                ImGui::TextColored(editorInk(ImVec4(0.86f, 0.90f, 0.97f, 1.0f)), "ТЕКСТ ПЕСНИ");
-                if (g_fontMainBold) ImGui::PopFont();
-                ImGui::SetCursorPos(ImVec2(18.0f, 38.0f));
-                ImGui::TextColored(editorMutedDim, "Genius / LRCLIB или готовый текст / LRC");
-
-                ImGui::SetCursorPos(ImVec2(18.0f, 64.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, editorSurface(ImVec4(0.020f, 0.027f, 0.045f, 0.50f), ImVec4(0.83f, 0.86f, 0.90f, 0.62f)));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.060f));
-                ImGui::PushStyleColor(ImGuiCol_Border,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.10f));
-                ImGui::SetNextItemWidth(innerW - 126.0f);
-                bool urlEnter = ImGui::InputTextWithHint(
-                    "##EditorUrl", "https://genius.com/...   или   https://lrclib.net/...",
-                    g_editorUrl, sizeof(g_editorUrl),
-                    ImGuiInputTextFlags_EnterReturnsTrue);
+                heading("Текст песни", lyricsX);
+                ImGui::SetCursorPos(ImVec2(lyricsX, fieldsY));
+                constexpr float fetchWidth = 100.0f;
+                ImGui::SetNextItemWidth(lyricsWidth - fetchWidth - 8.0f);
+                const bool entered = ImGui::InputTextWithHint("##EditorUrl", "Ссылка Genius или LRCLIB",
+                    g_editorUrl, sizeof(g_editorUrl), ImGuiInputTextFlags_EnterReturnsTrue);
                 if (ImGui::BeginPopupContextItem("##EditorUrlCtx")) {
                     if (ImGui::MenuItem("Вставить ссылку (Ctrl+V)")) {
-                        std::string clip = AppGetClipboardUtf8Clean();
-                        if (!clip.empty()) {
-                            strncpy_s(g_editorUrl, sizeof(g_editorUrl), clip.c_str(), _TRUNCATE);
-                        }
+                        const std::string clip = AppGetClipboardUtf8Clean();
+                        if (!clip.empty()) strncpy_s(g_editorUrl, sizeof(g_editorUrl), clip.c_str(), _TRUNCATE);
                     }
-                    if (g_editorUrl[0] != '\0' && ImGui::MenuItem("Очистить")) {
-                        g_editorUrl[0] = '\0';
-                    }
+                    if (g_editorUrl[0] && ImGui::MenuItem("Очистить")) g_editorUrl[0] = '\0';
                     ImGui::EndPopup();
                 }
-                ImGui::PopStyleColor(4);
-                ImGui::PopStyleVar();
-
-                ImGui::SameLine(0.0f, 8.0f);
-                const bool canFetchUrl = !editorBusy && g_editorUrl[0] != '\0';
-                if (!canFetchUrl) ImGui::BeginDisabled();
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.05f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.28f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.42f));
-                if (ImGui::Button("Загрузить##EditorFetchBtn", ImVec2(118.0f, 0.0f)) ||
-                    (canFetchUrl && urlEnter)) {
+                ImGui::SameLine(0, 8.0f);
+                const bool canFetch = !busy && g_editorUrl[0] != '\0';
+                ImGui::BeginDisabled(!canFetch);
+                if ((ImGui::Button("Загрузить", ImVec2(fetchWidth, 0)) || entered) && canFetch) {
                     startEditorUrlFetch(std::string(g_editorUrl), g_trackEditorIndex);
                     lastActiveTime = now;
                 }
-                ImGui::PopStyleColor(3);
-                ImGui::PopStyleVar();
-                if (!canFetchUrl) ImGui::EndDisabled();
+                ImGui::EndDisabled();
 
-                const bool fetchedSynced = !editorBusy &&
-                    g_editorFetchedResult.status == LyricsStatus::FoundSynced &&
-                    !g_editorFetchedDisplay.empty() &&
-                    std::string(g_editorLyrics) == g_editorFetchedDisplay;
-                ImGui::SetCursorPos(ImVec2(18.0f, 104.0f));
-                if (fetchedSynced) {
-                    ImGui::TextColored(ImVec4(0.42f, 0.86f, 0.62f, 1.0f),
-                                       "Караоке-таймкоды найдены и сохранятся при вшивании");
-                } else {
-                    ImGui::TextColored(editorMutedDim,
-                                       "Можно вставить чистый текст или LRC с таймкодами [mm:ss.xx]");
-                }
-
-                ImGui::SetCursorPos(ImVec2(18.0f, 128.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 10.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f);
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, editorSurface(ImVec4(0.020f, 0.027f, 0.045f, 0.50f), ImVec4(0.83f, 0.86f, 0.90f, 0.62f)));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.045f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.060f));
-                ImGui::PushStyleColor(ImGuiCol_Border,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.10f));
-                ImGui::InputTextMultiline("##EditorLyricsText", g_editorLyrics,
-                                          sizeof(g_editorLyrics),
-                                          ImVec2(innerW, 266.0f),
+                ImGui::SetCursorPos(ImVec2(lyricsX, multilineY));
+                ImFont* lyricsFont = g_fontMainMed ? g_fontMainMed : g_fontMain;
+                if (lyricsFont) ImGui::PushFont(lyricsFont);
+                ImGui::InputTextMultiline("##EditorLyricsText", g_editorLyrics, sizeof(g_editorLyrics),
+                                          ImVec2(lyricsWidth, coverBottomY - multilineY),
                                           ImGuiInputTextFlags_AllowTabInput);
-                const ImVec2 textAreaMin = ImGui::GetItemRectMin();
-                const bool textAreaActive = ImGui::IsItemActive();
-                ImGui::PopStyleColor(4);
-                ImGui::PopStyleVar(2);
-
-                if (g_editorLyrics[0] == '\0' && !textAreaActive) {
-                    cdl->AddText(ImVec2(textAreaMin.x + 12.0f, textAreaMin.y + 10.0f),
-                                 ImColor(editorInk(ImVec4(0.50f, 0.56f, 0.69f, 0.60f))),
-                                 "Вставьте текст песни сюда…");
-                    cdl->AddText(ImVec2(textAreaMin.x + 12.0f, textAreaMin.y + 30.0f),
-                                 ImColor(editorInk(ImVec4(0.42f, 0.48f, 0.61f, 0.55f))),
-                                 "Обычный текст или LRC с таймкодами");
+                const ImVec2 textMin = ImGui::GetItemRectMin();
+                if (g_editorLyrics[0] == '\0' && !ImGui::IsItemActive()) {
+                    dl->AddText(ImVec2(textMin.x + 10.0f, textMin.y + 8.0f), ImColor(dialogMuted),
+                                "Вставьте текст песни или LRC");
                 }
+                if (lyricsFont) ImGui::PopFont();
 
-                ImGui::SetCursorPos(ImVec2(18.0f, 408.0f));
-                const bool hasLyricsText = std::string(g_editorLyrics).find_first_not_of(" \t\r\n") != std::string::npos;
-                const bool canEmbedLyrics = !editorBusy && hasLyricsText;
-                if (!canEmbedLyrics) ImGui::BeginDisabled();
-                ImGui::PushStyleColor(ImGuiCol_Button,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.48f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.66f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                                      ImVec4(editorAccent.r * 0.72f, editorAccent.g * 0.72f,
-                                             editorAccent.b * 0.72f, 0.38f));
-                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)));
-                if (ImGui::Button("Вшить текст", ImVec2(200.0f, 38.0f))) {
+                ImGui::SetCursorPos(ImVec2(lyricsX, firstActionY));
+                const bool hasText = std::string_view(g_editorLyrics).find_first_not_of(" \t\r\n") != std::string_view::npos;
+                ImGui::BeginDisabled(busy || !hasText);
+                if (dialogPrimary("Вшить текст", ImVec2(138, buttonHeight))) {
                     startEditorLyricsEmbed(g_trackEditorIndex, audio);
                     lastActiveTime = now;
                 }
-                ImGui::PopStyleColor(4);
-                if (!canEmbedLyrics) ImGui::EndDisabled();
-
-                ImGui::SetCursorPos(ImVec2(editorRightW - 110.0f, 408.0f));
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.14f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                                      ImVec4(editorAccent.r, editorAccent.g, editorAccent.b, 0.22f));
-                ImGui::PushStyleColor(ImGuiCol_Text, editorInk(ImVec4(0.80f, 0.85f, 0.93f, 1.0f)));
-                if (ImGui::Button("Очистить", ImVec2(92.0f, 38.0f))) {
+                ImGui::EndDisabled();
+                ImGui::SameLine(right - 94.0f);
+                ImGui::BeginDisabled(!hasText);
+                if (ImGui::Button("Очистить", ImVec2(94, buttonHeight))) {
                     g_editorLyrics[0] = '\0';
                     g_editorFetchedDisplay.clear();
                     g_editorFetchedResult = LyricsResult{};
                     setEditorStatusLocked("Поле текста очищено", true);
                 }
-                ImGui::PopStyleColor(4);
+                ImGui::EndDisabled();
 
-                cdl->AddText(ImVec2(cp.x + 318.0f - ImGui::CalcTextSize("в тег файла").x * 0.5f, cp.y + 420.0f),
-                             ImColor(editorInk(ImVec4(0.44f, 0.50f, 0.62f, 0.60f))),
-                             "в тег файла");
+                if (busy || !status.empty()) {
+                    ImGui::SetCursorPos(ImVec2(lyricsX, secondActionY + 3.0f));
+                    const ImVec4 statusColor = busy || statusOk ? dialogMuted :
+                        dialogSurface(ImVec4(1.0f, 0.55f, 0.57f, 1), ImVec4(0.62f, 0.15f, 0.22f, 1));
+                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
+                    ImGui::TextWrapped("%s", status.empty() ? "Обработка…" : status.c_str());
+                    ImGui::PopStyleColor();
+                }
+
+                if (g_editorClosing && g_editorAnim <= 0.01f) {
+                    editorFinishedClosing = true;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
             }
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-            ImGui::PopStyleVar();
-
-            if (g_editorClosing && g_editorAnim <= 0.01f) {
-                editorFinishedClosing = true;
-                ImGui::CloseCurrentPopup();
-            }
-
-            ImGui::EndPopup();
-
+            ImGui::PopStyleColor(12);
+            ImGui::PopStyleVar(4);
         }
-        ImGui::PopStyleColor(4);
-        ImGui::PopStyleVar(5);
-
 
         syncSmtcPlaybackState(audio);
 
-        // UI actions can start animations after the scene has been drawn.
         FrameRate frameRate = FrameRate::Paused;
         const bool caseBobbing = !g_showTrackEditor && renderer.hasVisiblePlayingCase();
         if (isActivelyAnimating || caseBobbing || now - lastActiveTime < 0.75 || fileDialog != FileDialog::None) {
@@ -5986,13 +6288,22 @@ int main() {
         // оставить фон без затемнения и без размытия.
         const bool editorGlassActive = g_showTrackEditor && !g_editorForegroundDrawLists.empty() &&
                                        g_screenBlur.ensure(w, h);
-        ImVec4 savedModalDim = ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg];
-        if (editorGlassActive) {
-            ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-
         ImGui::Render();
-        ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = savedModalDim;
+
+        const auto renderInterface = [&](ImDrawData* data) {
+            RenderProfiler::Scope timing(renderProfiler, RenderStage::Interface);
+            if (renderProfiler) {
+                for (const ImDrawList* list : data->CmdLists) {
+                    for (const ImDrawCmd& cmd : list->CmdBuffer) {
+                        if (cmd.UserCallback || cmd.ClipRect.z <= cmd.ClipRect.x ||
+                            cmd.ClipRect.w <= cmd.ClipRect.y) continue;
+                        renderProfiler->draw(cmd.ElemCount / 3);
+                        renderProfiler->bind();
+                    }
+                }
+            }
+            ImGui_ImplOpenGL3_RenderDrawData(data);
+        };
 
         ImDrawData* mainDrawData = ImGui::GetDrawData();
         int foregroundStart = mainDrawData->CmdListsCount;
@@ -6024,7 +6335,7 @@ int main() {
                 g_screenBlur.reusable = false;
                 // Последний кадр закрытия: редактор уже не рисуем, сразу показываем чёткий фон.
                 if (backgroundData.CmdListsCount > 0) {
-                    ImGui_ImplOpenGL3_RenderDrawData(&backgroundData);
+                    renderInterface(&backgroundData);
                 }
             } else {
                 // Плавно проявляем/скрываем всё содержимое редактора через альфу вершин.
@@ -6053,22 +6364,34 @@ int main() {
 
                 if (!reuseBackdrop) {
                     if (backgroundData.CmdListsCount > 0) {
-                        ImGui_ImplOpenGL3_RenderDrawData(&backgroundData);
+                        renderInterface(&backgroundData);
                     }
-                    g_screenBlur.capture();
+                    {
+                        RenderProfiler::Scope timing(renderProfiler, RenderStage::Blur);
+                        g_screenBlur.capture();
+                        if (renderProfiler) renderProfiler->blit(5);
+                    }
                     g_screenBlur.reusable = stableBackdrop && !g_editorClosing;
                     g_screenBlur.activeTrack = g_activePlayingTrack;
                     g_screenBlur.playing = audio.isPlaying();
+                    g_screenBlur.antialiasing = renderer.getAAMode();
+                    g_screenBlur.reflections = renderer.isReflectionsEnabled();
+                    g_screenBlur.coverRevision = g_coverTextures.revision();
+                    g_screenBlur.badgeRevision = g_badgeRevision;
                 }
-                g_screenBlur.present();
+                {
+                    RenderProfiler::Scope timing(renderProfiler, RenderStage::Blur);
+                    g_screenBlur.present();
+                    if (renderProfiler) renderProfiler->blit();
+                }
                 if (foregroundData.CmdListsCount > 0) {
-                    ImGui_ImplOpenGL3_RenderDrawData(&foregroundData);
+                    renderInterface(&foregroundData);
                 }
             }
         } else {
             if (reuseBackdrop) renderShelf();
             g_screenBlur.reusable = false;
-            ImGui_ImplOpenGL3_RenderDrawData(mainDrawData);
+            renderInterface(mainDrawData);
         }
 
         if (editorFinishedClosing) {
@@ -6077,6 +6400,14 @@ int main() {
             g_editorAnim = 0.0f;
         }
 
+        if (renderProfiler) {
+            renderProfiler->endFrame();
+            // Includes the R8 badge mip chain; excludes the swapchain and driver overhead.
+            constexpr size_t badgeBytes = 458752;
+            const size_t graphicsBytes = renderer.framebufferBytes() + g_screenBlur.bytes() +
+                                         g_coverTextures.textureBytesInUse() + g_texOrder.size() * badgeBytes;
+            g_graphicsCacheMiB = static_cast<float>(graphicsBytes) / (1024.0f * 1024.0f);
+        }
         if (gpuQueryActive) {
             glEndQuery(GL_TIME_ELAPSED);
             g_gpuQueryWriteIdx = (g_gpuQueryWriteIdx + 1) % kGpuQueryCount;
@@ -6190,6 +6521,7 @@ int main() {
         g_editorFetchThread.join();
     }
     clearEditorCoverPreview();
+    g_renderProfiler.shutdown();
     g_coverTextures.shutdown();
     g_yandexThumbnails.shutdown();
 

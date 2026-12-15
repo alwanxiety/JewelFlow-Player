@@ -11,42 +11,43 @@ class LyricsLayout {
 public:
     struct Row {
         ImVec2 text{};
-        ImVec2 activeText{};
+        size_t firstSpan = 0;
+        size_t endSpan = 0;
         float offset = 0;
         float height = 0;
-        float activeHeight = 0;
         bool heading = false;
     };
 
     void update(const std::shared_ptr<const LyricsResult>& lyrics, float width, int tier,
-                ImFont* normal, ImFont* active, ImFont* heading, float fontScale) {
+                ImFont* normal, ImFont* heading) {
         if (m_lyrics == lyrics && m_width == width && m_tier == tier && m_normal == normal &&
-            m_active == active && m_heading == heading && m_fontScale == fontScale) return;
+            m_heading == heading) return;
         m_lyrics = lyrics;
         m_width = width;
         m_tier = tier;
         m_normal = normal;
-        m_active = active;
         m_heading = heading;
-        m_fontScale = fontScale;
         m_rows.clear();
+        m_spans.clear();
         m_rows.reserve(lyrics->lines.size());
         m_totalHeight = 0;
-        const float gap = tier == 2 ? 6.0f : 4.0f;
+        const float gap = tier == 2 ? 8.0f : 6.0f;
         const bool synced = lyrics->status == LyricsStatus::FoundSynced;
         for (const auto& line : lyrics->lines) {
             Row row;
             row.offset = m_totalHeight;
             row.heading = !synced && !line.text.empty() && line.text.front() == '[' && line.text.back() == ']';
             if (synced) {
-                row.text = measure(normal, line.text);
-                row.activeText = measure(active, line.text);
+                row.firstSpan = m_spans.size();
+                row.text = wrap(normal, line.text);
+                row.endSpan = m_spans.size();
                 row.height = row.text.y + (14.0f + (tier == 2 ? 6.0f : 2.0f * tier));
-                row.activeHeight = row.activeText.y + 20.0f + 4.0f * tier;
             } else if (line.text.empty()) {
                 row.height = 14.0f;
             } else {
-                row.text = measure(row.heading ? heading : normal, line.text);
+                row.firstSpan = m_spans.size();
+                row.text = wrap(row.heading ? heading : normal, line.text);
+                row.endSpan = m_spans.size();
                 row.height = row.text.y + (row.heading ? 22.0f : 0.0f);
             }
             m_totalHeight += row.height + gap;
@@ -56,38 +57,71 @@ public:
 
     const Row& row(int index) const { return m_rows[index]; }
 
-    float offset(int index, int active) const {
-        const float normal = index == static_cast<int>(m_rows.size()) ? m_totalHeight : m_rows[index].offset;
-        return normal + (active >= 0 && index > active ? m_rows[active].activeHeight - m_rows[active].height : 0.0f);
+    float offset(int index) const {
+        return index == static_cast<int>(m_rows.size()) ? m_totalHeight : m_rows[index].offset;
     }
 
-    std::pair<int, int> visibleRows(float top, float bottom, int active) const {
+    std::pair<int, int> visibleRows(float top, float bottom) const {
         const auto rowAfter = [&](float y) {
-            const auto it = std::upper_bound(m_rows.begin(), m_rows.end(), y, [&](float value, const Row& row) {
-                return value < offset(static_cast<int>(&row - m_rows.data()), active);
+            const auto it = std::upper_bound(m_rows.begin(), m_rows.end(), y, [](float value, const Row& row) {
+                return value < row.offset;
             });
             return static_cast<int>(it - m_rows.begin());
         };
         return {std::max(0, rowAfter(top) - 1), rowAfter(bottom)};
     }
 
-    float textWidth() const { return m_width; }
-
-private:
-    ImVec2 measure(ImFont* font, const std::string& text) const {
-        auto size = font->CalcTextSizeA(font->FontSize * m_fontScale, FLT_MAX, m_width,
-                                        text.data(), text.data() + text.size());
-        size.x = std::ceil(size.x);
-        return size;
+    void drawCentered(ImDrawList* draw, int index, ImFont* font,
+                      float centerX, float y, ImU32 color) const {
+        const Row& row = m_rows[index];
+        const char* text = m_lyrics->lines[index].text.data();
+        const float size = font->FontSize;
+        for (size_t i = row.firstSpan; i < row.endSpan; ++i) {
+            const Span& span = m_spans[i];
+            draw->AddText(font, size, ImVec2(std::round(centerX - span.width * 0.5f), std::round(y)),
+                          color, text + span.first, text + span.last);
+            y += size * kLineSpacing;
+        }
     }
 
+private:
+    struct Span {
+        size_t first;
+        size_t last;
+        float width;
+    };
+    static constexpr float kLineSpacing = 1.14f;
+
+    ImVec2 wrap(ImFont* font, const std::string& text) {
+        const float size = font->FontSize;
+        const char* begin = text.data();
+        const char* end = begin + text.size();
+        ImVec2 measured(0.0f, size);
+        bool hasSpan = false;
+        while (begin < end) {
+            const char* next = font->CalcWordWrapPositionA(1.0f, begin, end, m_width);
+            // At very narrow widths ImGui may return a position inside a UTF-8 character.
+            while (next < end && (static_cast<unsigned char>(*next) & 0xC0) == 0x80) ++next;
+            const char* last = next;
+            while (last > begin && (last[-1] == ' ' || last[-1] == '\t')) --last;
+            const float width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, begin, last).x;
+            m_spans.push_back({static_cast<size_t>(begin - text.data()),
+                               static_cast<size_t>(last - text.data()), width});
+            measured.x = std::max(measured.x, width);
+            if (hasSpan) measured.y += size * kLineSpacing;
+            hasSpan = true;
+            begin = next;
+            while (begin < end && (*begin == ' ' || *begin == '\t')) ++begin;
+        }
+        return measured;
+    }
+
+    std::vector<Span> m_spans;
     std::shared_ptr<const LyricsResult> m_lyrics;
     std::vector<Row> m_rows;
     ImFont* m_normal = nullptr;
-    ImFont* m_active = nullptr;
     ImFont* m_heading = nullptr;
     float m_width = 0;
-    float m_fontScale = 0;
     float m_totalHeight = 0;
     int m_tier = -1;
 };

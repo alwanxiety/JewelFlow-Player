@@ -5,6 +5,7 @@
 
 #include "CoverFetcher.hpp"
 #include "Metadata.hpp"
+#include "LyricsFetcher.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -438,8 +439,20 @@ bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cach
         fileUpdated = static_cast<bool>(out);
         return fileUpdated;
     };
+    const auto findGeniusCover = [&] {
+        const auto json = LyricsFetcher::fetchGeniusSearchJson(query);
+        const auto title = cleanTrackQuery(extractJsonString(json, "title"));
+        const auto fold = [](const std::string& text) {
+            return MetadataParser::toLowerWide(MetadataParser::utf8ToWide(text));
+        };
+        if (title.empty() || fold(title) != fold(cleanTitle)) return false;
+        artworkUrl = extractJsonString(json, "song_art_image_url");
+        return artworkUrl.starts_with("https://images.genius.com/") && cacheImage();
+    };
+    if (req.forceRefresh && findGeniusCover()) return true;
     return (searchItunes(query, artworkUrl) && cacheImage()) ||
-           (searchDeezer(query, artworkUrl) && cacheImage());
+           (searchDeezer(query, artworkUrl) && cacheImage()) ||
+           (!req.forceRefresh && findGeniusCover());
 }
 
 bool CoverFetcher::searchItunes(const std::string& query, std::string& outArtworkUrl) {

@@ -1,0 +1,1 @@
+{"schema":1,"engine":"flowseal-1.10.2","profiles":["timestamp-fakedsplit","badseq-multisplit","sequence-overlap"]}
