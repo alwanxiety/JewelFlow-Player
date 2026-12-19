@@ -485,19 +485,35 @@ uniform float uShadowOpacity;
 
 void main() {
     vec2 p = vUV * 2.0 - 1.0;
-    float uLift = vStyle.w;
+    float uLift = clamp(vStyle.w, 0.0, 1.5);
 
-    // Both falloffs reach zero inside the quad, even when the box lifts.
-    vec2 boxDist = abs(p) * vec2(1.38, 6.25);
-    float contact = 1.0 - smoothstep(0.32, 1.10 + uLift * 0.13, max(boxDist.x, boxDist.y));
-    contact = contact * contact * (0.60 * (1.0 - uLift * 0.55));
+    // Квад сдвинут вперёд: база бокса лежит на p.y = -0.18, а положительный
+    // p.y уходит по полу к камере. Держим пятно узким у кромки, без «лужи».
+    float spread = 1.0 + uLift * 0.08;
+    float x = p.x / spread;
+    // Передняя грань бокса лежит на локальной z ≈ +0.039; при центре квада
+    // z=0.42 и полуразмере 0.78 это соответствует p.y = -0.49.
+    float base = p.y + 0.49;
 
-    // Evaluate the penumbra in squared distance to avoid a square root or a blur pass.
-    vec2 ellipse = p * vec2(1.06, 1.50);
+    // Плавный ноль до границ квада: невидимые края не рисуем.
+    float windowX = 1.0 - smoothstep(0.62, 0.94, abs(p.x));
+    float windowY = 1.0 - smoothstep(0.78, 1.0, abs(p.y));
+    float window = windowX * windowY;
+
+    // Контактная полоса у нижней кромки.
+    float across = max(1.0 - x * x, 0.0);
+    across = across * across;
+    float frontFall = 1.0 - smoothstep(0.02, 0.30 + uLift * 0.10, base);
+    float backFall = 1.0 - smoothstep(0.02, 0.22, -base);
+    float band = mix(backFall, frontFall, smoothstep(-0.02, 0.02, base));
+    float contact = across * band * (0.58 - uLift * 0.20);
+
+    // Короткая рассеянная полутень впереди; при подъёме чуть шире и мягче.
+    vec2 ellipse = vec2(x * 0.86, (base - 0.12) / (0.56 + uLift * 0.10));
     float soft = max(1.0 - dot(ellipse, ellipse), 0.0);
-    soft = soft * soft * (0.34 * (1.0 - uLift * 0.25));
+    soft = soft * soft * (0.26 - uLift * 0.06);
 
-    float alpha = min(contact + soft, 0.72);
+    float alpha = min((contact + soft) * window, 0.62);
     if (alpha <= 0.0) discard;
     FragColor = vec4(vStyle.rgb, alpha * uShadowOpacity);
 }
@@ -938,9 +954,9 @@ void Renderer::buildGeometry() {
 
     std::vector<Vertex> sVerts = {
         { {-1.0f, 0.0f, -1.0f}, {0,1,0}, {0,0} },
-        { { 1.0f, 0.0f, -1.0f}, {0,1,0}, {1,0} },
+        { {-1.0f, 0.0f,  1.0f}, {0,1,0}, {0,1} },
         { { 1.0f, 0.0f,  1.0f}, {0,1,0}, {1,1} },
-        { {-1.0f, 0.0f,  1.0f}, {0,1,0}, {0,1} }
+        { { 1.0f, 0.0f, -1.0f}, {0,1,0}, {1,0} }
     };
     glGenVertexArrays(1, &m_shadowVAO);
     glGenBuffers(1, &m_shadowVBO);
@@ -1354,9 +1370,9 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         const glm::vec4 left = clip[3] + clip[0];
         const glm::vec4 right = clip[3] - clip[0];
         const auto shelfSupport = [](const glm::vec4& plane) {
-            // Bounds include the rotated case, its reflection and the full shadow quad.
+            // Bounds include the rotated case, its reflection and the forward shadow quad.
             constexpr glm::vec3 min(-0.45f, -1.25f, -1.40f);
-            constexpr glm::vec3 max(1.45f, 0.93f, 0.49f);
+            constexpr glm::vec3 max(1.45f, 0.93f, 1.30f);
             return plane.w + std::max(plane.x * min.x, plane.x * max.x) +
                    std::max(plane.y * min.y, plane.y * max.y) +
                    std::max(plane.z * min.z, plane.z * max.z);
@@ -1385,7 +1401,20 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             m_visibleCases.push_back({realIdx, xPos, curY, highlight, baseM, covers.textureFor(playlist[realIdx])});
         }
 
-    // 1. БАТЧ: Двухслойные мягкие тени под видимыми кейсами на полке
+    glUseProgram(m_caseShader);
+    glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+    glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+    glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
+    glUniform1i(m_caseLocTex, 0);
+    glActiveTexture(GL_TEXTURE0);
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+
+    // 1. БАТЧ: Мягкие тени на видимом полу перед рядом и в промежутках.
+    // Рисуем до боксов и отражений, чтобы отражения оставались поверх тени.
     if (!m_visibleCases.empty() || removal.track >= 0) {
         RenderProfiler::Scope timing(profiler, RenderStage::Shadows);
         glEnable(GL_BLEND);
@@ -1408,19 +1437,44 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             if (profiler) profiler->draw(2, count);
             count = 0;
         };
+        // Правило: не отправляем в GPU то, что целиком вне кадра.
+        const auto shadowVisible = [&](const glm::mat4& model) {
+            static constexpr glm::vec4 corners[4] = {
+                {-1.0f, 0.0f, -1.0f, 1.0f}, {1.0f, 0.0f, -1.0f, 1.0f},
+                {1.0f, 0.0f, 1.0f, 1.0f}, {-1.0f, 0.0f, 1.0f, 1.0f}
+            };
+            float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+            const glm::mat4 mvp = m_proj * m_view * model;
+            int behind = 0;
+            for (const auto& corner : corners) {
+                const glm::vec4 clip = mvp * corner;
+                if (clip.w <= 0.0f) {
+                    ++behind;
+                    continue;
+                }
+                const glm::vec2 ndc(clip.x / clip.w, clip.y / clip.w);
+                minX = (std::min)(minX, ndc.x); maxX = (std::max)(maxX, ndc.x);
+                minY = (std::min)(minY, ndc.y); maxY = (std::max)(maxY, ndc.y);
+            }
+            if (behind == 4) return false;      // квад целиком за камерой
+            if (behind > 0) return true;        // пересекает near-плоскость — консервативно рисуем
+            return !(maxX < -1.0f || minX > 1.0f || maxY < -1.0f || minY > 1.0f);
+        };
+
         for (const auto& item : m_visibleCases) {
             int realIdx = item.trackIdx;
             if (realIdx == detachedTrack) continue;
             float hW = (realIdx < static_cast<int>(hoverWeights.size())) ? hoverWeights[realIdx] : 0.0f;
 
-            bool isGlow = (realIdx == activePlayingIndex || realIdx == rouletteHighlightIndex);
-            glm::vec3 shadowCol = isGlow
-                ? (playlist[realIdx].accentColor * 0.42f)
-                : glm::vec3(0.008f, 0.010f, 0.016f);
+            // Тень всегда нейтральная: цветной акцент под играющим/подсвеченным
+            // боксом выбивался из тёмного пола и читался как цветное пятно.
+            const glm::vec3 shadowCol(0.008f, 0.010f, 0.016f);
 
-            glm::mat4 sm = glm::translate(glm::mat4(1.0f), glm::vec3(item.xPos + 0.50f, -0.68f, -0.46f + shelfPushBackZ));
+            glm::mat4 sm = glm::translate(glm::mat4(1.0f), glm::vec3(item.xPos, -0.688f, shelfPushBackZ));
             sm = glm::rotate(sm, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-            sm = glm::scale(sm, glm::vec3(0.95f, 1.0f, 0.36f));
+            sm = glm::translate(sm, glm::vec3(0.74f, 0.0f, 0.42f));
+            sm = glm::scale(sm, glm::vec3(0.95f, 1.0f, 0.78f));
+            if (!shadowVisible(sm)) continue;
             models[count] = sm;
             styles[count] = glm::vec4(shadowCol, hW + inspectProgress * 0.5f);
             if (++count == kShadowBatchSize) flushShadows();
@@ -1428,34 +1482,30 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         flushShadows();
         if (removal.track >= 0 && removal.opacity > 0.0f) {
             glm::mat4 shadow = glm::translate(glm::mat4(1.0f),
-                glm::vec3(removal.anchorX + 0.50f, -0.68f, -0.46f) + removal.distance * kRemovalAxis);
-            shadow = glm::rotate(shadow, glm::radians(45.0f), glm::vec3(0, 1, 0));
-            shadow = glm::scale(shadow, glm::vec3(0.95f, 1.0f, 0.36f));
-            const glm::vec3 color = removal.track == activePlayingIndex
-                ? playlist[removal.track].accentColor * 0.42f : glm::vec3(0.008f, 0.010f, 0.016f);
-            const glm::vec4 style(color, removal.highlight / 0.45f);
-            glUniform1f(m_shLocOpacity, removal.opacity);
-            glUniformMatrix4fv(m_shLocModel, 1, GL_FALSE, glm::value_ptr(shadow));
-            glUniform4fv(m_shLocStyle, 1, glm::value_ptr(style));
-            glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 1);
-            if (profiler) profiler->draw(2);
-            glUniform1f(m_shLocOpacity, 1.0f);
+                glm::vec3(removal.anchorX, -0.688f, 0.0f) + removal.distance * kRemovalAxis);
+            shadow = glm::rotate(shadow, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+            shadow = glm::translate(shadow, glm::vec3(0.74f, 0.0f, 0.42f));
+            shadow = glm::scale(shadow, glm::vec3(0.95f, 1.0f, 0.78f));
+            if (shadowVisible(shadow)) {
+                const glm::vec4 style(glm::vec3(0.008f, 0.010f, 0.016f), removal.highlight / 0.45f);
+                glUniform1f(m_shLocOpacity, removal.opacity);
+                glUniformMatrix4fv(m_shLocModel, 1, GL_FALSE, glm::value_ptr(shadow));
+                glUniform4fv(m_shLocStyle, 1, glm::value_ptr(style));
+                glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 1);
+                if (profiler) profiler->draw(2);
+                glUniform1f(m_shLocOpacity, 1.0f);
+            }
         }
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
+
+        glUseProgram(m_caseShader);
+        glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+        glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+        glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
+        glUniform1i(m_caseLocTex, 0);
+        glActiveTexture(GL_TEXTURE0);
     }
-
-    glUseProgram(m_caseShader);
-    glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-    glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-    glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
-    glUniform1i(m_caseLocTex, 0);
-    glActiveTexture(GL_TEXTURE0);
-
-    glEnable(GL_DEPTH_TEST);
-    glDepthMask(GL_TRUE);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
 
     // Keep shelf order across batch boundaries, including the two alpha passes.
     if (!m_visibleCases.empty()) {
@@ -1622,17 +1672,28 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
                                    -kBoxW * 0.5f * kCos45);
         const glm::vec3 start = glm::project(baseCenter, m_view, m_proj, viewport);
         const float targetDepth = glm::project(glm::vec3(0, 0, 0.85f), m_view, m_proj, viewport).z;
-        const glm::vec3 landing(dockCoverCenter.x, m_height - dockCoverCenter.y, targetDepth);
+        // Обложка летит к центру дока и растворяется там, а не приземляется в слот миниатюры.
+        const glm::vec3 landing(m_width * 0.5f, m_height - dockCoverCenter.y, targetDepth);
+        // Мягкая дуга вверх в начале, затем плавное погружение к центру дока.
+        const float t = glm::clamp(discFlightProgress, 0.0f, 1.0f);
+        const float arc = 4.0f * t * (1.0f - t);
         glm::vec3 screen = glm::mix(start, landing, ease);
-        screen.y += 14.0f * 4.0f * ease * (1.0f - ease);
+        screen.y -= 20.0f * arc;
         const glm::vec3 center = glm::unProject(screen, m_view, m_proj, viewport);
         const glm::vec3 coverTop = glm::unProject(landing + glm::vec3(0, dockCoverSize, 0), m_view, m_proj, viewport);
         const glm::vec3 coverBottom = glm::unProject(landing, m_view, m_proj, viewport);
+        const float dockScale = glm::length(coverTop - coverBottom) / kBoxH;
+
+        // Лёгкий «вдох» при отрыве от полки, затем уменьшение почти до точки, где бокс и растворяется.
+        const float shrinkT = glm::smoothstep(0.10f, 0.88f, ease);
+        const float breathe = 1.0f + 0.035f * std::sin(3.14159265f * t);
+        const float curScale = glm::mix(1.0f, dockScale * 0.55f, shrinkT) * breathe;
         const float curYaw = glm::mix(45.0f, 0.0f, ease);
-        const float curScale = glm::mix(1.0f, glm::length(coverTop - coverBottom) / kBoxH, ease);
-        const float alpha = 1.0f - glm::smoothstep(0.82f, 1.0f, ease);
+        const float bank = -5.0f * std::sin(3.14159265f * t) * (1.0f - 0.35f * ease);
+        const float alpha = 1.0f - glm::smoothstep(0.44f, 0.90f, ease);
 
         glm::mat4 flyM = glm::translate(glm::mat4(1.0f), center);
+        flyM = glm::rotate(flyM, glm::radians(bank), glm::vec3(0.0f, 0.0f, 1.0f));
         flyM = glm::rotate(flyM, glm::radians(curYaw), glm::vec3(0.0f, 1.0f, 0.0f));
         flyM = glm::scale(flyM, glm::vec3(curScale));
         flyM = glm::translate(flyM, glm::vec3(-kBoxW * 0.5f, 0.0f, 0.0f));
@@ -1672,15 +1733,15 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         glUseProgram(m_shadowShader);
-        glUniform1f(m_shLocOpacity, 1.0f);
+        glUniform1f(m_shLocOpacity, ease);
         glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
         glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(m_view));
         glBindVertexArray(m_shadowVAO);
-        glm::vec3 shadowCol = playlist[inspectTrackIdx].accentColor * 0.32f * ease;
-        const glm::vec4 shadowStyle(shadowCol, 0.12f * (1.0f - ease));
+        const glm::vec4 shadowStyle(glm::vec3(0.008f, 0.010f, 0.016f), 0.10f * (1.0f - ease));
         glUniform4fv(m_shLocStyle, 1, glm::value_ptr(shadowStyle));
-        glm::mat4 inspShadowM = glm::translate(glm::mat4(1.0f), glm::vec3(curCenter.x, -0.68f, curCenter.z - 0.06f));
-        inspShadowM = glm::scale(inspShadowM, glm::vec3(1.18f * curScale, 1.0f, 0.35f * curScale));
+        // Компактная контактная тень: без большого овала-«лужи» под вынесенным боксом.
+        glm::mat4 inspShadowM = glm::translate(glm::mat4(1.0f), glm::vec3(curCenter.x, -0.688f, curCenter.z + 0.37f * curScale));
+        inspShadowM = glm::scale(inspShadowM, glm::vec3(0.78f * curScale, 1.0f, 0.68f * curScale));
         glUniformMatrix4fv(m_shLocModel, 1, GL_FALSE, glm::value_ptr(inspShadowM));
         glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
         if (profiler) profiler->draw(2);

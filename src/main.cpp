@@ -349,6 +349,7 @@ static std::string AppGetClipboardUtf8Clean() {
 
 static ImFont* g_fontMain = nullptr;
 static ImFont* g_fontMainBold = nullptr;
+static ImFont* g_fontSettingsBold = nullptr;
 static ImFont* g_fontLibraryToggle = nullptr;
 static ImFont* g_fontLibraryToggleBold = nullptr;
 static ImFont* g_fontUiSmallBold = nullptr;
@@ -1809,6 +1810,8 @@ static void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU
     drawList->AddTriangleFilled(a, b, c, color);
 }
 
+static ImVec4 CalmGlassSurface(float light, float opacity, bool modal);
+
 static void showItemTooltip(const char* text) {
     static ImGuiID hoveredItem = 0;
     static int lastHoverFrame = -2;
@@ -1833,7 +1836,7 @@ static void showItemTooltip(const char* text) {
         (static_cast<float>(now - hoverStart) - delay) / fadeDuration, 0.0f, 1.0f));
     if (opacity <= 0.0f) return;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * opacity);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, g_lightTheme ? ImVec4(0.96f, 0.96f, 0.96f, 0.97f) : ImVec4(0.08f, 0.09f, 0.12f, 0.97f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, CalmGlassSurface(g_lightTheme ? 1.0f : 0.0f, 1.0f, true));
     ImGui::PushStyleColor(ImGuiCol_Text, g_lightTheme ? ImVec4(0.14f, 0.16f, 0.20f, 1) : ImVec4(0.95f, 0.96f, 0.98f, 1));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f, 6.0f));
     ImGui::SetTooltip("%s", text);
@@ -2347,7 +2350,50 @@ static int findTrackByYmId(const std::string& ymId) {
 }
 
 
-static const ImVec4 kLightSearchSurface(0.12f, 0.15f, 0.20f, 0.08f);
+// Единый спокойный материал для всех панелей: лёгкое полупрозрачное стекло,
+// без тяжёлых теней и многослойных обводок.
+static ImVec4 CalmGlassSurface(float light, float opacity = 1.0f, bool modal = false) {
+    ImVec4 c = ImLerp(ImVec4(0.055f, 0.063f, 0.094f, modal ? 0.74f : 0.38f),
+                      ImVec4(0.961f, 0.965f, 0.973f, modal ? 0.70f : 0.40f), light);
+    c.w *= opacity;
+    return c;
+}
+
+static ImVec4 CalmGlassBorder(float light, float opacity = 1.0f) {
+    ImVec4 c = ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.08f),
+                      ImVec4(0.10f, 0.12f, 0.16f, 0.08f), light);
+    c.w *= opacity;
+    return c;
+}
+
+static ImVec4 GlassOverlaySurface(float light, const glm::vec3& accent) {
+    const ImVec4 dark(accent.r * 0.05f + 0.06f, accent.g * 0.05f + 0.07f, accent.b * 0.05f + 0.09f, 0.80f);
+    const ImVec4 bright(accent.r * 0.05f + 0.82f, accent.g * 0.05f + 0.83f, accent.b * 0.05f + 0.85f, 0.80f);
+    return ImLerp(dark, bright, light);
+}
+
+static ImVec4 SettingsGlassSurface(float light, const glm::vec3& accent) {
+    constexpr float kAccentTint = 0.015f;
+    const ImVec4 dark(0.082f + accent.r * kAccentTint, 0.082f + accent.g * kAccentTint,
+                      0.082f + accent.b * kAccentTint, 0.95f);
+    const ImVec4 bright(0.865f + accent.r * kAccentTint, 0.865f + accent.g * kAccentTint,
+                        0.865f + accent.b * kAccentTint, 0.90f);
+    return ImLerp(dark, bright, light);
+}
+
+static ImVec4 MatteSurface(float light, float opacity = 1.0f) {
+    ImVec4 c = ImLerp(ImVec4(0.064f, 0.073f, 0.094f, 1.0f),
+                      ImVec4(0.935f, 0.942f, 0.952f, 1.0f), light);
+    c.w *= opacity;
+    return c;
+}
+
+static ImVec4 CalmGlassField(float light, float opacity = 1.0f) {
+    ImVec4 c = ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.055f),
+                      ImVec4(0.12f, 0.15f, 0.20f, 0.045f), light);
+    c.w *= opacity;
+    return c;
+}
 
 static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenticated, const std::string& userName, float alpha, float lightSurface) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
@@ -2365,14 +2411,8 @@ static bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenti
     ImDrawList* dl = window->DrawList;
     ImVec2 c((bb.Min.x + bb.Max.x) * 0.5f, (bb.Min.y + bb.Max.y) * 0.5f);
 
-    float bgAlpha = held ? 0.32f : (hovered ? 0.22f : 0.12f);
-    ImVec4 lightBg = kLightSearchSurface;
-    lightBg.w = (lightBg.w + (held ? 0.12f : hovered ? 0.06f : 0.0f)) * alpha;
-    const ImVec4 bgCol = ImLerp(ImVec4(1, 1, 1, bgAlpha * alpha), lightBg, lightSurface);
-    ImVec4 borderCol = hovered ? ImVec4(1.0f, 1.0f, 1.0f, 0.32f * alpha)
-                               : ImVec4(1.0f, 1.0f, 1.0f, 0.14f * alpha);
-
-    borderCol.w *= 1.0f - lightSurface;
+    const ImVec4 bgCol = CalmGlassField(lightSurface, alpha * (held ? 2.0f : (hovered ? 1.5f : 1.0f)));
+    const ImVec4 borderCol = CalmGlassBorder(lightSurface, alpha * (hovered || held ? 1.6f : 1.0f));
     float rounding = size.y * 0.44f;
     dl->AddRectFilled(bb.Min, bb.Max, ImColor(bgCol), rounding);
     dl->AddRect(bb.Min, bb.Max, ImColor(borderCol), rounding, 0, 1.0f);
@@ -2439,58 +2479,19 @@ static void DrawPanelDepth(ImVec2 min, ImVec2 max, float rounding, float light, 
     if (opacity <= 0.01f || max.x - min.x < 12.0f || max.y - min.y < 12.0f) return;
 
     const ImDrawFlags corners = joinedAtTop ? ImDrawFlags_RoundCornersBottom : ImDrawFlags_RoundCornersAll;
-    ImDrawList* background = ImGui::GetBackgroundDrawList();
-    if (joinedAtTop) {
-        background->PushClipRect(ImVec2(min.x - 12.0f, min.y + 1.0f),
-                                 ImVec2(max.x + 12.0f, max.y + 16.0f), true);
-    }
-    // Adjacent soft strokes keep the panel interior transparent and batch with other UI geometry.
-    for (int band = 0; band < 4; ++band) {
-        const float spread = 1.8f + 2.2f * band;
-        const float falloff = 1.0f - 0.23f * band;
-        const float alpha = ImLerp(0.135f, 0.10f, light) * falloff * falloff * opacity;
-        background->AddRect(ImVec2(min.x - spread, min.y - spread * 0.5f),
-                            ImVec2(max.x + spread, max.y + spread * 1.5f),
-                            ImColor(0.018f, 0.023f, 0.037f, alpha),
-                            rounding + spread, corners, 2.6f);
-    }
-    if (joinedAtTop) background->PopClipRect();
-
     ImDrawList* panel = ImGui::GetWindowDrawList();
-    panel->PushClipRect(ImVec2(min.x, min.y + (joinedAtTop ? 4.0f : 0.0f)), max, false);
-    panel->AddRect(ImVec2(min.x + 2.0f, min.y + 1.0f),
-                   ImVec2(max.x - 2.0f, max.y - 3.0f),
-                   ImColor(1.0f, 1.0f, 1.0f, ImLerp(0.045f, 0.135f, light) * opacity),
-                   rounding - 2.0f, corners);
-    for (int band = 0; band < 3; ++band) {
-        const float inset = 1.6f + 1.25f * band;
-        const float alpha = ImLerp(0.075f, 0.065f, light) * (1.0f - 0.28f * band) * opacity;
-        panel->AddRect(ImVec2(min.x + inset, min.y + inset + 1.6f),
-                       ImVec2(max.x - inset, max.y - inset),
-                       ImColor(0.024f, 0.03f, 0.048f, alpha),
-                       rounding - inset, corners, 1.5f);
-    }
+    // Одна едва заметная рамка; никаких теней, градиентов и внутренних полос.
+    panel->PushClipRect(ImVec2(min.x, min.y + (joinedAtTop ? 1.0f : 0.0f)), max, false);
+    panel->AddRect(ImVec2(min.x + 0.5f, min.y + 0.5f),
+                   ImVec2(max.x - 0.5f, max.y - 0.5f),
+                   ImColor(CalmGlassBorder(light, opacity)),
+                   rounding, corners, 1.0f);
     panel->PopClipRect();
 }
 
-static void DrawMatteFinish(ImDrawList& draw, ImVec2 min, ImVec2 max, float rounding, float light,
-                            float opacity, ImDrawFlags corners = ImDrawFlags_RoundCornersAll,
-                            bool fadeIn = false) {
-    const float height = max.y - min.y;
-    if (height < 1.0f || opacity <= 0.01f) return;
-
-    const ImVec4 top = ImLerp(ImVec4(0.32f, 0.35f, 0.42f, 0.13f), ImVec4(1.0f, 0.99f, 0.97f, 0.20f), light);
-    const ImVec4 bottom = ImLerp(ImVec4(0.026f, 0.032f, 0.048f, 0.15f), ImVec4(0.39f, 0.43f, 0.50f, 0.085f), light);
-    const int first = draw.VtxBuffer.Size;
-    draw.AddRectFilled(min, max, IM_COL32_WHITE, rounding, corners);
-    for (int i = first; i < draw.VtxBuffer.Size; ++i) {
-        ImDrawVert& vertex = draw.VtxBuffer[i];
-        const float t = std::clamp((vertex.pos.y - min.y) / height, 0.0f, 1.0f);
-        ImVec4 color = ImLerp(top, bottom, t);
-        const float coverage = static_cast<float>(vertex.col >> IM_COL32_A_SHIFT) / 255.0f;
-        color.w *= coverage * opacity * (fadeIn ? t : 1.0f);
-        vertex.col = ImGui::ColorConvertFloat4ToU32(color);
-    }
+static void DrawMatteFinish(ImDrawList&, ImVec2, ImVec2, float, float, float,
+                            ImDrawFlags = ImDrawFlags_RoundCornersAll, bool = false) {
+    // Плоское полупрозрачное стекло: без градиентов и внутренних теней.
 }
 
 static void DrawWindowMaterial(float light, float opacity = 1.0f) {
@@ -2536,11 +2537,10 @@ static bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, f
     const float targetAnim = static_cast<float>(source);
     s_toggleAnim = Animation::follow(s_toggleAnim, targetAnim, g_controlAnimation.toggleWeight);
 
-    const float rounding = itemH * 0.5f;
+    const float rounding = 12.0f;
     const ImVec2 pMax(p.x + totalW, p.y + itemH);
-    const ImVec4 border = ImLerp(ImVec4(1, 1, 1, 0.14f),
-                                 ImVec4(0, 0, 0, 0.16f), lightSurface);
-    dl->AddRectFilled(p, pMax, ImColor(ImLerp(ToggleTrackColor(0.0f), kLightSearchSurface, lightSurface)), rounding);
+    const ImVec4 border = CalmGlassBorder(lightSurface);
+    dl->AddRectFilled(p, pMax, ImColor(CalmGlassField(lightSurface)), rounding);
     const float thumbX = p.x + s_toggleAnim * segmentWidth;
     const ImVec4 thumbColor = ImLerp(ImLerp(ToggleTrackColor(0.0f), accent, 0.32f),
                                      ImVec4(accent.x, accent.y, accent.z, 0.24f), lightSurface);
@@ -2595,10 +2595,10 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
     }
     ImGui::SetNextWindowSizeConstraints(ImVec2(246.0f, 0.0f), ImVec2(246.0f, FLT_MAX));
 
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.065f, 0.095f, 0.94f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(0.0f, 1.0f, true));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(accentColor.r, accentColor.g, accentColor.b, 0.35f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.96f, 0.99f, 1.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 5.0f));
 
@@ -2695,12 +2695,13 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
 // в текстуру, несколько раз уменьшаем и возвращаем обратно с GL_LINEAR.
 // Такой подход не требует отдельного шейдера и хорошо смотрится на тёмной теме.
 struct ScreenBlur {
-    GLuint smallFBO[3] = {0, 0, 0};
-    GLuint smallTex[3] = {0, 0, 0};
+    static constexpr int kLevels = 4;
+    GLuint smallFBO[kLevels] = {};
+    GLuint smallTex[kLevels] = {};
     int w = 0;
     int h = 0;
-    int sw[3] = {0, 0, 0};
-    int sh[3] = {0, 0, 0};
+    int sw[kLevels] = {};
+    int sh[kLevels] = {};
     bool reusable = false;
     int activeTrack = -1;
     bool playing = false;
@@ -2710,16 +2711,18 @@ struct ScreenBlur {
     uint64_t badgeRevision = 0;
 
     size_t bytes() const {
-        return 4 * (static_cast<size_t>(sw[0]) * sh[0] + static_cast<size_t>(sw[1]) * sh[1] +
-                    static_cast<size_t>(sw[2]) * sh[2]);
+        size_t total = 0;
+        for (int i = 0; i < kLevels; ++i)
+            total += static_cast<size_t>(sw[i]) * sh[i];
+        return 4 * total;
     }
 
     void destroy() {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kLevels; ++i) {
             if (smallFBO[i]) glDeleteFramebuffers(1, &smallFBO[i]);
             if (smallTex[i]) glDeleteTextures(1, &smallTex[i]);
         }
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kLevels; ++i) {
             smallFBO[i] = 0;
             smallTex[i] = 0;
             sw[i] = 0;
@@ -2753,8 +2756,8 @@ struct ScreenBlur {
         destroy();
         w = width;
         h = height;
-        const int divisors[3] = {4, 8, 16};
-        for (int i = 0; i < 3; ++i) {
+        const int divisors[kLevels] = {4, 8, 16, 32};
+        for (int i = 0; i < kLevels; ++i) {
             sw[i] = (std::max)(1, w / divisors[i]);
             sh[i] = (std::max)(1, h / divisors[i]);
             if (!makeTarget(&smallTex[i], &smallFBO[i], sw[i], sh[i])) {
@@ -2782,12 +2785,12 @@ struct ScreenBlur {
         disableBlitClipping();
         // The default back buffer has zero samples. Downsample it directly.
         blit(0, w, h, smallFBO[0], sw[0], sh[0]);
-        blit(smallFBO[0], sw[0], sh[0], smallFBO[1], sw[1], sh[1]);
-        blit(smallFBO[1], sw[1], sh[1], smallFBO[2], sw[2], sh[2]);
+        for (int i = 1; i < kLevels; ++i)
+            blit(smallFBO[i - 1], sw[i - 1], sh[i - 1], smallFBO[i], sw[i], sh[i]);
 
-        // Вверх: 1/16 -> 1/8 -> 1/4. Последний уровень можно использовать повторно.
-        blit(smallFBO[2], sw[2], sh[2], smallFBO[1], sw[1], sh[1]);
-        blit(smallFBO[1], sw[1], sh[1], smallFBO[0], sw[0], sh[0]);
+        // Вверх по пирамиде: результат остаётся в smallTex[0].
+        for (int i = kLevels - 2; i >= 0; --i)
+            blit(smallFBO[i + 1], sw[i + 1], sh[i + 1], smallFBO[i], sw[i], sh[i]);
     }
 
     void present() {
@@ -2799,6 +2802,32 @@ struct ScreenBlur {
 };
 
 static ScreenBlur g_screenBlur;
+
+static void DrawFrostedBackdropSurface(ImDrawList& draw, const ImVec2& pMin, const ImVec2& pMax,
+                                       float rounding, ImDrawFlags flags, const ImVec4& surface,
+                                       float imageAlpha, int fbWidth, int fbHeight) {
+    const ImVec2 viewport = ImGui::GetIO().DisplaySize;
+    if (viewport.x > 0.0f && viewport.y > 0.0f && imageAlpha > 0.001f && g_screenBlur.ensure(fbWidth, fbHeight)) {
+        const ImVec2 uvMin(pMin.x / viewport.x, 1.0f - pMin.y / viewport.y);
+        const ImVec2 uvMax(pMax.x / viewport.x, 1.0f - pMax.y / viewport.y);
+        draw.AddCallback([](const ImDrawList*, const ImDrawCmd*) {
+            g_screenBlur.capture();
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }, nullptr);
+        draw.AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+        draw.AddImageRounded((ImTextureID)(intptr_t)g_screenBlur.smallTex[0], pMin, pMax, uvMin, uvMax,
+                             ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, imageAlpha)), rounding, flags);
+    }
+    draw.AddRectFilled(pMin, pMax, ImGui::GetColorU32(surface), rounding, flags);
+}
+
+// Матовое стекло для выпадающих панелей: размываем уже нарисованный фон и кладём сверху тонировку.
+static void DrawFrostedBackdrop(ImDrawList& draw, const ImVec2& pMin, const ImVec2& pMax,
+                                float rounding, ImDrawFlags flags, float light, const glm::vec3& accent,
+                                int fbWidth, int fbHeight) {
+    DrawFrostedBackdropSurface(draw, pMin, pMax, rounding, flags, GlassOverlaySurface(light, accent),
+                               1.0f, fbWidth, fbHeight);
+}
 
 static constexpr float kContextRowPadX = 8.0f;
 static constexpr float kContextRowPadY = 4.0f;
@@ -2966,6 +2995,7 @@ int main() {
         // Базовые шрифты (оконный режим ~800p)
         g_fontMain = addFont(sbPath, 16.0f, glyphRanges.Data);
         g_fontMainBold = addFont(bPath, 16.0f, glyphRanges.Data);
+        g_fontSettingsBold = addFont(bPath, 19.0f, glyphRanges.Data);
         g_fontTitleBold = addFont(bPath, 23.0f, glyphRanges.Data);
         g_fontArtistMedium = addFont(sbPath, 17.0f, glyphRanges.Data);
         g_fontLyricsRegular = addFont(sbPath, 24.0f, glyphRanges.Data);
@@ -3017,10 +3047,10 @@ int main() {
     }
 
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 22.0f;
+    style.WindowRounding = 20.0f;
     style.FrameRounding = 12.0f;
-    style.GrabRounding = 8.0f;
-    style.PopupRounding = 16.0f;
+    style.GrabRounding = 9.0f;
+    style.PopupRounding = 18.0f;
     style.PopupBorderSize = 1.0f;
     style.WindowBorderSize = 1.0f;
     style.FrameBorderSize = 0.0f;
@@ -3227,7 +3257,7 @@ int main() {
             Animation::followWeight(24.0f, dt)
         };
         const float targetSettings = g_showSettingsWindow ? 1.0f : 0.0f;
-        const float settingsDuration = g_showSettingsWindow ? 0.20f : 0.16f;
+        const float settingsDuration = g_showSettingsWindow ? 0.28f : 0.21f;
         g_settingsAnimProgress = Animation::advance(g_settingsAnimProgress, targetSettings, dt / settingsDuration);
 
         // Мгновенная обработка команд SMTC и панели задач в активном режиме
@@ -3755,7 +3785,13 @@ int main() {
             ? g_activePlayingTrack
             : 0;
 
-        if (!io.WantTextInput) {
+        static bool settingsAAExpanded = false;
+        if (g_showSettingsWindow && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            if (!settingsAAExpanded)
+                g_showSettingsWindow = false;
+            lastActiveTime = now;
+        }
+        if (!g_showSettingsWindow && g_settingsAnimProgress == 0.0f && !io.WantTextInput) {
             bool ctrl = io.KeyCtrl;
             bool shift = io.KeyShift;
 
@@ -3867,9 +3903,7 @@ int main() {
 
             // Закрыть / сброс: Escape
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                if (g_showSettingsWindow) {
-                    g_showSettingsWindow = false;
-                } else if (g_lyricsInspectMode && g_annotationActiveLine >= 0) {
+                if (g_lyricsInspectMode && g_annotationActiveLine >= 0) {
                     g_annotationActiveLine = -1;
                 } else if (g_lyricsInspectMode) {
                     g_lyricsInspectMode = false;
@@ -4565,7 +4599,7 @@ int main() {
                                          g_annotationCardRectMin.y + (1.0f - appear) * 2.0f);
                     ImGui::SetNextWindowPos(cardPos);
                     ImGui::SetNextWindowSize(ImVec2(cardW, cardH));
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 15.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f);
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
                     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 2.0f));
@@ -4583,10 +4617,10 @@ int main() {
                         const ImVec2 wpos = ImGui::GetWindowPos();
                         const ImVec2 wsize = ImGui::GetWindowSize();
                         adl->AddRectFilled(wpos, ImVec2(wpos.x + wsize.x, wpos.y + wsize.y),
-                                           ImColor(0.048f, 0.058f, 0.082f, 0.96f * cardAlpha), 15.0f);
+                                           ImColor(CalmGlassSurface(0.0f, cardAlpha, true)), 18.0f);
                         adl->AddRect(wpos, ImVec2(wpos.x + wsize.x, wpos.y + wsize.y),
                                      ImColor(cardAcc.x, cardAcc.y, cardAcc.z, 0.34f * cardAlpha),
-                                     15.0f, 0, 1.0f);
+                                     18.0f, 0, 1.0f);
                         if (appear > 0.002f) {
                             const ImVec2 headerOrigin = ImGui::GetCursorScreenPos();
                             if (g_fontUiSmallBold) ImGui::PushFont(g_fontUiSmallBold);
@@ -4711,9 +4745,9 @@ int main() {
             ImGui::SetNextWindowSize(ImVec2(popupW, popupH), ImGuiCond_Always);
 
             const float boxHintLight = surfaceLight(popX + popupW * 0.5f, popY + popupH * 0.5f);
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.94f * alpha), ImVec4(0.97f, 0.97f, 0.97f, 0.94f * alpha), boxHintLight));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(ht.accentColor.r, ht.accentColor.g, ht.accentColor.b, 0.65f * alpha));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(boxHintLight, alpha, true));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(ht.accentColor.r, ht.accentColor.g, ht.accentColor.b, 0.45f * alpha));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
 
             ImGui::Begin("##UnderBoxHoverPopup", nullptr,
                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -4744,8 +4778,8 @@ int main() {
         ImGui::SetNextWindowPos(ImVec2(18.0f, topBarY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
         const float rouletteLight = surfaceLight(18.0f + leftCtrlW * 0.5f, topBarY + topBarH * 0.5f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), rouletteLight));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(rouletteLight));
+        ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(rouletteLight));
         ImGui::Begin("##RouletteControlsPill", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoScrollbar);
@@ -4774,8 +4808,8 @@ int main() {
         ImGui::SetNextWindowPos(ImVec2(setPillX, setPillY), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
         const float gearLight = surfaceLight(setPillX + leftCtrlW * 0.5f, setPillY + topBarH * 0.5f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), gearLight));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(gearLight));
+        ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(gearLight));
         ImGui::Begin("##SettingsControlsPill", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoScrollbar);
@@ -4801,111 +4835,205 @@ int main() {
         ImGui::PopStyleColor(2);
 
 
-        // ------------------ ПЛАВНО ВСПЛЫВАЮЩЕЕ ОКНО НАСТРОЕК ------------------
-        if (g_settingsAnimProgress > 0.005f) {
-            const float setEase = Animation::smoothStep(g_settingsAnimProgress);
-            float setWinW = 380.0f;
-            float startX = 18.0f + leftCtrlW + 10.0f;
-            float curWinX = startX - (1.0f - setEase) * 20.0f;
-            float curWinY = topBarY + topBarH + 8.0f;
+        // ------------------ ОКНО НАСТРОЕК ------------------
+        const auto drawSettingsScreen = [&] {
+            if (!g_showSettingsWindow)
+                settingsAAExpanded = false;
+            if (!g_showSettingsWindow && g_settingsAnimProgress <= 0.0f) return;
+            const ImVec2 viewport = io.DisplaySize;
+            if (viewport.y <= 0.0f || viewport.x <= 0.0f) return;
+            const float progress = g_settingsAnimProgress;
+            const float reveal = Animation::smoothStep(progress);
+            const float surfaceAlpha = glm::smoothstep(0.0f, 0.65f, progress);
+            const ImVec2 origin(setPillX + leftCtrlW * 0.5f, topBarY + topBarH * 0.5f);
+            const ImVec2 start = ImLerp(origin, ImVec2(0, 0), reveal);
+            const ImVec2 end = ImLerp(origin, viewport, reveal);
+            const float rounding = 18.0f * (1.0f - reveal);
+            const float settingsLight = themeEase;
+            const glm::vec3 setAcc = renderer.getAccentAtScreenPos(glm::vec2(viewport.x * 0.5f, viewport.y * 0.5f));
+            const ImVec4 accent(setAcc.r, setAcc.g, setAcc.b, 1.0f);
+            const ImVec4 ink = ImLerp(ImVec4(0.94f, 0.95f, 0.97f, 1), ImVec4(0.12f, 0.14f, 0.18f, 1), settingsLight);
+            const ImVec4 muted = ImLerp(ImVec4(0.65f, 0.69f, 0.75f, 1), ImVec4(0.36f, 0.40f, 0.47f, 1), settingsLight);
 
-            ImGui::SetNextWindowPos(ImVec2(curWinX, curWinY), ImGuiCond_Always);
-            const float maxHeight = std::max(1.0f, io.DisplaySize.y - curWinY - 8.0f);
-            ImGui::SetNextWindowSize(ImVec2(setWinW, 0.0f), ImGuiCond_Always);
-            ImGui::SetNextWindowSizeConstraints(ImVec2(setWinW, 1.0f), ImVec2(setWinW, maxHeight));
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(viewport);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+            ImGui::Begin("##PlayerSettingsScreen", nullptr,
+                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+            ImDrawList* backdrop = ImGui::GetWindowDrawList();
+            // Матовое стекло как у островков: нейтрально-серое, с едва заметным акцентом и плотнее панелей.
+            ImVec4 settingsGlass = SettingsGlassSurface(settingsLight, setAcc);
+            settingsGlass.w *= surfaceAlpha;
+            DrawFrostedBackdropSurface(*backdrop, start, end, rounding, 0, settingsGlass, surfaceAlpha, w, h);
 
-            const float sampleX = curWinX + setWinW * 0.5f;
-            const float sampleY = curWinY + std::min(maxHeight * 0.5f, 150.0f);
-            glm::vec3 setAcc = renderer.getAccentAtScreenPos(glm::vec2(sampleX, sampleY));
-
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 9.0f));
-
-            const float settingsLight = surfaceLight(sampleX, sampleY);
-            const ImVec4 settingsInk = ImLerp(ImVec4(0.85f, 0.88f, 0.95f, setEase), ImVec4(0.13f, 0.16f, 0.22f, setEase), settingsLight);
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.96f * setEase),
-                                  ImVec4(0.96f, 0.97f, 0.98f, 0.88f * setEase),
-                                  settingsLight));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImLerp(ImVec4(1, 1, 1, 0.13f * setEase), ImVec4(0.13f, 0.16f, 0.22f, 0.16f * setEase), settingsLight));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.95f, 0.97f, 1.0f, setEase), settingsInk, settingsLight));
-
-            ImGui::Begin("##PlayerSettingsFlyout", nullptr,
-                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
-            {
-                DrawWindowMaterial(settingsLight, setEase);
-                const float contentWidth = ImGui::GetContentRegionAvail().x;
-                const float contentRight = ImGui::GetCursorPosX() + contentWidth;
-                const ImVec4 accent(setAcc.r, setAcc.g, setAcc.b, 1.0f);
-                constexpr float controlH = 24.0f;
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                                    ImVec2(8.0f, std::max(0.0f, (controlH - ImGui::GetFontSize()) * 0.5f)));
-
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(settingsInk, "Сглаживание сцены");
-                ImGui::SameLine(contentRight - controlH);
-                if (IconButton("##CloseSettings", IconType::CloseWin, ImVec2(controlH, controlH),
-                               false, accent, setEase, false, 0.0f, settingsLight)) {
+            const float contentAlpha = glm::smoothstep(0.42f, 0.95f, progress);
+            if (contentAlpha > 0.0f) {
+                const float pageWidth = std::min(840.0f, std::max(1.0f, viewport.x - 48.0f));
+                const float pageLeft = (viewport.x - pageWidth) * 0.5f;
+                const float contentOffset = 12.0f * (1.0f - reveal);
+                ImFont* settingsFont = g_boldInterfaceFont ? g_fontSettingsBold : g_fontMainMed;
+                ImGui::PushFont(settingsFont ? settingsFont : ImGui::GetFont());
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, contentAlpha);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 10.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ink);
+                ImGui::PushClipRect(start, end, true);
+                ImGui::SetCursorPos(ImVec2(pageLeft, 20.0f + contentOffset));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(accent.x, accent.y, accent.z, 0.14f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(accent.x, accent.y, accent.z, 0.22f));
+                if (ImGui::Button("‹  Назад", ImVec2(92.0f, 34.0f))) {
                     g_showSettingsWindow = false;
                     lastActiveTime = now;
                 }
-
-                AAMode curAA = renderer.getAAMode();
-                const float segW = (contentWidth - 16.0f) / 3.0f;
-                const float segH = 26.0f;
-
-                auto renderSegBtn = [&](const char* id, bool isSel, AAMode targetMode) {
-                    ImVec4 btnBg = isSel
-                        ? ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.85f * setEase)
-                        : ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.07f * setEase), ImVec4(0.12f, 0.15f, 0.20f, 0.12f * setEase), settingsLight);
-                    ImVec4 textCol = isSel
-                        ? ImVec4(1.0f, 1.0f, 1.0f, setEase)
-                        : ImLerp(ImVec4(0.78f, 0.82f, 0.90f, 0.85f * setEase), settingsInk, settingsLight);
-
-                    ImGui::PushStyleColor(ImGuiCol_Button, btnBg);
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, isSel ? btnBg : ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.35f * setEase));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(setAcc.r, setAcc.g, setAcc.b, 0.95f * setEase));
-                    ImGui::PushStyleColor(ImGuiCol_Text, textCol);
-                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-
-                    if (ImGui::Button(id, ImVec2(segW, segH))) {
-                        renderer.setAAMode(targetMode);
-                        g_savedAAMode = targetMode;
-                        saveSettingsToDisk(audio);
-                        lastActiveTime = now;
-                    }
-                    ImGui::PopStyleVar();
-                    ImGui::PopStyleColor(4);
+                ImGui::PopStyleColor(3);
+                ImGui::SetCursorPos(ImVec2(pageLeft, 66.0f + contentOffset));
+                ImGui::BeginChild("##SettingsList", ImVec2(pageWidth, 0));
+                ImGui::PushFont(g_fontTitleLarge ? g_fontTitleLarge : ImGui::GetFont());
+                ImGui::TextUnformatted("Настройки");
+                ImGui::PopFont();
+                const float contentWidth = ImGui::GetContentRegionAvail().x;
+                const float contentRight = ImGui::GetCursorPosX() + contentWidth;
+                const auto category = [](const char* title) {
+                    ImGui::Dummy(ImVec2(0, 12.0f));
+                    ImGui::PushFont(g_fontTitleBold ? g_fontTitleBold : ImGui::GetFont());
+                    ImGui::TextUnformatted(title);
+                    ImGui::PopFont();
                 };
-
-                renderSegBtn("2x MSAA##AA_MSAA", curAA == AAMode::MSAA, AAMode::MSAA);
-                ImGui::SameLine(0, 8.0f);
-                renderSegBtn("FXAA##AA_FXAA", curAA == AAMode::FXAA, AAMode::FXAA);
-                ImGui::SameLine(0, 8.0f);
-                renderSegBtn("Выкл##AA_OFF", curAA == AAMode::Off, AAMode::Off);
-
-
-                ImGui::PushStyleColor(ImGuiCol_Separator, ImGui::GetStyleColorVec4(ImGuiCol_Border));
-                ImGui::Separator();
-                ImGui::PopStyleColor();
-
-                auto settingsToggle = [&](const char* label, const char* id, bool& value) {
+                auto settingsRow = [&](const char* label, const char* description, float controlWidth) {
+                    ImGui::BeginGroup();
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 3.0f));
                     ImGui::AlignTextToFramePadding();
-                    ImGui::TextColored(settingsInk, "%s", label);
-                    ImGui::SameLine(contentRight - 46.0f);
-                    return AnimatedToggle(id, &value, accent, setEase, settingsLight);
+                    ImGui::PushTextWrapPos(std::max(1.0f, contentRight - controlWidth - 16.0f));
+                    ImGui::TextUnformatted(label);
+                    if (description) {
+                        ImGui::PushFont(g_fontMain ? g_fontMain : ImGui::GetFont());
+                        ImGui::TextColored(muted, "%s", description);
+                        ImGui::PopFont();
+                    }
+                    ImGui::PopTextWrapPos();
+                    ImGui::PopStyleVar();
+                    ImGui::EndGroup();
+                    if (controlWidth > 0.0f)
+                        ImGui::SameLine(contentRight - controlWidth);
+                };
+                auto settingsToggle = [&](const char* label, const char* description, const char* id, bool& value) {
+                    settingsRow(label, description, 46.0f);
+                    return AnimatedToggle(id, &value, accent, contentAlpha, settingsLight);
                 };
 
-                if (settingsToggle("Светлая тема", "##LightThemeToggle", g_lightTheme)) {
+                category("Интерфейс");
+                if (settingsToggle("Светлая тема", nullptr, "##LightThemeToggle", g_lightTheme)) {
                     g_screenBlur.reusable = false;
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
+                if (settingsToggle("Жирный шрифт интерфейса", nullptr, "##BoldToggle", g_boldInterfaceFont)) {
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
 
-                // 2. Отражения под боксами
+                category("Графика");
+                constexpr const char* aaLabels[] = {"2x MSAA", "FXAA", "Выкл."};
+                constexpr AAMode aaModes[] = {AAMode::MSAA, AAMode::FXAA, AAMode::Off};
+                const AAMode curAA = renderer.getAAMode();
+                const char* aaPreview = curAA == AAMode::MSAA ? aaLabels[0] :
+                    curAA == AAMode::FXAA ? aaLabels[1] : aaLabels[2];
+                const float comboWidth = std::min(160.0f, contentWidth);
+                const bool inlineAA = contentWidth >= 310.0f;
+                const ImVec4 border = CalmGlassBorder(settingsLight);
+                const ImVec4 island = CalmGlassSurface(settingsLight);
+                const ImVec4 matte = [&] {
+                    ImVec4 c = SettingsGlassSurface(settingsLight, setAcc);
+                    c.w = 1.0f;
+                    return c;
+                }();
+                ImVec4 field = ImLerp(matte, island, island.w);
+                field.w = 1.0f; // Match the island over the settings surface without showing controls through the menu.
+                const ImVec4 hover = ImLerp(field, ink, 0.09f);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 8.0f));
+                settingsRow("Сглаживание сцены", nullptr, inlineAA ? comboWidth : 0.0f);
+                if (!inlineAA)
+                    ImGui::SetCursorPosX(contentRight - comboWidth);
+                ImGui::PushStyleColor(ImGuiCol_Button, field);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hover);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, hover);
+                ImGui::PushStyleColor(ImGuiCol_Border, border);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+                auto drawAAButton = [&](float width) {
+                    const bool pressed = ImGui::Button("##Antialiasing", ImVec2(width, ImGui::GetFrameHeight()));
+                    const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                    const ImVec2 textPos(row.Min.x + ImGui::GetStyle().FramePadding.x,
+                        row.GetCenter().y - ImGui::GetTextLineHeight() * 0.5f - 1.0f);
+                    ImGui::RenderTextClipped(textPos, row.Max, aaPreview, nullptr, nullptr, ImVec2(0, 0), &row);
+                    if (comboWidth >= 100.0f) {
+                        for (int i = 0; i < 3; ++i)
+                            ImGui::GetWindowDrawList()->AddCircleFilled(
+                                ImVec2(row.Max.x - 24.0f + 5.0f * i, row.GetCenter().y),
+                                1.35f, ImGui::GetColorU32(muted));
+                    }
+                    return pressed;
+                };
+                if (drawAAButton(comboWidth))
+                    ImGui::OpenPopup("##AntialiasingOptions");
+                const ImRect trigger(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+
+                const float rowHeight = trigger.GetHeight();
+                const float optionsHeight = IM_ARRAYSIZE(aaLabels) * rowHeight;
+                const bool above = trigger.Max.y + optionsHeight > io.DisplaySize.y &&
+                                   trigger.Min.y >= optionsHeight;
+                ImGui::SetNextWindowPos(ImVec2(trigger.Min.x, above ? trigger.Min.y - optionsHeight : trigger.Min.y));
+                ImGui::SetNextWindowSize(ImVec2(comboWidth, rowHeight + optionsHeight));
+                ImGui::PushStyleColor(ImGuiCol_PopupBg, field);
+                ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+                if (ImGui::BeginPopup("##AntialiasingOptions")) {
+                    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+                    const auto drawHeader = [&] {
+                        if (drawAAButton(-FLT_MIN))
+                            ImGui::CloseCurrentPopup();
+                    };
+                    if (!above)
+                        drawHeader();
+                    for (int i = 0; i < IM_ARRAYSIZE(aaLabels); ++i) {
+                        const bool selected = aaModes[i] == curAA;
+                        if (ImGui::Button(aaLabels[i], ImVec2(-FLT_MIN, rowHeight))) {
+                            if (!selected) {
+                                renderer.setAAMode(aaModes[i]);
+                                g_savedAAMode = aaModes[i];
+                                saveSettingsToDisk(audio);
+                                lastActiveTime = now;
+                            }
+                            ImGui::CloseCurrentPopup();
+                        }
+                        if (selected && comboWidth >= 100.0f) {
+                            const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                            ImGui::RenderCheckMark(ImGui::GetWindowDrawList(),
+                                ImVec2(row.Max.x - 22.0f, row.GetCenter().y - 5.5f),
+                                ImGui::GetColorU32(ink), 11.0f);
+                        }
+                    }
+                    if (above)
+                        drawHeader();
+                    ImGui::PopStyleColor();
+                    ImGui::PopStyleVar();
+                    ImGui::EndPopup();
+                }
+                settingsAAExpanded = ImGui::IsPopupOpen("##AntialiasingOptions");
+                ImGui::PopStyleVar(7);
+                ImGui::PopStyleColor();
+                ImGui::PopStyleColor(4);
+                ImGui::PopStyleVar();
                 bool reflOn = renderer.isReflectionsEnabled();
-                if (settingsToggle("Отражения под боксами", "##ReflToggle", reflOn)) {
+                if (settingsToggle("Отражения под боксами", nullptr, "##ReflToggle", reflOn)) {
                     renderer.setReflectionsEnabled(reflOn);
                     g_savedReflections = reflOn;
                     saveSettingsToDisk(audio);
@@ -4913,18 +5041,8 @@ int main() {
                 }
 
 
-                // 3. Жирный шрифт интерфейса
-                bool boldOn = g_boldInterfaceFont;
-                if (settingsToggle("Жирный шрифт интерфейса", "##BoldToggle", boldOn)) {
-                    g_boldInterfaceFont = boldOn;
-                    saveSettingsToDisk(audio);
-                    lastActiveTime = now;
-                }
-
-
-                // 4. Параллакс камеры
                 bool parallaxOn = renderer.isParallaxEnabled();
-                if (settingsToggle("Параллакс камеры", "##ParallaxToggle", parallaxOn)) {
+                if (settingsToggle("Параллакс камеры", "Слегка сдвигает сцену вслед за курсором.", "##ParallaxToggle", parallaxOn)) {
                     renderer.setParallaxEnabled(parallaxOn);
                     g_savedParallax = parallaxOn;
                     saveSettingsToDisk(audio);
@@ -4932,18 +5050,17 @@ int main() {
                 }
 
 
-                // 5. Плавный переход между треками
+                category("Звук");
                 bool crossfadeOn = audio.isCrossfadeEnabled();
-                if (settingsToggle("Плавный переход между треками", "##CrossfadeToggle", crossfadeOn)) {
+                if (settingsToggle("Плавный переход между треками", "Накладывает начало следующего трека на конец текущего.", "##CrossfadeToggle", crossfadeOn)) {
                     audio.setCrossfadeEnabled(crossfadeOn);
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
 
 
-                // 6. Улучшение звука (Студийный Crystalizer + 32-bit Soft Limiter)
                 bool enhanceOn = audio.isAudioEnhanceEnabled();
-                if (settingsToggle("Улучшение звука", "##AudioEnhanceToggle", enhanceOn)) {
+                if (settingsToggle("Улучшение звука", "Добавляет ясности звучанию и ограничивает пики громкости.", "##AudioEnhanceToggle", enhanceOn)) {
                     audio.setAudioEnhanceEnabled(enhanceOn);
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
@@ -4951,26 +5068,16 @@ int main() {
                 if (ImGui::IsItemHovered()) {
                     showItemTooltip("Студийный Crystalizer (воздух и прозрачность) + 32-bit Soft Limiter (защита от клиппинга)");
                 }
-                ImGui::PopStyleVar();
+                ImGui::Dummy(ImVec2(0, 20.0f));
+                ImGui::EndChild();
+                ImGui::PopClipRect();
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar(3);
+                ImGui::PopFont();
             }
-            const ImVec2 settingsPos = ImGui::GetWindowPos();
-            const ImVec2 settingsSize = ImGui::GetWindowSize();
             ImGui::End();
-            ImGui::PopStyleColor(3);
-            ImGui::PopStyleVar(3);
-
-            // Клик снаружи закрывает окно
-            if (ImGui::IsMouseClicked(0)) {
-                ImVec2 m = io.MousePos;
-                bool inSetWin = (m.x >= settingsPos.x && m.x <= settingsPos.x + settingsSize.x &&
-                                      m.y >= settingsPos.y && m.y <= settingsPos.y + settingsSize.y);
-                bool inSetPill = (m.x >= setPillX && m.x <= setPillX + leftCtrlW && m.y >= setPillY && m.y <= setPillY + topBarH);
-                if (!inSetWin && !inSetPill) {
-                    g_showSettingsWindow = false;
-                    lastActiveTime = now;
-                }
-            }
-        }
+            ImGui::PopStyleVar(2);
+        };
 
         static float yandexDropdownHeight = 0.0f;
         static float dropdownFrom = 0.0f;
@@ -4987,16 +5094,14 @@ int main() {
 
         const float topLight = surfaceLight(w * 0.5f, topBarY + topBarH * 0.5f);
         const ImVec4 topInk(0.14f, 0.17f, 0.22f, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.90f),
-                              ImVec4(0.82f + 0.14f * topBarAcc.r, 0.83f + 0.14f * topBarAcc.g, 0.85f + 0.14f * topBarAcc.b, 0.63f), topLight));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImLerp(ImVec4(1, 1, 1, 0.13f),
-                                                    ImVec4(0.20f, 0.23f, 0.30f, 0.13f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(topLight));
+        ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(topLight));
         ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.95f, 0.96f, 0.99f, 1.0f), topInk, topLight));
         ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImLerp(ImVec4(0.64f, 0.68f, 0.76f, 1.0f), ImVec4(0.34f, 0.38f, 0.44f, 1.0f), topLight));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(topBarAcc.r, topBarAcc.g, topBarAcc.b, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(topBarAcc.r * 0.8f, topBarAcc.g * 0.8f, topBarAcc.b * 0.8f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.08f), kLightSearchSurface, topLight));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, CalmGlassField(topLight));
 
         float fontH = ImGui::GetFontSize();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, (itemH - fontH) * 0.5f));
@@ -5011,9 +5116,9 @@ int main() {
         ImVec4 accCol(topBarAcc.r, topBarAcc.g, topBarAcc.b, 1.0f);
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImVec4(1, 1, 1, 0.10f), kLightSearchSurface, topLight));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(ImVec4(1, 1, 1, 0.20f), ImVec4(0.12f, 0.15f, 0.20f, 0.20f), topLight));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImLerp(ImVec4(1, 1, 1, 0.26f), ImVec4(0.12f, 0.15f, 0.20f, 0.26f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_Button, CalmGlassField(topLight));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, CalmGlassField(topLight, 1.8f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, CalmGlassField(topLight, 2.4f));
         if (ImGui::Button("+ Файлы", ImVec2(74.0f, itemH))) {
             fileDialog = FileDialog::Tracks;
         }
@@ -5021,8 +5126,8 @@ int main() {
         curX += 74.0f + 6.0f;
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.10f), kLightSearchSurface, topLight));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(ImVec4(1.0f, 1.0f, 1.0f, 0.20f), ImVec4(0.12f, 0.15f, 0.20f, 0.20f), topLight));
+        ImGui::PushStyleColor(ImGuiCol_Button, CalmGlassField(topLight));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, CalmGlassField(topLight, 1.8f));
         if (ImGui::Button("+ Папка", ImVec2(74.0f, itemH))) {
             fileDialog = FileDialog::Folder;
         }
@@ -5047,12 +5152,9 @@ int main() {
         if (searchW < 120.0f) searchW = 120.0f;
 
         ImGui::SetCursorPos(ImVec2(curX, itemY));
-        const ImVec4 searchSurface = ImLerp(ImVec4(0.145f, 0.155f, 0.195f, 1),
-                                            ImVec4(0.83f, 0.85f, 0.88f, 1), topLight);
-        const ImVec4 searchBorder = ImLerp(ImVec4(1, 1, 1, 0.12f),
-                                           ImVec4(0.13f, 0.16f, 0.22f, 0.15f), topLight);
-        constexpr float searchRadius = 11.0f;
         const bool attachedSearch = yandexDropdownHeight >= 2.0f;
+        const ImVec4 searchBorder = CalmGlassBorder(topLight);
+        constexpr float searchRadius = 12.0f;
         if (attachedSearch) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 min = ImGui::GetCursorScreenPos();
@@ -5062,7 +5164,8 @@ int main() {
             const ImVec2 joinMax(min.x + searchW, joinBottom);
             // Paint through the top bar's lower border, even when it is above the results in draw order.
             dl->PushClipRect(min, joinMax, false);
-            dl->AddRectFilled(min, joinMax, ImColor(searchSurface), searchRadius, ImDrawFlags_RoundCornersTop);
+            DrawFrostedBackdrop(*dl, min, joinMax, searchRadius, ImDrawFlags_RoundCornersTop,
+                                topLight, topBarAcc, w, h);
             const ImVec2 borderMax(joinMax.x, joinMax.y + 2.0f);
             dl->AddRect(min, borderMax, ImColor(searchBorder), searchRadius, ImDrawFlags_RoundCornersTop);
             dl->PopClipRect();
@@ -5087,12 +5190,21 @@ int main() {
 
         const ImVec2 searchMin = ImGui::GetItemRectMin();
         const ImVec2 searchMax = ImGui::GetItemRectMax();
+        if (!attachedSearch)
+            ImGui::GetWindowDrawList()->AddRect(searchMin, searchMax, ImColor(searchBorder), searchRadius, 0, 1.0f);
         const bool searchActive = ImGui::IsItemActive();
         if (attachedSearch) ImGui::PopStyleColor();
         if (ImGui::IsItemClicked()) g_onlineSearchDismissed = false;
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_PopupBg),
-                                                    ImVec4(0.95f, 0.96f, 0.98f, 0.97f), topLight));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
         if (ImGui::BeginPopupContextItem("##SearchInputCtx")) {
+            const ImVec2 ctxMin = ImGui::GetWindowPos();
+            const ImVec2 ctxSize = ImGui::GetWindowSize();
+            const ImVec2 ctxMax(ctxMin.x + ctxSize.x, ctxMin.y + ctxSize.y);
+            const float ctxRounding = ImGui::GetStyle().PopupRounding;
+            ImDrawList* ctxDraw = ImGui::GetWindowDrawList();
+            DrawFrostedBackdrop(*ctxDraw, ctxMin, ctxMax, ctxRounding, 0, topLight, topBarAcc, w, h);
+            ctxDraw->AddRect(ctxMin, ctxMax, ImGui::GetColorU32(CalmGlassBorder(topLight)), ctxRounding, 0, 1.0f);
             if (ImGui::MenuItem("Вставить (Ctrl+V)")) {
                 std::string clip = AppGetClipboardUtf8Clean();
                 if (!clip.empty()) {
@@ -5113,6 +5225,7 @@ int main() {
             ImGui::EndPopup();
         }
         ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
 
         if (searchActive && (ImGui::GetIO().KeyCtrl || (GetAsyncKeyState(VK_CONTROL) & 0x8000)) &&
             (ImGui::IsKeyPressed(ImGuiKey_V) || (GetAsyncKeyState(0x56) & 0x0001))) {
@@ -5251,8 +5364,10 @@ int main() {
             }
             ImDrawList* panel = ImGui::GetWindowDrawList();
             const ImVec2 panelMax(panelMin.x + panelSize.x, panelMin.y + panelSize.y);
+            const float panelBgTop = std::max(panelMin.y, topBarY + topBarH);
             panel->PushClipRect(panelMin, panelMax, false);
-            panel->AddRectFilled(panelMin, panelMax, ImColor(searchSurface), searchRadius, ImDrawFlags_RoundCornersBottom);
+            DrawFrostedBackdrop(*panel, ImVec2(panelMin.x, panelBgTop), panelMax, searchRadius,
+                                ImDrawFlags_RoundCornersBottom, topLight, topBarAcc, w, h);
             DrawMatteFinish(*panel, ImVec2(panelMin.x, std::max(panelMin.y, topBarY + topBarH - 1.0f)),
                             panelMax, searchRadius, topLight, 1.0f, ImDrawFlags_RoundCornersBottom, true);
             panel->PushClipRect(ImVec2(panelMin.x, panelMin.y + 1.0f), panelMax, true);
@@ -5299,7 +5414,7 @@ int main() {
                             ImDrawList* dl = ImGui::GetWindowDrawList();
                             const ImVec4 rowBg = ImLerp(ImVec4(1, 1, 1, hovered ? 0.10f : 0.035f),
                                 ImVec4(0.13f, 0.16f, 0.22f, hovered ? 0.12f : 0.045f), topLight);
-                            dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + rowH), ImColor(rowBg), 8.0f);
+                            dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + rowH), ImColor(rowBg), 10.0f);
 
                             constexpr float artworkSize = 32.0f;
                             const ImVec2 artMin(pos.x + 7.0f, pos.y + (rowH - artworkSize) * 0.5f);
@@ -5419,16 +5534,20 @@ int main() {
         }
 
         // Правая капсула управления окном
-        const float winCtrlW = 126.0f;
-        ImGui::SetNextWindowPos(ImVec2(static_cast<float>(w) - winCtrlW - 18.0f, topBarY), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(winCtrlW, topBarH), ImGuiCond_Always);
-        const float windowLight = surfaceLight(w - 18.0f - winCtrlW * 0.5f, topBarY + topBarH * 0.5f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(ImVec4(0.09f, 0.10f, 0.14f, 0.88f), ImVec4(0.97f, 0.98f, 0.99f, 0.65f), windowLight));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
-        ImGui::Begin("##WindowControlsPill", nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoScrollbar);
-        {
+        const auto drawWindowControls = [&](bool aboveSettings) {
+            const float winCtrlW = 126.0f;
+            ImGui::SetNextWindowPos(ImVec2(static_cast<float>(w) - winCtrlW - 18.0f, topBarY), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(winCtrlW, topBarH), ImGuiCond_Always);
+            float windowLight = surfaceLight(w - 18.0f - winCtrlW * 0.5f, topBarY + topBarH * 0.5f);
+            if (aboveSettings)
+                windowLight = ImLerp(windowLight, themeEase, Animation::smoothStep(g_settingsAnimProgress));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(windowLight));
+            ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(windowLight));
+            ImGui::Begin("##WindowControlsPill", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoScrollbar);
+            if (aboveSettings)
+                ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
             DrawWindowMaterial(windowLight);
             const float btnW = 32.0f;
             const float btnH = 30.0f;
@@ -5451,9 +5570,12 @@ int main() {
             if (IconButton("##WinClose", IconType::CloseWin, ImVec2(btnW, btnH), false, accCol, 1.0f, false, 0.0f, windowLight)) {
                 PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
             }
-        }
-        ImGui::End();
-        ImGui::PopStyleColor(2);
+            ImGui::End();
+            ImGui::PopStyleColor(2);
+        };
+        const bool settingsOverScene = g_showSettingsWindow || g_settingsAnimProgress > 0.0f;
+        if (!settingsOverScene)
+            drawWindowControls(false);
 
         if (!io.WantCaptureMouse && mouseY >= 0.0 && mouseY < 72.0) {
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -5469,9 +5591,10 @@ int main() {
             float hintW = 440.0f, hintH = 88.0f;
             ImGui::SetNextWindowPos(ImVec2((w - hintW) * 0.5f, (h - hintH) * 0.45f), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(hintW, hintH), ImGuiCond_Always);
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.14f, 0.88f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(0.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(0.0f));
             ImGui::Begin("EmptyHint", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
+            DrawWindowMaterial(0.0f);
 
             const char* line1 = "Перетащите аудиофайлы или папку с музыкой в окно";
             const char* line2 = "или нажмите «+ Файлы» / «+ Папка» на верхней панели";
@@ -5498,13 +5621,13 @@ int main() {
                 dockAccent.r * 0.10f + 0.06f,
                 dockAccent.g * 0.10f + 0.07f,
                 dockAccent.b * 0.10f + 0.09f,
-                0.84f * hudAlpha
+                0.58f * hudAlpha
             );
             ImVec4 barBorderColor(
                 dockAccent.r * 0.32f + 0.36f,
                 dockAccent.g * 0.32f + 0.36f,
                 dockAccent.b * 0.32f + 0.36f,
-                0.25f * hudAlpha
+                0.14f * hudAlpha
             );
             ImVec4 accentRGBA(dockAccent.r, dockAccent.g, dockAccent.b, hudAlpha);
 
@@ -5517,7 +5640,7 @@ int main() {
             ImGui::SetNextWindowSize(ImVec2(dockW, dockH), ImGuiCond_Always);
 
             const ImVec4 lightBarBg(dockAccent.r * 0.10f + 0.82f, dockAccent.g * 0.10f + 0.83f,
-                                    dockAccent.b * 0.10f + 0.85f, 0.49f * hudAlpha);
+                                    dockAccent.b * 0.10f + 0.85f, 0.38f * hudAlpha);
             const float dockLight = surfaceLight(w * 0.5f, dockY + dockH * 0.5f);
             const ImVec4 dockInk(0.16f, 0.19f, 0.25f, hudAlpha);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImLerp(barBgColor, lightBarBg, dockLight));
@@ -5533,6 +5656,10 @@ int main() {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 winPos = ImGui::GetWindowPos();
 
+            // Старт трека: миниатюра в доке быстро проявляется по альфе, без паузы и пустого слота.
+            const bool dockStartFade = discFlightProgress > 0.0f && discFlightProgress < 0.995f &&
+                                       !g_lyricsInspectMode && displayTrackIdx == g_selectedTrack;
+            const float coverReveal = dockStartFade ? glm::smoothstep(0.0f, 0.24f, discFlightProgress) : 1.0f;
             const float coverSz = dockCoverSize;
             const float coverX = dockCoverInset;
             const float coverY = (dockH - coverSz) * 0.5f;
@@ -5555,10 +5682,10 @@ int main() {
                     pMax,
                     ImVec2(0, 1),
                     ImVec2(1, 0),
-                    ImColor(1.0f, 1.0f, 1.0f, hudAlpha),
+                    ImColor(1.0f, 1.0f, 1.0f, hudAlpha * coverReveal),
                     12.0f
                 );
-                dl->AddRect(pMin, pMax, ImColor(1.0f, 1.0f, 1.0f, 0.22f * hudAlpha), 12.0f, 0, 1.0f);
+                dl->AddRect(pMin, pMax, ImColor(1.0f, 1.0f, 1.0f, 0.22f * hudAlpha * coverReveal), 12.0f, 0, 1.0f);
             }
 
             const float centerAxisX = dockW * 0.5f;
@@ -5767,21 +5894,27 @@ int main() {
             : currentThemeAccent;
 
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kContextMenuPadding, kContextMenuPadding));
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, kContextRowGap));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
 
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImLerp(ImVec4(0.08f, 0.09f, 0.13f, 0.97f), ImVec4(0.95f, 0.96f, 0.98f, 0.97f), themeEase));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.25f));
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(themeEase));
         ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImVec4(0.96f, 0.98f, 1.0f, 1.0f), ImVec4(0.13f, 0.16f, 0.22f, 1.0f), themeEase));
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.30f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.45f));
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.18f));
         ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(menuAccent.r, menuAccent.g, menuAccent.b, 0.30f));
+        ImGui::PushStyleColor(ImGuiCol_Separator, CalmGlassBorder(themeEase));
         if (ImGui::BeginPopup("TrackContextMenu")) {
             lastActiveTime = now;
+            const ImVec2 menuMin = ImGui::GetWindowPos();
+            const ImVec2 menuSize = ImGui::GetWindowSize();
+            const ImVec2 menuMax(menuMin.x + menuSize.x, menuMin.y + menuSize.y);
+            ImDrawList* menuDraw = ImGui::GetWindowDrawList();
+            DrawFrostedBackdrop(*menuDraw, menuMin, menuMax, 16.0f, 0, themeEase, menuAccent, w, h);
+            menuDraw->AddRect(menuMin, menuMax, ImGui::GetColorU32(CalmGlassBorder(themeEase)), 16.0f, 0, 1.0f);
             if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_playlist.size())) {
                 const auto& ct = g_playlist[g_contextMenuTrack];
                 ImGui::Indent(8.0f);
@@ -5857,18 +5990,21 @@ int main() {
         s_hotkeysWasOpen = g_showHotkeysDialog;
         ImGui::SetNextWindowSize(ImVec2(500.0f, 480.0f), ImGuiCond_Appearing);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 16.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.09f, 0.10f, 0.14f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.18f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, CalmGlassSurface(themeEase, 1.0f, true));
+        ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(themeEase));
         if (ImGui::BeginPopupModal("Горячие клавиши##Modal", &g_showHotkeysDialog, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+            DrawWindowMaterial(themeEase);
             ImGui::TextColored(ImVec4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f), "Горячие клавиши Jewel Box Player");
             ImGui::Separator();
             ImGui::Spacing();
 
-            auto drawShortcutRow = [](const char* keys, const char* desc) {
-                ImGui::TextColored(ImVec4(0.42f, 0.82f, 1.0f, 1.0f), "%-22s", keys);
+            auto drawShortcutRow = [&](const char* keys, const char* desc) {
+                const ImVec4 keyInk = ImLerp(ImVec4(0.42f, 0.82f, 1.0f, 1.0f), ImVec4(0.12f, 0.38f, 0.68f, 1.0f), themeEase);
+                const ImVec4 descInk = ImLerp(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), ImVec4(0.14f, 0.17f, 0.22f, 1.0f), themeEase);
+                ImGui::TextColored(keyInk, "%-22s", keys);
                 ImGui::SameLine(190.0f);
-                ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), "%s", desc);
+                ImGui::TextColored(descInk, "%s", desc);
             };
 
             drawShortcutRow("Пробел", "Воспроизведение / Пауза");
@@ -5891,7 +6027,8 @@ int main() {
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.68f, 0.74f, 0.85f, 0.95f), "Медиаклавиши клавиатуры/гарнитуры и шторка SMTC работают глобально.");
+            ImGui::TextColored(ImLerp(ImVec4(0.68f, 0.74f, 0.85f, 0.95f), ImVec4(0.34f, 0.38f, 0.45f, 0.95f), themeEase),
+                               "Медиаклавиши клавиатуры/гарнитуры и шторка SMTC работают глобально.");
 
             ImGui::Spacing();
             float btnW = 110.0f;
@@ -5910,17 +6047,14 @@ int main() {
                                        ImVec4(0.14f, 0.17f, 0.22f, 1), themeEase);
         const ImVec4 dialogMuted = ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1),
                                          ImVec4(0.34f, 0.38f, 0.45f, 1), themeEase);
-        const ImVec4 dialogBorder = ImLerp(ImVec4(1, 1, 1, 0.12f),
-                                          ImVec4(0.13f, 0.16f, 0.22f, 0.16f), themeEase);
+        const ImVec4 dialogBorder = CalmGlassBorder(themeEase);
         const auto dialogNeutral = [&](float alpha) {
             return ImLerp(ImVec4(1, 1, 1, alpha), ImVec4(0.13f, 0.16f, 0.22f, alpha), themeEase);
         };
         const auto dialogSurface = [&](const ImVec4& dark, const ImVec4& light) { return ImLerp(dark, light, themeEase); };
         ImFont* dialogTitle = g_boldInterfaceFont ? g_fontTitleBold : g_fontArtistMed;
-        const ImVec4 dialogBg = dialogSurface(ImVec4(0.08f, 0.09f, 0.13f, 0.97f),
-                                               ImVec4(0.94f, 0.95f, 0.97f, 0.97f));
-        const ImVec4 dialogField = dialogSurface(ImVec4(0.045f, 0.052f, 0.073f, 0.94f),
-                                                  ImVec4(0.81f, 0.83f, 0.87f, 0.66f));
+        const ImVec4 dialogBg = CalmGlassSurface(themeEase, 1.0f, true);
+        const ImVec4 dialogField = CalmGlassField(themeEase, 1.8f);
         const auto pushDialogPalette = [&] {
             ImGui::PushStyleColor(ImGuiCol_PopupBg, dialogBg);
             ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg,
@@ -5953,9 +6087,9 @@ int main() {
             ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
                                     ImGuiCond_Always, ImVec2(0.5f, 0.5f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 11.0f);
             pushDialogPalette();
-            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 18.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
 
             if (ImGui::BeginPopupModal("Яндекс Музыка##AuthModal", &g_showYmAuthModal,
@@ -6088,8 +6222,8 @@ int main() {
                                     ImGuiCond_Always, ImVec2(0.5f, 0.5f));
             ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(paddingX, paddingY));
-            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 18.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 11.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
             pushDialogPalette();
 
@@ -6272,9 +6406,9 @@ int main() {
 
         FrameRate frameRate = FrameRate::Paused;
         const bool caseBobbing = !g_showTrackEditor && renderer.hasVisiblePlayingCase();
-        if (isActivelyAnimating || caseBobbing || now - lastActiveTime < 0.75 || fileDialog != FileDialog::None) {
+        if (isActivelyAnimating || now - lastActiveTime < 0.75 || fileDialog != FileDialog::None) {
             frameRate = FrameRate::Active;
-        } else if (g_lyricsInspectMode || g_showSettingsWindow || g_showTrackEditor ||
+        } else if (caseBobbing || g_lyricsInspectMode || g_showSettingsWindow || g_showTrackEditor ||
                    g_showYmAuthModal || io.WantTextInput || now < g_noticeUntil) {
             frameRate = FrameRate::Panel;
         } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || visibleTexturesPending ||
@@ -6282,6 +6416,9 @@ int main() {
             frameRate = FrameRate::Standard;
         }
         renderDebugOverlay(frameRate, currentThemeAccent, w, h);
+        drawSettingsScreen();
+        if (settingsOverScene)
+            drawWindowControls(true);
 
         // Красивое размытие фона под редактором вместо стандартного затемнения.
         // Сначала выясняем, получится ли подготовить blur-текстуры, чтобы не
