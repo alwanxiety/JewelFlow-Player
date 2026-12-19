@@ -371,6 +371,12 @@ static ImFont* g_fontTitleLarge = nullptr;
 static ImFont* g_fontArtistLarge = nullptr;
 static ImFont* g_fontLyricsLarge = nullptr;
 static ImFont* g_fontLyricsLargeBold = nullptr;
+static ImFont* g_fontLyricsActiveRegular = nullptr;
+static ImFont* g_fontLyricsActiveRegularBold = nullptr;
+static ImFont* g_fontLyricsActiveMed = nullptr;
+static ImFont* g_fontLyricsActiveMedBold = nullptr;
+static ImFont* g_fontLyricsActiveLarge = nullptr;
+static ImFont* g_fontLyricsActiveLargeBold = nullptr;
 static LyricsFetcher g_lyricsFetcher;
 static CoverFetcher g_coverFetcher;
 
@@ -3000,6 +3006,8 @@ int main() {
         g_fontArtistMedium = addFont(sbPath, 17.0f, glyphRanges.Data);
         g_fontLyricsRegular = addFont(sbPath, 24.0f, glyphRanges.Data);
         g_fontLyricsRegularBold = addFont(bPath, 24.0f, glyphRanges.Data);
+        g_fontLyricsActiveRegular = addFont(sbPath, 30.0f, glyphRanges.Data);
+        g_fontLyricsActiveRegularBold = addFont(bPath, 30.0f, glyphRanges.Data);
 
         // Средние шрифты (1080p Fullscreen)
         g_fontMainMed = addFont(sbPath, 19.0f, glyphRanges.Data);
@@ -3007,6 +3015,8 @@ int main() {
         g_fontArtistMed = addFont(sbPath, 20.0f, glyphRanges.Data);
         g_fontLyricsMed = addFont(sbPath, 29.0f, glyphRanges.Data);
         g_fontLyricsMedBold = addFont(bPath, 29.0f, glyphRanges.Data);
+        g_fontLyricsActiveMed = addFont(sbPath, 37.0f, glyphRanges.Data);
+        g_fontLyricsActiveMedBold = addFont(bPath, 37.0f, glyphRanges.Data);
 
         // Крупные шрифты (1440p / 2560x1440 и 4K Fullscreen)
         g_fontMainLarge = addFont(sbPath, 22.0f, glyphRanges.Data);
@@ -3014,6 +3024,8 @@ int main() {
         g_fontArtistLarge = addFont(sbPath, 24.0f, glyphRanges.Data);
         g_fontLyricsLarge = addFont(sbPath, 35.0f, glyphRanges.Data);
         g_fontLyricsLargeBold = addFont(bPath, 35.0f, glyphRanges.Data);
+        g_fontLyricsActiveLarge = addFont(sbPath, 45.0f, glyphRanges.Data);
+        g_fontLyricsActiveLargeBold = addFont(bPath, 45.0f, glyphRanges.Data);
     } else {
         g_fontMain = io.Fonts->AddFontDefault();
         g_fontMainBold = g_fontMain;
@@ -3025,18 +3037,24 @@ int main() {
         g_fontArtistMedium = g_fontMain;
         g_fontLyricsRegular = g_fontMain;
         g_fontLyricsRegularBold = g_fontMainBold;
+        g_fontLyricsActiveRegular = g_fontMain;
+        g_fontLyricsActiveRegularBold = g_fontMainBold;
 
         g_fontMainMed = g_fontMain;
         g_fontTitleMed = g_fontMain;
         g_fontArtistMed = g_fontMain;
         g_fontLyricsMed = g_fontMain;
         g_fontLyricsMedBold = g_fontMainBold;
+        g_fontLyricsActiveMed = g_fontMain;
+        g_fontLyricsActiveMedBold = g_fontMainBold;
 
         g_fontMainLarge = g_fontMain;
         g_fontTitleLarge = g_fontMain;
         g_fontArtistLarge = g_fontMain;
         g_fontLyricsLarge = g_fontMain;
         g_fontLyricsLargeBold = g_fontMainBold;
+        g_fontLyricsActiveLarge = g_fontMain;
+        g_fontLyricsActiveLargeBold = g_fontMainBold;
     }
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
@@ -3950,6 +3968,9 @@ int main() {
                 ImFont* fontLyrics = g_boldInterfaceFont
                     ? (scaleTier == 2 ? g_fontLyricsLargeBold : scaleTier == 1 ? g_fontLyricsMedBold : g_fontLyricsRegularBold)
                     : (scaleTier == 2 ? g_fontLyricsLarge : scaleTier == 1 ? g_fontLyricsMed : g_fontLyricsRegular);
+                ImFont* fontLyricsActive = g_boldInterfaceFont
+                    ? (scaleTier == 2 ? g_fontLyricsActiveLargeBold : scaleTier == 1 ? g_fontLyricsActiveMedBold : g_fontLyricsActiveRegularBold)
+                    : (scaleTier == 2 ? g_fontLyricsActiveLarge : scaleTier == 1 ? g_fontLyricsActiveMed : g_fontLyricsActiveRegular);
 
                 ImGui::SetNextWindowPos(ImVec2(boxRect.x, boxRect.y), ImGuiCond_Always);
                 ImGui::SetNextWindowSize(ImVec2(boxW, boxH), ImGuiCond_Always);
@@ -4199,9 +4220,17 @@ int main() {
                 }
                 ImFont* regular = fontLyrics ? fontLyrics : ImGui::GetFont();
                 ImFont* headingFont = fontTitle ? fontTitle : ImGui::GetFont();
+                int activeKaraokeIdx = -1;
+                if (syncedLyrics && !lyr.lines.empty()) {
+                    const float curSec = audio.getPlaybackPosition();
+                    const auto nextLine = std::upper_bound(lyr.lines.begin(), lyr.lines.end(), curSec + 0.12f,
+                        [](float time, const LyricLine& line) { return time < line.timeSec; });
+                    activeKaraokeIdx = static_cast<int>(nextLine - lyr.lines.begin()) - 1;
+                }
                 if (!lyr.lines.empty()) {
                     lyricsLayout.update(lyricsSnapshot, std::max(1.0f, std::floor(wrapWidth)), scaleTier,
-                                        regular, headingFont);
+                                        regular, headingFont, activeKaraokeIdx,
+                                        fontLyricsActive ? fontLyricsActive : regular);
                 }
 
                 if (lyr.status == LyricsStatus::Loading) {
@@ -4240,10 +4269,7 @@ int main() {
                     if (fontLyrics) ImGui::PopFont();
                 } else if (lyr.status == LyricsStatus::FoundSynced) {
                     // --- РЕЖИМ КАРАОКЕ С ТАЙМКОДАМИ И КЛИКОМ ДЛЯ ПЕРЕМОТКИ ---
-                    float curSec = audio.getPlaybackPosition();
-                    const auto nextLine = std::upper_bound(lyr.lines.begin(), lyr.lines.end(), curSec + 0.12f,
-                        [](float time, const LyricLine& line) { return time < line.timeSec; });
-                    const int activeIdx = static_cast<int>(nextLine - lyr.lines.begin()) - 1;
+                    const int activeIdx = activeKaraokeIdx;
 
                     ImGui::Dummy(ImVec2(1.0f, contentH * 0.35f));
                     const float originY = ImGui::GetCursorPosY();

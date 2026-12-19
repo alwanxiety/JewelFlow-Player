@@ -16,32 +16,46 @@ public:
         float offset = 0;
         float height = 0;
         bool heading = false;
+        ImFont* activeFont = nullptr;
     };
 
     void update(const std::shared_ptr<const LyricsResult>& lyrics, float width, int tier,
-                ImFont* normal, ImFont* heading) {
+                ImFont* normal, ImFont* heading, int activeIndex = -1, ImFont* activeFont = nullptr) {
         if (m_lyrics == lyrics && m_width == width && m_tier == tier && m_normal == normal &&
-            m_heading == heading) return;
+            m_heading == heading && m_activeIndex == activeIndex && m_activeFont == activeFont) return;
         m_lyrics = lyrics;
         m_width = width;
         m_tier = tier;
         m_normal = normal;
         m_heading = heading;
+        m_activeIndex = activeIndex;
+        m_activeFont = activeFont;
         m_rows.clear();
         m_spans.clear();
         m_rows.reserve(lyrics->lines.size());
         m_totalHeight = 0;
         const float gap = tier == 2 ? 8.0f : 6.0f;
         const bool synced = lyrics->status == LyricsStatus::FoundSynced;
-        for (const auto& line : lyrics->lines) {
+        for (size_t index = 0; index < lyrics->lines.size(); ++index) {
+            const auto& line = lyrics->lines[index];
             Row row;
             row.offset = m_totalHeight;
             row.heading = !synced && !line.text.empty() && line.text.front() == '[' && line.text.back() == ']';
             if (synced) {
+                const bool isActive = static_cast<int>(index) == activeIndex;
+                ImFont* rowFont = (isActive && activeFont) ? activeFont : normal;
+                row.activeFont = rowFont == normal ? nullptr : rowFont;
                 row.firstSpan = m_spans.size();
-                row.text = wrap(normal, line.text);
+                // Переносы считаем заранее по активному размеру, чтобы строка не перестраивалась при активации.
+                row.text = wrap(activeFont ? activeFont : normal, line.text);
                 row.endSpan = m_spans.size();
-                row.height = row.text.y + (14.0f + (tier == 2 ? 6.0f : 2.0f * tier));
+                const size_t lineCount = row.endSpan - row.firstSpan;
+                const float textHeight = lineCount > 0
+                    ? rowFont->FontSize + static_cast<float>(lineCount - 1) * rowFont->FontSize * kLineSpacing
+                    : rowFont->FontSize;
+                row.text.y = textHeight;
+                row.height = textHeight + (14.0f + (tier == 2 ? 6.0f : 2.0f * tier)) +
+                             (isActive ? (tier >= 1 ? 8.0f : 6.0f) : 0.0f);
             } else if (line.text.empty()) {
                 row.height = 14.0f;
             } else {
@@ -71,14 +85,16 @@ public:
         return {std::max(0, rowAfter(top) - 1), rowAfter(bottom)};
     }
 
-    void drawCentered(ImDrawList* draw, int index, ImFont* font,
+    void drawCentered(ImDrawList* draw, int index, ImFont* normalFont,
                       float centerX, float y, ImU32 color) const {
         const Row& row = m_rows[index];
+        ImFont* font = row.activeFont ? row.activeFont : normalFont;
         const char* text = m_lyrics->lines[index].text.data();
         const float size = font->FontSize;
         for (size_t i = row.firstSpan; i < row.endSpan; ++i) {
             const Span& span = m_spans[i];
-            draw->AddText(font, size, ImVec2(std::round(centerX - span.width * 0.5f), std::round(y)),
+            const float spanWidth = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text + span.first, text + span.last).x;
+            draw->AddText(font, size, ImVec2(std::round(centerX - spanWidth * 0.5f), std::round(y)),
                           color, text + span.first, text + span.last);
             y += size * kLineSpacing;
         }
@@ -124,4 +140,6 @@ private:
     float m_width = 0;
     float m_totalHeight = 0;
     int m_tier = -1;
+    int m_activeIndex = -1;
+    ImFont* m_activeFont = nullptr;
 };
