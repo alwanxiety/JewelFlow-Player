@@ -1817,6 +1817,7 @@ static void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU
 }
 
 static ImVec4 CalmGlassSurface(float light, float opacity, bool modal);
+static ImVec4 CalmGlassBorder(float light, float opacity);
 
 static void showItemTooltip(const char* text) {
     static ImGuiID hoveredItem = 0;
@@ -1841,13 +1842,50 @@ static void showItemTooltip(const char* text) {
     const float opacity = Animation::smoothStep(std::clamp(
         (static_cast<float>(now - hoverStart) - delay) / fadeDuration, 0.0f, 1.0f));
     if (opacity <= 0.0f) return;
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * opacity);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, CalmGlassSurface(g_lightTheme ? 1.0f : 0.0f, 1.0f, true));
-    ImGui::PushStyleColor(ImGuiCol_Text, g_lightTheme ? ImVec4(0.14f, 0.16f, 0.20f, 1) : ImVec4(0.95f, 0.96f, 0.98f, 1));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f, 6.0f));
-    ImGui::SetTooltip("%s", text);
+    ImFont* tipFont = g_fontUiSmallBold ? g_fontUiSmallBold : ImGui::GetFont();
+    ImGui::PushFont(tipFont);
+    const ImVec2 padding(7.0f, 4.0f);
+    const ImVec2 viewport = ImGui::GetIO().DisplaySize;
+    const ImVec2 itemMin = ImGui::GetItemRectMin();
+    const ImVec2 itemMax = ImGui::GetItemRectMax();
+    const ImVec2 textSize = ImGui::CalcTextSize(text);
+    const ImVec2 tooltipSize(textSize.x + padding.x * 2.0f, textSize.y + padding.y * 2.0f);
+    constexpr float edge = 8.0f;
+    constexpr float gap = 12.0f;
+    float posX = itemMin.x + (itemMax.x - itemMin.x - tooltipSize.x) * 0.5f;
+    float posY = itemMax.y + gap;
+    if (posY + tooltipSize.y > viewport.y - edge)
+        posY = itemMin.y - tooltipSize.y - gap;
+    posX = std::clamp(posX, edge, std::max(edge, viewport.x - tooltipSize.x - edge));
+    posY = std::clamp(posY, edge, std::max(edge, viewport.y - tooltipSize.y - edge));
+    const float alpha = opacity * ImGui::GetStyle().Alpha;
+    ImGui::SetNextWindowPos(ImVec2(std::round(posX), std::round(posY)), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    if (ImGui::BeginTooltip()) {
+        ImGui::Dummy(tooltipSize);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const float light = g_lightTheme ? 1.0f : 0.0f;
+        const ImVec4 bg = CalmGlassSurface(light, 1.0f, true);
+        const ImVec4 border = CalmGlassBorder(light, 1.0f);
+        dl->AddRectFilled(winPos, ImVec2(winPos.x + tooltipSize.x, winPos.y + tooltipSize.y),
+                          ImGui::ColorConvertFloat4ToU32(ImVec4(bg.x, bg.y, bg.z, bg.w * alpha)), 10.0f);
+        dl->AddRect(winPos, ImVec2(winPos.x + tooltipSize.x, winPos.y + tooltipSize.y),
+                    ImGui::ColorConvertFloat4ToU32(ImVec4(border.x, border.y, border.z, border.w * alpha)),
+                    10.0f, 0, 1.0f);
+        const ImVec4 textCol = g_lightTheme ? ImVec4(0.14f, 0.16f, 0.20f, 1) : ImVec4(0.95f, 0.96f, 0.98f, 1);
+        dl->AddText(tipFont, tipFont->FontSize,
+                    ImVec2(std::round(winPos.x + (tooltipSize.x - textSize.x) * 0.5f),
+                           std::round(winPos.y + (tooltipSize.y - textSize.y) * 0.5f)),
+                    ImGui::ColorConvertFloat4ToU32(ImVec4(textCol.x, textCol.y, textCol.z, textCol.w * alpha)),
+                    text);
+        ImGui::EndTooltip();
+    }
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(2);
+    ImGui::PopFont();
 }
 
 struct ButtonAnimState {
@@ -6115,6 +6153,9 @@ int main() {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 11.0f);
             pushDialogPalette();
+            ImVec4 ymDialogBg = CalmGlassSurface(themeEase, 1.0f, true);
+            ymDialogBg.w = 0.94f;
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, ymDialogBg);
             ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 18.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
 
@@ -6196,7 +6237,7 @@ int main() {
 
                 ImGui::EndPopup();
             }
-            ImGui::PopStyleColor(12);
+            ImGui::PopStyleColor(13);
             ImGui::PopStyleVar(4);
         }
 
