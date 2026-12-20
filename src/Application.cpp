@@ -123,6 +123,32 @@ int g_activePlayingTrack = -1;
 PendingPlayback g_pendingPlayback;
 float g_shelfScroll = 0.0f;
 float g_targetScroll = 0.0f;
+
+struct EdgeArrowState {
+    float visibility = 0.0f;
+    float hover = 0.0f;
+    float press = 0.0f;
+    float clickBounce = 0.0f;
+};
+static EdgeArrowState g_edgeArrowLeft;
+static EdgeArrowState g_edgeArrowRight;
+static bool g_edgeScrollJumpActive = false;
+static float g_edgeScrollJumpFrom = 0.0f;
+static float g_edgeScrollJumpTo = 0.0f;
+static float g_edgeScrollJumpElapsed = 0.0f;
+static float g_edgeScrollJumpDuration = 0.5f;
+static float g_edgeScrollJumpDir = 1.0f;
+static float g_edgeScrollJumpOvershoot = 0.16f;
+static float g_edgeScrollJumpTravelEnd = 0.72f;
+static bool g_edgeArrowHovered = false;
+static bool g_edgeArrowClicked = false;
+static bool g_sliderHovered = false;
+static bool g_sliderDragging = false;
+static float g_sliderVisibility = 0.0f;
+static float g_sliderHoverAnim = 0.0f;
+static float g_sliderDragAnim = 0.0f;
+static float g_sliderGrabOffset = 0.0f;
+
 bool g_isShuffle = false;
 char g_searchQuery[256] = {0};
 std::string g_lastSearchQuery;
@@ -302,6 +328,7 @@ static int g_contextMenuTrack = -1;
 bool g_showSettingsWindow = false;
 float g_settingsAnimProgress = 0.0f;
 bool g_miniLyricsEnabled = true;
+bool g_edgeArrowsEnabled = true;
 static WNDPROC g_origWndProc = nullptr;
 
 
@@ -387,6 +414,7 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     out << "audioEnhance=" << (audio.isAudioEnhanceEnabled() ? 1 : 0) << "\n";
     out << "volumeNormalization=" << (audio.isVolumeNormalizationEnabled() ? 1 : 0) << "\n";
     out << "miniKaraoke=" << (g_miniLyricsEnabled ? 1 : 0) << "\n";
+    out << "edgeArrows=" << (g_edgeArrowsEnabled ? 1 : 0) << "\n";
 }
 
 static void loadSettingsFromDisk(AudioEngine& audio) {
@@ -433,6 +461,8 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
                 audio.setVolumeNormalizationEnabled(std::stoi(val) != 0);
             } else if (key == "miniKaraoke") {
                 g_miniLyricsEnabled = (std::stoi(val) != 0);
+            } else if (key == "edgeArrows") {
+                g_edgeArrowsEnabled = (std::stoi(val) != 0);
             }
         } catch (...) {}
     }
@@ -454,9 +484,11 @@ static void dropCallback(GLFWwindow*, int count, const char** paths) {
 }
 
 static void scrollCallback(GLFWwindow*, double xoffset, double yoffset) {
+    if (g_sliderDragging) return;
     if (!ImGui::GetIO().WantCaptureMouse && !g_roulette.active && !g_lyricsInspectMode) {
         float delta = (std::abs(xoffset) > std::abs(yoffset)) ? -static_cast<float>(xoffset) : static_cast<float>(yoffset);
         // Плавный и информативный скролл: 1 щелчок колеса = 2 трека (0.42f)
+        g_edgeScrollJumpActive = false;
         g_targetScroll -= delta * (kSpacing * 2.0f);
         if (!g_visibleIndices.empty()) {
             float maxScroll = (std::max)(0.0f, (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
@@ -954,6 +986,7 @@ int runApplication() {
     FrameRate previousFrameRate = FrameRate::Paused;
     bool wasMeasuring = false;
     FileDialog fileDialog = FileDialog::None;
+    bool startupScrollPending = true;
 
     glm::vec3 currentThemeAccent(0.52f, 0.53f, 0.55f);
 
@@ -1190,6 +1223,16 @@ int runApplication() {
         if (removalPhase == RemovalPhase::Idle) renderer.updateParallax(normMouseX, normMouseY, dt, parallaxActive);
 
         const bool visibleTracksChanged = rebuildVisibleIndicesIfNeeded();
+        if (startupScrollPending) {
+            if (!g_visibleIndices.empty()) {
+                const float startupMaxScroll = (std::max)(0.0f,
+                    (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
+                g_targetScroll = startupMaxScroll;
+                g_shelfScroll = startupMaxScroll;
+                g_edgeScrollJumpActive = false;
+            }
+            if (g_pendingLoadQueue.empty()) startupScrollPending = false;
+        }
 
         // Плавная анимация 3D-разворота бокса (Lyrics / Караоке на задней стороне)
         float targetInspect = (g_lyricsInspectMode && !g_playlist.empty()) ? 1.0f : 0.0f;
@@ -1248,19 +1291,174 @@ int runApplication() {
             }
         }
 
+        const bool edgePopupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        const bool sceneControlsAllowed = !g_playlist.empty() && !g_visibleIndices.empty() &&
+            removalPhase == RemovalPhase::Idle && !g_roulette.active && !g_lyricsInspectMode &&
+            g_inspectProgress < 0.01f && !g_showSettingsWindow && g_settingsAnimProgress <= 0.001f &&
+            !g_showTrackEditor && !g_showHotkeysDialog && fileDialog == FileDialog::None &&
+            g_pendingPlayback.path.empty() && !edgePopupOpen && !io.WantTextInput;
+        const bool edgeArrowsAllowed = sceneControlsAllowed && g_edgeArrowsEnabled;
+        const float edgeUiScale = std::clamp(std::min(static_cast<float>(w) / 1380.0f,
+                                                       static_cast<float>(h) / 800.0f), 1.0f, 1.12f);
+        const float edgeDockScale = 1.0f + (edgeUiScale - 1.0f) * 0.65f;
+        const float edgeTopSafe = (16.0f + 46.0f + 22.0f) * edgeUiScale;
+        const float edgeDockTop = static_cast<float>(h) - (92.0f + 18.0f) * edgeDockScale - 18.0f * edgeUiScale;
+        const float edgeRadius = 18.0f * edgeUiScale;
+        const float edgeVisualMax = edgeRadius * 1.22f + 8.0f * edgeUiScale;
+        const float edgeMargin = std::max(38.0f * edgeUiScale, edgeVisualMax + 3.0f * edgeUiScale);
+        const float edgeCenterY = std::clamp((edgeTopSafe + edgeDockTop) * 0.5f,
+            edgeTopSafe + edgeRadius + 6.0f * edgeUiScale,
+            std::max(edgeTopSafe + edgeRadius + 6.0f * edgeUiScale,
+                     edgeDockTop - edgeRadius - 6.0f * edgeUiScale));
+        const float edgeRevealZone = 112.0f * edgeUiScale;
+        const float edgeLeftX = edgeMargin;
+        const float edgeRightX = static_cast<float>(w) - edgeMargin;
+        const bool edgeLeftWant = edgeArrowsAllowed && mouseX <= edgeRevealZone;
+        const bool edgeRightWant = edgeArrowsAllowed && mouseX >= static_cast<float>(w) - edgeRevealZone;
+        const auto edgePointerIn = [&](float cx, float cy, float radius) {
+            const float dx = static_cast<float>(mouseX) - cx;
+            const float dy = static_cast<float>(mouseY) - cy;
+            return dx * dx + dy * dy <= radius * radius;
+        };
+        const bool edgeLeftHover = edgeLeftWant && !io.WantCaptureMouse &&
+            edgePointerIn(edgeLeftX, edgeCenterY, edgeRadius + 4.0f * edgeUiScale);
+        const bool edgeRightHover = edgeRightWant && !io.WantCaptureMouse &&
+            edgePointerIn(edgeRightX, edgeCenterY, edgeRadius + 4.0f * edgeUiScale);
+        g_edgeArrowHovered = edgeLeftHover || edgeRightHover;
+        g_edgeArrowClicked = false;
+        if (g_edgeArrowHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            g_edgeArrowClicked = true;
+            const bool goStart = edgeLeftHover;
+            EdgeArrowState& st = goStart ? g_edgeArrowLeft : g_edgeArrowRight;
+            st.clickBounce = 1.0f;
+            const float maxScroll = (std::max)(0.0f, (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
+            const float target = goStart ? 0.0f : maxScroll;
+            const float direction = goStart ? -1.0f : 1.0f;
+            const float distance = std::abs(target - g_shelfScroll);
+            g_edgeScrollJumpActive = true;
+            g_edgeScrollJumpFrom = g_shelfScroll;
+            g_edgeScrollJumpTo = target;
+            g_edgeScrollJumpElapsed = 0.0f;
+            g_edgeScrollJumpDir = direction;
+            g_edgeScrollJumpTravelEnd = distance < 0.04f ? 0.0f : 0.72f;
+            g_edgeScrollJumpDuration = distance < 0.04f ? 0.34f
+                : std::clamp(0.34f + distance * 0.055f, 0.42f, 0.85f);
+            g_edgeScrollJumpOvershoot = std::min(kSpacing * 0.85f, 0.19f);
+            g_targetScroll = target;
+            lastActiveTime = now;
+        }
+        const auto updateEdgeArrowState = [&](EdgeArrowState& st, bool want, bool hover, bool pressed) {
+            const float visTarget = want ? 1.0f : 0.0f;
+            if (st.visibility != visTarget) {
+                st.visibility = Animation::follow(st.visibility, visTarget,
+                    Animation::followWeight(want ? 18.0f : 22.0f, dt), 0.001f);
+                lastActiveTime = now;
+            }
+            st.hover = Animation::follow(st.hover, hover ? 1.0f : 0.0f,
+                g_controlAnimation.hoverWeight, 0.001f);
+            st.press = Animation::follow(st.press, pressed ? 1.0f : 0.0f,
+                g_controlAnimation.pressWeight, 0.001f);
+            if (st.clickBounce > 0.0f) {
+                st.clickBounce = std::max(0.0f, st.clickBounce - dt * 4.8f);
+                lastActiveTime = now;
+            }
+            if (st.visibility > 0.001f || st.hover > 0.001f || st.press > 0.001f || st.clickBounce > 0.0f) {
+                lastActiveTime = now;
+            }
+        };
+        updateEdgeArrowState(g_edgeArrowLeft, edgeLeftWant, edgeLeftHover,
+            edgeLeftHover && ImGui::IsMouseDown(ImGuiMouseButton_Left));
+        updateEdgeArrowState(g_edgeArrowRight, edgeRightWant, edgeRightHover,
+            edgeRightHover && ImGui::IsMouseDown(ImGuiMouseButton_Left));
+
+        const float sliderDockRestY = static_cast<float>(h) - (92.0f + 18.0f) * edgeDockScale;
+        const float sliderMargin = 38.0f * edgeUiScale;
+        const float sliderLeft = sliderMargin;
+        const float sliderSpanW = std::max(1.0f, static_cast<float>(w) - 2.0f * sliderMargin);
+        const float shelfLineY = std::round(static_cast<float>(h) * 0.765f);
+        const float sliderY = shelfLineY;
+        const float sliderThumbBaseW = 46.0f * edgeUiScale;
+        const float sliderThumbBaseH = 7.0f * edgeUiScale;
+        const float sliderMaxScroll = (std::max)(0.0f,
+            (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
+        const bool sliderAllowed = sceneControlsAllowed && sliderMaxScroll > 0.001f;
+        if (!sliderAllowed) g_sliderDragging = false;
+        const float sliderHitHalfH = 14.0f * edgeUiScale;
+        const float sliderHoverHalfH = 26.0f * edgeUiScale;
+        const float sliderAreaLeft = sliderLeft - 24.0f * edgeUiScale;
+        const float sliderAreaRight = sliderLeft + sliderSpanW + 24.0f * edgeUiScale;
+        const bool sliderInSpan = mouseX >= sliderLeft && mouseX <= sliderLeft + sliderSpanW &&
+            mouseY >= sliderY - sliderHitHalfH && mouseY <= sliderY + sliderHitHalfH;
+        const bool sliderAreaHover = sliderAllowed && !io.WantCaptureMouse &&
+            mouseX >= sliderAreaLeft && mouseX <= sliderAreaRight &&
+            mouseY >= sliderY - sliderHoverHalfH && mouseY <= sliderY + sliderHoverHalfH;
+        const float sliderProgress = sliderMaxScroll > 0.001f
+            ? std::clamp(g_shelfScroll / sliderMaxScroll, 0.0f, 1.0f) : 0.0f;
+        const float sliderTravel = std::max(1.0f, sliderSpanW - sliderThumbBaseW);
+        const float sliderThumbX = sliderLeft + sliderProgress * sliderTravel;
+        const bool sliderOnThumb = mouseX >= sliderThumbX - 8.0f * edgeUiScale &&
+            mouseX <= sliderThumbX + sliderThumbBaseW + 8.0f * edgeUiScale;
+        g_sliderHovered = sliderAllowed && !io.WantCaptureMouse && sliderInSpan;
+        if (g_sliderHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            g_sliderDragging = true;
+            g_sliderGrabOffset = sliderOnThumb
+                ? static_cast<float>(mouseX) - sliderThumbX
+                : sliderThumbBaseW * 0.5f;
+            lastActiveTime = now;
+        }
+        if (g_sliderDragging) {
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || !sliderAllowed) {
+                g_sliderDragging = false;
+            } else {
+                const float thumbX = std::clamp(static_cast<float>(mouseX) - g_sliderGrabOffset,
+                    sliderLeft, sliderLeft + sliderTravel);
+                const float progress = (thumbX - sliderLeft) / sliderTravel;
+                g_targetScroll = progress * sliderMaxScroll;
+                g_edgeScrollJumpActive = false;
+                lastActiveTime = now;
+            }
+        }
+        const bool sliderScrollActive = g_edgeScrollJumpActive || g_sliderDragging ||
+            std::abs(g_shelfScroll - g_targetScroll) > 0.001f || (now - g_lastScrollTime < 0.6);
+        const bool sliderWantVisible = sliderAllowed &&
+            (sliderAreaHover || g_sliderHovered || g_sliderDragging || sliderScrollActive);
+        const float sliderVisTarget = sliderWantVisible ? 1.0f : 0.0f;
+        if (g_sliderVisibility != sliderVisTarget) {
+            g_sliderVisibility = Animation::advance(g_sliderVisibility, sliderVisTarget,
+                dt / (sliderWantVisible ? 0.18f : 0.22f));
+            if (std::abs(g_sliderVisibility - sliderVisTarget) <= 0.001f) {
+                g_sliderVisibility = sliderVisTarget;
+            }
+            lastActiveTime = now;
+        }
+        g_sliderHoverAnim = Animation::follow(g_sliderHoverAnim,
+            (g_sliderHovered || g_sliderDragging) ? 1.0f : 0.0f,
+            g_controlAnimation.hoverWeight, 0.001f);
+        g_sliderDragAnim = Animation::follow(g_sliderDragAnim,
+            g_sliderDragging ? 1.0f : 0.0f,
+            g_controlAnimation.pressWeight, 0.001f);
+        if (g_sliderVisibility > 0.001f || g_sliderVisibility != sliderVisTarget ||
+            g_sliderHoverAnim > 0.001f || g_sliderDragAnim > 0.001f) {
+            lastActiveTime = now;
+        }
+
         // Скролл полки мышью и плавный автоскролл у краёв (отключён, когда открыт режим осмотра задней стороны бокса)
-        if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_visibleIndices.empty() && !g_roulette.active && g_inspectProgress < 0.1f) {
+        if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_edgeArrowHovered && !g_edgeArrowClicked &&
+            !g_sliderHovered && !g_sliderDragging && !g_visibleIndices.empty() && !g_roulette.active && g_inspectProgress < 0.1f) {
             if (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+                g_edgeScrollJumpActive = false;
                 g_targetScroll -= io.MouseDelta.x * 0.0045f;
                 lastActiveTime = now;
             } else if (mouseY > 85 && mouseY < h - 115) {
                 float edgeZone = 85.0f;
                 if (mouseX < edgeZone && mouseX >= 0) {
                     float factor = (edgeZone - static_cast<float>(mouseX)) / edgeZone;
+                    g_edgeScrollJumpActive = false;
                     g_targetScroll -= factor * 1.35f * dt;
                     lastActiveTime = now;
                 } else if (mouseX > w - edgeZone && mouseX <= w) {
                     float factor = (static_cast<float>(mouseX) - (w - edgeZone)) / edgeZone;
+                    g_edgeScrollJumpActive = false;
                     g_targetScroll += factor * 1.35f * dt;
                     lastActiveTime = now;
                 }
@@ -1270,29 +1468,61 @@ int runApplication() {
         const float prevShelfScroll = g_shelfScroll;
         bool isScrolling = false;
         if (removalPhase != RemovalPhase::Idle) {
+            g_edgeScrollJumpActive = false;
             g_targetScroll = g_shelfScroll;
         } else if (!g_visibleIndices.empty()) {
             float maxScroll = (std::max)(0.0f, (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
             const float overscroll = kSpacing * 1.5f;
-            g_targetScroll = std::clamp(g_targetScroll, -overscroll, maxScroll + overscroll);
-
-            // Мягкий возврат (rubber band / spring back) при выходе за пределы крайних обложек
-            const float scrollBoundary = std::clamp(g_targetScroll, 0.0f, maxScroll);
-            if (g_targetScroll != scrollBoundary) {
-                g_targetScroll = Animation::follow(g_targetScroll, scrollBoundary,
-                                                   Animation::followWeight(10.0f, dt), 0.0005f);
-            }
-
-            float diffScroll = g_targetScroll - g_shelfScroll;
-            if (std::abs(diffScroll) > 0.0001f) {
-                g_shelfScroll = Animation::follow(g_shelfScroll, g_targetScroll,
-                                                  Animation::followWeight(13.5f, dt), 0.0001f);
+            if (g_edgeScrollJumpActive) {
+                g_edgeScrollJumpTo = std::clamp(g_edgeScrollJumpTo, 0.0f, maxScroll);
+                g_edgeScrollJumpElapsed += dt;
+                const float p = std::clamp(g_edgeScrollJumpElapsed /
+                    std::max(g_edgeScrollJumpDuration, 0.01f), 0.0f, 1.0f);
+                float value;
+                if (g_edgeScrollJumpTravelEnd > 0.0f && p <= g_edgeScrollJumpTravelEnd) {
+                    const float travelP = std::clamp(p / g_edgeScrollJumpTravelEnd, 0.0f, 1.0f);
+                    value = g_edgeScrollJumpFrom + (g_edgeScrollJumpTo - g_edgeScrollJumpFrom) *
+                        Animation::smootherStep(travelP);
+                } else {
+                    const float bounceP = g_edgeScrollJumpTravelEnd > 0.0f
+                        ? (p - g_edgeScrollJumpTravelEnd) / (1.0f - g_edgeScrollJumpTravelEnd)
+                        : p;
+                    const float bump = std::sin(3.14159265f * std::clamp(bounceP, 0.0f, 1.0f));
+                    value = g_edgeScrollJumpTo + g_edgeScrollJumpDir *
+                        g_edgeScrollJumpOvershoot * bump * bump;
+                }
+                g_shelfScroll = value;
+                g_targetScroll = g_edgeScrollJumpTo;
                 isScrolling = true;
                 lastActiveTime = now;
+                if (p >= 1.0f) {
+                    g_edgeScrollJumpActive = false;
+                    g_shelfScroll = g_edgeScrollJumpTo;
+                    g_targetScroll = g_edgeScrollJumpTo;
+                    isScrolling = false;
+                }
             } else {
-                g_shelfScroll = g_targetScroll;
+                g_targetScroll = std::clamp(g_targetScroll, -overscroll, maxScroll + overscroll);
+
+                // Мягкий возврат (rubber band / spring back) при выходе за пределы крайних обложек
+                const float scrollBoundary = std::clamp(g_targetScroll, 0.0f, maxScroll);
+                if (g_targetScroll != scrollBoundary) {
+                    g_targetScroll = Animation::follow(g_targetScroll, scrollBoundary,
+                                                       Animation::followWeight(10.0f, dt), 0.0005f);
+                }
+
+                float diffScroll = g_targetScroll - g_shelfScroll;
+                if (std::abs(diffScroll) > 0.0001f) {
+                    g_shelfScroll = Animation::follow(g_shelfScroll, g_targetScroll,
+                                                      Animation::followWeight(13.5f, dt), 0.0001f);
+                    isScrolling = true;
+                    lastActiveTime = now;
+                } else {
+                    g_shelfScroll = g_targetScroll;
+                }
             }
         } else {
+            g_edgeScrollJumpActive = false;
             g_targetScroll = 0.0f;
             g_shelfScroll = 0.0f;
         }
@@ -1300,7 +1530,9 @@ int runApplication() {
 
         if (g_roulette.active) {
             hoverIndex = g_roulette.currentTrack;
-        } else if (io.WantCaptureMouse || g_visibleIndices.empty() || mouseY < 75.0 || g_inspectProgress > 0.1f) {
+        } else if (io.WantCaptureMouse || g_edgeArrowHovered || g_edgeArrowClicked ||
+                   g_sliderHovered || g_sliderDragging ||
+                   g_visibleIndices.empty() || mouseY < 75.0 || g_inspectProgress > 0.1f) {
             hoverIndex = -1;
             cachedPickIndex = -1;
         } else if (mouseMoved || isScrolling || libraryChanged || visibleTracksChanged) {
@@ -1349,8 +1581,10 @@ int runApplication() {
             removal.slot = slot == g_visibleIndices.end() ? -1 : static_cast<int>(slot - g_visibleIndices.begin());
         }
 
-        if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_roulette.active &&
-            !g_lyricsInspectMode && g_inspectProgress < 0.01f && hoverIndex >= 0 &&
+        if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_edgeArrowHovered &&
+            !g_edgeArrowClicked && !g_sliderHovered && !g_sliderDragging &&
+            !g_roulette.active && !g_lyricsInspectMode &&
+            g_inspectProgress < 0.01f && hoverIndex >= 0 &&
             ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             removalPhase = RemovalPhase::Pressed;
             pressPosition = ImVec2(static_cast<float>(mouseX), static_cast<float>(mouseY));
@@ -1819,7 +2053,112 @@ int runApplication() {
         drawMiniLyricsUI(MiniLyricsUIContext{g_activePlayingTrack, currentThemeAccent, audio,
             renderer, g_shelfScroll, g_targetScroll, shelfScrollVelocity,
             static_cast<int>(g_visibleIndices.size()), lastShelfHover,
-            now, lastActiveTime, dt, w, h, dockRestY, themeEase, miniLyricsSuppressed, io});
+            now, lastActiveTime, dt, w, h, dockRestY, themeEase, miniLyricsSuppressed,
+            g_sliderHovered || g_sliderDragging, io});
+
+        const auto drawEdgeArrow = [&](const EdgeArrowState& st, bool left, float cx, float cy) {
+            if (st.visibility <= 0.001f) return;
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const float vis = Animation::smoothStep(std::clamp(st.visibility, 0.0f, 1.0f));
+            const float slide = (1.0f - vis) * (left ? -6.0f : 6.0f) * edgeUiScale;
+            const float bounce = std::sin(st.clickBounce * 3.14159265f);
+            const float scaleFactor = (0.84f + 0.16f * vis) *
+                (1.0f + st.hover * 0.08f - st.press * 0.10f + bounce * 0.10f);
+            const float radius = edgeRadius * scaleFactor;
+            const ImVec2 center(
+                std::round(std::clamp(cx + slide, edgeVisualMax, static_cast<float>(w) - edgeVisualMax)),
+                std::round(cy));
+            const ImVec4 accent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f);
+
+            dl->AddCircleFilled(center, radius + 3.0f * edgeUiScale,
+                ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.16f * vis)), 48);
+            dl->AddCircleFilled(center, radius + 7.0f * edgeUiScale,
+                ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, 0.16f * st.hover * vis)), 48);
+
+            ImVec4 surface = CalmGlassSurface(themeEase, (0.72f + 0.16f * st.hover) * vis, false);
+            surface.x = surface.x * 0.90f + accent.x * 0.10f;
+            surface.y = surface.y * 0.90f + accent.y * 0.10f;
+            surface.z = surface.z * 0.90f + accent.z * 0.10f;
+            dl->AddCircleFilled(center, radius, ImGui::GetColorU32(surface), 48);
+
+            const ImVec4 border = CalmGlassBorder(themeEase, (0.68f + 0.24f * st.hover) * vis);
+            dl->AddCircle(center, radius, ImGui::GetColorU32(border), 48, 1.25f * edgeUiScale);
+            dl->AddCircle(center, radius - 1.8f * edgeUiScale,
+                ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, (0.08f + 0.06f * st.hover) * vis)),
+                48, 1.0f * edgeUiScale);
+
+            const ImVec4 ink = ImLerp(ImVec4(0.93f, 0.95f, 0.98f, 1.0f),
+                ImVec4(0.14f, 0.16f, 0.20f, 1.0f), themeEase);
+            const ImU32 inkColor = ImGui::GetColorU32(
+                ImVec4(ink.x, ink.y, ink.z, vis * (0.88f + 0.12f * st.hover)));
+            const float direction = left ? -1.0f : 1.0f;
+            const float shift = direction * (st.hover * 1.6f + bounce * 2.8f) * edgeUiScale;
+            const ImVec2 c2(center.x + shift, center.y);
+            const float iconSize = radius * 0.44f;
+            const float tipX = c2.x + direction * iconSize * 0.58f;
+            const float backX = c2.x - direction * iconSize * 0.46f;
+            const ImVec2 chevron[3] = {
+                ImVec2(backX, c2.y - iconSize * 0.78f),
+                ImVec2(tipX, c2.y),
+                ImVec2(backX, c2.y + iconSize * 0.78f),
+            };
+            dl->AddPolyline(chevron, 3, inkColor, ImDrawFlags_None, 2.4f * edgeUiScale);
+        };
+        drawEdgeArrow(g_edgeArrowLeft, true, edgeLeftX, edgeCenterY);
+        drawEdgeArrow(g_edgeArrowRight, false, edgeRightX, edgeCenterY);
+
+        if (g_sliderVisibility > 0.001f && sliderMaxScroll > 0.001f) {
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const float vis = Animation::smoothStep(std::clamp(g_sliderVisibility, 0.0f, 1.0f));
+            const float hover = std::clamp(g_sliderHoverAnim, 0.0f, 1.0f);
+            const float drag = std::clamp(g_sliderDragAnim, 0.0f, 1.0f);
+            const float thumbW = sliderThumbBaseW * (1.0f + 0.05f * hover + 0.08f * drag);
+            const float thumbH = sliderThumbBaseH * (1.0f + 0.18f * hover + 0.32f * drag);
+            const float progress = std::clamp(g_shelfScroll / sliderMaxScroll, 0.0f, 1.0f);
+            const float travel = std::max(1.0f, sliderSpanW - thumbW);
+            float centerX = sliderLeft + thumbW * 0.5f + progress * travel;
+            centerX = std::clamp(centerX, sliderLeft + thumbW * 0.5f,
+                sliderLeft + sliderSpanW - thumbW * 0.5f);
+            const ImVec2 center(std::round(centerX), std::round(sliderY));
+            const float halfW = thumbW * 0.5f;
+            const float halfH = thumbH * 0.5f;
+            const float rounding = halfH;
+            const ImVec4 accent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f);
+
+            dl->AddRectFilled(
+                ImVec2(center.x - halfW - 1.0f * edgeUiScale, center.y - halfH + 1.0f * edgeUiScale),
+                ImVec2(center.x + halfW + 1.0f * edgeUiScale, center.y + halfH + 2.0f * edgeUiScale),
+                ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.14f * vis)), rounding + 1.0f * edgeUiScale);
+            const float glow = std::min(1.0f, hover + drag);
+            dl->AddRectFilled(
+                ImVec2(center.x - halfW - (3.0f + 0.8f * glow) * edgeUiScale,
+                       center.y - halfH - (3.0f + 0.8f * glow) * edgeUiScale),
+                ImVec2(center.x + halfW + (3.0f + 0.8f * glow) * edgeUiScale,
+                       center.y + halfH + (3.0f + 0.8f * glow) * edgeUiScale),
+                ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, (0.05f + 0.11f * glow) * vis)),
+                rounding + (3.0f + 0.8f * glow) * edgeUiScale);
+            const ImVec2 thumbMin(center.x - halfW, center.y - halfH);
+            const ImVec2 thumbMax(center.x + halfW, center.y + halfH);
+            ImVec4 surface = GlassOverlaySurface(themeEase, currentThemeAccent);
+            surface.x = surface.x * 0.76f + accent.x * 0.24f;
+            surface.y = surface.y * 0.76f + accent.y * 0.24f;
+            surface.z = surface.z * 0.76f + accent.z * 0.24f;
+            surface.w = std::min(0.94f, (0.86f + 0.05f * hover + 0.05f * drag) * vis);
+            DrawFrostedBackdropSurface(*dl, thumbMin, thumbMax, rounding, 0,
+                surface, vis, w, h);
+            ImVec4 border = CalmGlassBorder(themeEase, (1.0f + 0.25f * hover) * vis);
+            border.x = border.x * 0.55f + accent.x * 0.45f;
+            border.y = border.y * 0.55f + accent.y * 0.45f;
+            border.z = border.z * 0.55f + accent.z * 0.45f;
+            border.w = (0.42f + 0.18f * hover + 0.12f * drag) * vis;
+            dl->AddRect(thumbMin, thumbMax, ImGui::GetColorU32(border),
+                rounding, 0, 1.15f * edgeUiScale);
+            dl->AddRectFilled(
+                ImVec2(center.x - halfW + rounding * 0.45f, center.y + halfH - 2.0f * edgeUiScale),
+                ImVec2(center.x + halfW - rounding * 0.45f, center.y + halfH - 1.15f * edgeUiScale),
+                ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, (0.22f + 0.16f * hover) * vis)),
+                0.5f * edgeUiScale);
+        }
 
         // ------------------ 5. КЛИКИ ПО БОКСАМ И КОНТЕКСТНОЕ МЕНЮ ПО ПКМ ------------------
         if (!io.WantCaptureMouse && !g_roulette.active && mouseY >= 72.0) {
@@ -1832,7 +2171,9 @@ int runApplication() {
                         lastActiveTime = now;
                     }
                 }
-            } else if (removalPhase == RemovalPhase::Idle && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+            } else if (removalPhase == RemovalPhase::Idle && !g_edgeArrowHovered &&
+                       !g_edgeArrowClicked && !g_sliderHovered && !g_sliderDragging &&
+                       ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
                        glm::length(glm::vec2(io.MouseDelta.x, io.MouseDelta.y)) < 2.0f) {
                 g_contextMenuTrack = hoverIndex;
                 constexpr float edgeGap = 8.0f;

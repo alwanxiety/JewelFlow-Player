@@ -1473,7 +1473,8 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         const float hitBottom = sideAnimatedBlockTop + sideAnimatedBlockH + padY;
         const bool mouseIn = io.MousePos.x >= hitLeft && io.MousePos.x <= hitRight &&
                              io.MousePos.y >= hitTop && io.MousePos.y <= hitBottom;
-        hovered = targetVisible && vis > 0.35f && mouseIn && !io.WantCaptureMouse;
+        hovered = targetVisible && vis > 0.35f && mouseIn && !io.WantCaptureMouse &&
+                  !ctx.pointerBlocked;
     } else {
         const float hitHalfW = contentW * 0.5f + 18.0f;
         const float hitTop = blockTop - 8.0f;
@@ -1481,7 +1482,8 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         const bool mouseIn = io.MousePos.x >= static_cast<float>(w) * 0.5f - hitHalfW &&
                              io.MousePos.x <= static_cast<float>(w) * 0.5f + hitHalfW &&
                              io.MousePos.y >= hitTop && io.MousePos.y <= hitBottom;
-        hovered = targetVisible && vis > 0.35f && mouseIn && !io.WantCaptureMouse;
+        hovered = targetVisible && vis > 0.35f && mouseIn && !io.WantCaptureMouse &&
+                  !ctx.pointerBlocked;
     }
     if (hovered) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);

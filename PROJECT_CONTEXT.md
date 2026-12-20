@@ -2,7 +2,7 @@
 
 Служебный технический контекст для агентов, продолжающих разработку JewelFlow Player.
 Документ составлен по истории разработки и актуальному состоянию рабочей копии на 2026-12-19.
-Последний опубликованный релиз: `v1.4.1` (тег `v1.4.1`), remote git называется `main`.
+Последний опубликованный релиз: `v1.4.2` (тег `v1.4.2`), remote git называется `main`.
 Документ не является частью кода приложения и не должен влиять на сборку или поведение плеера.
 
 Важно: в корне проекта лежат локальные секреты/пользовательские данные (`credentials.json`,
@@ -52,11 +52,17 @@ JewelFlow Player — нативный Windows-плеер локальной и �
 
 ### Текущая версия
 
-- `CMakeLists.txt`: `project(JewelPlayer VERSION 1.4.1 LANGUAGES CXX C)`.
-- Последний релиз на GitHub: **v1.4.1**, тег `v1.4.1`, URL:
-  `https://github.com/alwanxiety/JewelFlow-Player/releases/tag/v1.4.1`.
-- В `v1.4.1` вошла стабилизация после `v1.4.0`: защищённое DPAPI-хранение токена
-  Яндекса и исправленный logout, POST `/auth` с generation, отмена/очистка загрузок
+- `CMakeLists.txt`: `project(JewelPlayer VERSION 1.4.2 LANGUAGES CXX C)`.
+- Последний релиз на GitHub: **v1.4.2**, тег `v1.4.2`, URL:
+  `https://github.com/alwanxiety/JewelFlow-Player/releases/tag/v1.4.2`.
+- В `v1.4.2` вошли: кнопки-стрелки перехода к началу/концу библиотеки у краёв окна
+  и тумблер «Стрелки у краёв» в настройках (`edgeArrows` в `settings.cfg`),
+  минималистичный ползунок библиотеки на линии полки с матовым размытым фоном,
+  акцентными цветами, плавным появлением/скрытием и расширенной зоной появления,
+  прокрутка полки к концу списка при запуске и блокировка кликов мини-караоке под
+  ползунком.
+- Предыдущий релиз `v1.4.1` включал стабилизацию после `v1.4.0`: защищённое DPAPI-хранение
+  токена Яндекса и исправленный logout, POST `/auth` с generation, отмена/очистка загрузок
   VK Music и FFmpeg HLS remux, согласованная ошибка для сырого AAC, оптимизация и
   кооперативная отмена анализа нормализации с уплотнением кэша, исправление
   crossfade при паузе и своевременное скрытие бокового мини-караоке, регрессионные
@@ -1368,7 +1374,7 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
 - Для VK/звука: при желании ffmpeg для HLS-remux (не обязателен для MP3/AAC);
   Edge/Chrome для Playwright-входа VK; права администратора для Zapret/UAC
   SoundCloud.
-- CMake-проект (`project(JewelPlayer VERSION 1.4.1 LANGUAGES CXX C)`, C++20,
+- CMake-проект (`project(JewelPlayer VERSION 1.4.2 LANGUAGES CXX C)`, C++20,
   `WIN32` target `JewelPlayer`): FetchContent GLFW 3.4, GLM 1.0.1, GLAD master,
   ImGui v1.90.4, FreeType VER-2-13-3, stb master. Подключаются `WIN32`/libs:
   `freetype`, `glfw`, `glm::glm`, `opengl32`, `comdlg32`, `gdi32`, `shell32`,
@@ -1378,7 +1384,7 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
   `jewelflow.rc`, `resources/jewelflow.ico` → build; `target_sources(JewelPlayer
   PRIVATE jewelflow.rc)`. `resources/jewelflow.rc.in` содержит `GLFW_ICON ICON`,
   `IDI_APP_ICON ICON`, `VS_VERSION_INFO`: ProductName/FileDescription `JewelFlow
-  Player`, CompanyName `JewelFlow`, FileVersion/ProductVersion `1.4.1.0`,
+  Player`, CompanyName `JewelFlow`, FileVersion/ProductVersion `1.4.2.0`,
   OriginalFilename `JewelPlayer.exe`. Иконка приложения — последняя версия
   `JewelFlow-Soft.ico` (светло-серый rounded square с J/play), пользователь просил
   заменить ею `JewelFlow-Matte`/первую розовую; файлы `resources/jewelflow.ico` и
@@ -1434,7 +1440,7 @@ git diff --check
   запуске распакует runtime в `%LOCALAPPDATA%/JewelFlow/runtime/<id>`).
 - Проверка версии/иконки: `Get-Item cmake-build-release\JewelPlayer.exe |
   Select-Object -ExpandProperty VersionInfo` (ProductName/FileDescription JewelFlow
-  Player, CompanyName JewelFlow, версия 1.4.1.0), `ExtractAssociatedIcon`/PowerShell
+  Player, CompanyName JewelFlow, версия 1.4.2.0), `ExtractAssociatedIcon`/PowerShell
   для проверки иконки. SMTC-идентификация проверялась через WinRT
   `GlobalSystemMediaTransportControlsSessionManager` (`SourceAppUserModelId =
   JewelFlow.Player`), `Get-StartApps` и ярлык меню «Пуск».
@@ -1645,9 +1651,10 @@ git diff --check
 
 ### Статус git и сборки (на 2026-12-20)
 
-- Ветка/remote: `main`, релиз `v1.4.1`; рабочее дерево после релизного коммита чистое.
-- Перед релизом `v1.4.1` стабилизационные изменения закоммичены в `f8892d2`;
-  `v1.4.0` остался на `16ddf3b`.
+- Ветка/remote: `main`, релиз `v1.4.2`; рабочее дерево после релизного коммита чистое.
+- Релиз `v1.4.2` включил кнопки-стрелки у краёв и тумблер их отключения, ползунок
+  библиотеки на линии полки и прокрутку к концу списка при запуске; `v1.4.1`
+  остался на `0b9b23e`, `v1.4.0` — на `16ddf3b`.
 - Release-сборка `JewelPlayer.exe` + `jewelflow_tests` собрана заново, встроенный
   `ym_bridge.exe` пересобран PyInstaller с `--collect-all playwright`.
 - Release-сборка после последних inline-изменений успешно собиралась,

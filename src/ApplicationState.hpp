@@ -82,6 +82,7 @@ extern ImFont* g_fontUiBadge;
 extern bool g_showSettingsWindow;
 extern float g_settingsAnimProgress;
 extern bool g_miniLyricsEnabled;
+extern bool g_edgeArrowsEnabled;
 extern double g_noticeUntil;
 
 void showNotice(std::string message);

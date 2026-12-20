@@ -187,6 +187,10 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
+                if (settingsToggle("Стрелки у краёв", "Показывать кнопки перехода к началу и концу библиотеки у краёв окна.", "##EdgeArrowsToggle", g_edgeArrowsEnabled)) {
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
 
                 category("Графика");
                 float aaControlHeight = 35.0f;

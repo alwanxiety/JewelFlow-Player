@@ -70,6 +70,7 @@ struct MiniLyricsUIContext {
     float dockTopY;
     float themeEase;
     bool suppressed;
+    bool pointerBlocked;
     ImGuiIO& io;
 };
 
