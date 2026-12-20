@@ -16,7 +16,7 @@ struct TrackData {
     bool hasEmbeddedLyrics = false;
     std::wstring searchKeyLower;
     std::wstring coverImagePath;
-    glm::vec3 accentColor{0.96f, 0.22f, 0.38f};
+    glm::vec3 accentColor{0.52f, 0.53f, 0.55f};
     GLuint badgeTex = 0;
     bool hasRealCover = false;
 };

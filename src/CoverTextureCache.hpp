@@ -13,11 +13,12 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 class CoverTextureCache {
 public:
     using Prepare = std::function<PreparedCover(const std::wstring&)>;
-    explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024);
+    explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024, size_t workerCount = 1);
     void init();
     void update(std::span<const std::wstring_view> paths);
     size_t textureBytesInUse() const { return m_textureBytes; }
@@ -52,6 +53,11 @@ private:
         PreparedCover cover;
     };
 
+    struct InFlight {
+        std::wstring path;
+        bool discard = false;
+    };
+
     void run(std::stop_token stop);
     void trim();
 
@@ -67,9 +73,8 @@ private:
     std::condition_variable_any m_ready;
     std::deque<std::wstring> m_jobs;
     std::deque<Decoded> m_decoded;
-    std::wstring m_decoding;
-    bool m_discardCurrent = false;
+    std::vector<InFlight> m_decoding;
     Prepare m_prepare;
     const size_t m_budget;
-    std::jthread m_worker{[this](std::stop_token stop) { run(stop); }};
+    std::vector<std::jthread> m_workers;
 };

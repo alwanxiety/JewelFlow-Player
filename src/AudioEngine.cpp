@@ -9,7 +9,14 @@
 #include "Metadata.hpp"
 #include "Logger.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <windows.h>
 
 static ma_decoding_backend_vtable* s_platformDecoders[] = {&g_mediaFoundationDecoder};
 
@@ -23,6 +30,7 @@ struct AudioEngine::PreparedTrack {
     float duration = 0.0f;
     uint64_t frames = 0;
     uint64_t generation = 0;
+    float normalizationGain = 1.0f;
 
     ~PreparedTrack() { if (sound) destroySound(sound); }
 };
@@ -124,7 +132,6 @@ void AudioEngine::processAudio(float* pFramesOut, uint64_t frameCount) {
     for (uint64_t i = 0; i < frameCount; ++i) {
         for (int chIdx = 0; chIdx < 2; ++chIdx) {
             float x = pFramesOut[i * 2 + chIdx];
-
             auto& ch = m_dspChannels[chIdx];
 
             // 1) Выделение высокочастотного спектра (HP biquad)
@@ -215,12 +222,14 @@ void AudioEngine::retireSound(ma_sound*& sound) {
 
 void AudioEngine::cleanupFadingSound() {
     retireSound(m_fadingSound);
+    m_fadingSoundNormGain = 1.0f;
 }
 
 void AudioEngine::update() {
     if (m_fadingSound) {
         if (ma_sound_is_playing(m_fadingSound) == MA_FALSE) {
             retireSound(m_fadingSound);
+            m_fadingSoundNormGain = 1.0f;
         }
     }
 }
@@ -285,6 +294,184 @@ void AudioEngine::loadWorker(std::stop_token stop) {
     }
 }
 
+struct NormalizationCacheEntry {
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    float gain = 1.0f;
+};
+
+struct NormalizationCache {
+    std::mutex mutex;
+    bool loaded = false;
+    std::unordered_map<std::wstring, NormalizationCacheEntry> entries;
+};
+
+static NormalizationCache g_normalizationCache;
+
+static std::wstring normalizationCacheKey(const std::wstring& widePath) {
+    return std::filesystem::path(widePath).lexically_normal().wstring();
+}
+
+static std::filesystem::path normalizationCachePath() {
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        return std::filesystem::path(exePath).parent_path() / L"normalization-cache-v2.txt";
+    }
+    return std::filesystem::current_path() / L"normalization-cache-v2.txt";
+}
+
+static void loadNormalizationCacheLocked() {
+    if (g_normalizationCache.loaded) return;
+    g_normalizationCache.loaded = true;
+    std::ifstream in(normalizationCachePath(), std::ios::binary);
+    if (!in.is_open()) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        const size_t t3 = line.find('\t', t2 + 1);
+        if (t3 == std::string::npos) continue;
+        try {
+            NormalizationCacheEntry entry;
+            entry.size = std::stoull(line.substr(0, t1));
+            entry.mtime = std::stoll(line.substr(t1 + 1, t2 - t1 - 1));
+            entry.gain = std::stof(line.substr(t2 + 1, t3 - t2 - 1));
+            const std::string utf8Path = line.substr(t3 + 1);
+            const std::wstring key = normalizationCacheKey(MetadataParser::utf8ToWide(utf8Path));
+            g_normalizationCache.entries[key] = entry;
+        } catch (...) {
+        }
+    }
+}
+
+static bool lookupNormalizationGain(const std::wstring& key, uint64_t size, int64_t mtime, float& gain) {
+    std::lock_guard lock(g_normalizationCache.mutex);
+    loadNormalizationCacheLocked();
+    const auto it = g_normalizationCache.entries.find(key);
+    if (it == g_normalizationCache.entries.end()) return false;
+    if (it->second.size != size || it->second.mtime != mtime) return false;
+    gain = it->second.gain;
+    return true;
+}
+
+static void storeNormalizationGain(const std::wstring& key, uint64_t size, int64_t mtime, float gain) {
+    std::lock_guard lock(g_normalizationCache.mutex);
+    loadNormalizationCacheLocked();
+    g_normalizationCache.entries[key] = {size, mtime, gain};
+    std::ofstream out(normalizationCachePath(), std::ios::binary | std::ios::app);
+    if (!out.is_open()) return;
+    out << size << '\t' << mtime << '\t' << gain << '\t'
+        << MetadataParser::wideToUtf8(key) << "\n";
+}
+
+static float analyzeTrackNormalizationGain(const std::wstring& widePath, bool useMediaFoundation) {
+    const std::wstring cacheKey = normalizationCacheKey(widePath);
+    uint64_t fileSize = 0;
+    int64_t fileMtime = 0;
+    bool hasStamp = false;
+    {
+        std::error_code ec;
+        const uint64_t size = std::filesystem::file_size(cacheKey, ec);
+        if (!ec) {
+            const auto writeTime = std::filesystem::last_write_time(cacheKey, ec);
+            if (!ec) {
+                fileSize = size;
+                fileMtime = static_cast<int64_t>(writeTime.time_since_epoch().count());
+                hasStamp = true;
+            }
+        }
+    }
+    if (hasStamp) {
+        float cachedGain = 1.0f;
+        if (lookupNormalizationGain(cacheKey, fileSize, fileMtime, cachedGain)) {
+            return cachedGain;
+        }
+    }
+    const auto analysisStart = std::chrono::steady_clock::now();
+    const std::string utf8Path = MetadataParser::wideToUtf8(widePath);
+    const auto cacheResult = [&](float gain) {
+        if (hasStamp) storeNormalizationGain(cacheKey, fileSize, fileMtime, gain);
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - analysisStart).count();
+        AppLog("[AudioEngine] Normalization analysis: " + utf8Path + " -> gain=" +
+               std::to_string(gain) + " in " + std::to_string(elapsedMs) + " ms");
+        return gain;
+    };
+
+    ma_decoder decoder;
+    auto decoderConfig = ma_decoder_config_init(ma_format_f32, 2, 0);
+    if (useMediaFoundation) {
+        decoderConfig.ppCustomBackendVTables = s_platformDecoders;
+        decoderConfig.customBackendCount = 1;
+    }
+    if (ma_decoder_init_file_w(widePath.c_str(), &decoderConfig, &decoder) != MA_SUCCESS) {
+        return cacheResult(1.0f);
+    }
+
+    const ma_uint32 sampleRate = decoder.outputSampleRate > 0 ? decoder.outputSampleRate : 44100;
+    const uint64_t blockFrames = std::max<uint64_t>(1, static_cast<uint64_t>(sampleRate) / 2);
+    std::vector<double> blockPowers;
+    double totalPeak = 0.0;
+    double blockSum = 0.0;
+    uint64_t blockCount = 0;
+    float buffer[4096 * 2];
+    ma_uint64 framesRead = 0;
+    while (ma_decoder_read_pcm_frames(&decoder, buffer, 4096, &framesRead) == MA_SUCCESS && framesRead > 0) {
+        for (ma_uint64 i = 0; i < framesRead; ++i) {
+            const float left = buffer[i * 2];
+            const float right = buffer[i * 2 + 1];
+            const float peak = std::max(std::abs(left), std::abs(right));
+            if (peak > totalPeak) totalPeak = peak;
+            blockSum += 0.5 * (static_cast<double>(left) * left + static_cast<double>(right) * right);
+            if (++blockCount >= blockFrames) {
+                blockPowers.push_back(blockSum / static_cast<double>(blockCount));
+                blockSum = 0.0;
+                blockCount = 0;
+            }
+        }
+    }
+    if (blockCount > 0) {
+        blockPowers.push_back(blockSum / static_cast<double>(blockCount));
+    }
+    ma_decoder_uninit(&decoder);
+
+    if (totalPeak <= 1e-5 || blockPowers.empty()) return cacheResult(1.0f);
+    double maxBlockPower = 0.0;
+    for (double power : blockPowers) maxBlockPower = std::max(maxBlockPower, power);
+    double gatedPower = 0.0;
+    size_t gatedCount = 0;
+    for (double power : blockPowers) {
+        const float blockRms = static_cast<float>(std::sqrt(std::max(power, 0.0)));
+        if (blockRms > 0.003f && power > 0.1 * maxBlockPower) {
+            gatedPower += power;
+            ++gatedCount;
+        }
+    }
+    if (gatedCount == 0) return cacheResult(1.0f);
+
+    const float rms = static_cast<float>(std::sqrt(gatedPower / static_cast<double>(gatedCount)));
+    // Целевой уровень громкости: около -12.4 dBFS RMS до мастер-громкости.
+    constexpr double kTargetRms = 0.24;
+    double gain = kTargetRms / rms;
+    if (totalPeak * gain > 0.98) gain = 0.98 / totalPeak;
+    gain = std::clamp(gain, 0.25, 4.0);
+    return cacheResult(static_cast<float>(gain));
+}
+
+std::future<float> AudioEngine::precomputeNormalizationGainAsync(const std::wstring& widePath) const {
+    const bool useMediaFoundation = m_mediaFoundationStarted;
+    return std::async(std::launch::async, [widePath, useMediaFoundation]() {
+        try {
+            return analyzeTrackNormalizationGain(widePath, useMediaFoundation);
+        } catch (...) {
+            return 1.0f;
+        }
+    });
+}
+
 void AudioEngine::prepareFile(PreparedTrack& track, const std::wstring& widePath) {
     std::string utf8Path = MetadataParser::wideToUtf8(widePath);
     ma_sound* newSound = new ma_sound();
@@ -328,7 +515,9 @@ void AudioEngine::prepareFile(PreparedTrack& track, const std::wstring& widePath
         }
     }
 
-    AppLog("[AudioEngine] Sound initialized. Duration=" + std::to_string(newDuration) + "s, frames=" + std::to_string(newFrames));
+    track.normalizationGain = analyzeTrackNormalizationGain(widePath, m_mediaFoundationStarted);
+    AppLog("[AudioEngine] Sound initialized. Duration=" + std::to_string(newDuration) + "s, frames=" +
+           std::to_string(newFrames) + ", gain=" + std::to_string(track.normalizationGain));
     track.duration = newDuration;
     track.frames = newFrames;
 }
@@ -349,11 +538,13 @@ TrackLoad AudioEngine::finishFile(bool startPaused, bool useCrossfade) {
         // Уходящий трек плавно затихает с 1 до 0 за 1 секунду
         cleanupFadingSound();
         m_fadingSound = m_sound;
+        m_fadingSoundNormGain = m_soundNormGain;
         m_sound = nullptr;
 
         ma_sound_stop_with_fade_in_milliseconds(m_fadingSound, 700);
 
         m_sound = newSound;
+        m_soundNormGain = track->normalizationGain;
         m_duration = track->duration;
         m_lengthFrames = track->frames;
         m_isLoaded = true;
@@ -361,7 +552,7 @@ TrackLoad AudioEngine::finishFile(bool startPaused, bool useCrossfade) {
         m_fadeEndTriggered = false;
 
         // Мастер-громкость всегда устанавливается в m_volume (никогда не 0!)
-        ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
+        ma_sound_set_volume(m_sound, effectiveVolume(m_soundNormGain));
         // Линейный кроссфейд: старый трек 1.0 -> 0.0, новый 0.0 -> 1.0.
         // Сумма громкостей не превышает 1.0, поэтому нет перегрузки и клиппинга.
         ma_sound_set_fade_in_milliseconds(m_sound, 0.0f, 1.0f, 700);
@@ -370,13 +561,14 @@ TrackLoad AudioEngine::finishFile(bool startPaused, bool useCrossfade) {
         clearPlayback(false);
 
         m_sound = newSound;
+        m_soundNormGain = track->normalizationGain;
         m_duration = track->duration;
         m_lengthFrames = track->frames;
         m_isLoaded = true;
         m_fadeEndTriggered = false;
         requestDSPReset();
 
-        ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
+        ma_sound_set_volume(m_sound, effectiveVolume(m_soundNormGain));
 
         if (startPaused) {
             m_state = PlaybackState::Paused;
@@ -439,6 +631,7 @@ void AudioEngine::stop(bool keepDuration) {
 void AudioEngine::clearPlayback(bool keepDuration) {
     cleanupFadingSound();
     retireSound(m_sound);
+    m_soundNormGain = 1.0f;
     m_state = PlaybackState::Stopped;
     if (!keepDuration) m_duration = 0.0f;
     m_lengthFrames = 0;
@@ -463,7 +656,7 @@ void AudioEngine::seekTo(float normalizedTime) {
     ma_sound_seek_to_pcm_frame(m_sound, targetFrame);
 
     ma_sound_set_fade_in_pcm_frames(m_sound, 1.0f, 1.0f, 0);
-    ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
+    ma_sound_set_volume(m_sound, effectiveVolume(m_soundNormGain));
 }
 
 void AudioEngine::seekBySeconds(float deltaSeconds) {
@@ -473,27 +666,38 @@ void AudioEngine::seekBySeconds(float deltaSeconds) {
     seekTo(target / m_duration);
 }
 
+void AudioEngine::setVolumeNormalizationEnabled(bool enabled) {
+    if (m_volumeNormalizationEnabled.exchange(enabled, std::memory_order_relaxed) != enabled) {
+        applyVolumeToSounds();
+    }
+}
+
+float AudioEngine::effectiveVolume(float normalizationGain) const {
+    if (m_isMuted) return 0.0f;
+    const float gain = m_volumeNormalizationEnabled.load(std::memory_order_relaxed) ? normalizationGain : 1.0f;
+    return m_volume * gain;
+}
+
+void AudioEngine::applyVolumeToSounds() {
+    if (m_sound && m_isLoaded) {
+        ma_sound_set_volume(m_sound, effectiveVolume(m_soundNormGain));
+    }
+    if (m_fadingSound) {
+        ma_sound_set_volume(m_fadingSound, effectiveVolume(m_fadingSoundNormGain));
+    }
+}
+
 void AudioEngine::setVolume(float volume) {
     m_volume = std::clamp(volume, 0.0f, 1.0f);
     if (m_volume > 0.0f && m_isMuted) {
         m_isMuted = false;
     }
-    if (m_sound && m_isLoaded) {
-        ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
-    }
-    if (m_fadingSound) {
-        ma_sound_set_volume(m_fadingSound, m_isMuted ? 0.0f : m_volume);
-    }
+    applyVolumeToSounds();
 }
 
 void AudioEngine::toggleMute() {
     m_isMuted = !m_isMuted;
-    if (m_sound && m_isLoaded) {
-        ma_sound_set_volume(m_sound, m_isMuted ? 0.0f : m_volume);
-    }
-    if (m_fadingSound) {
-        ma_sound_set_volume(m_fadingSound, m_isMuted ? 0.0f : m_volume);
-    }
+    applyVolumeToSounds();
 }
 
 bool AudioEngine::isEnded() const {

@@ -23,8 +23,14 @@ size_t textureBytes(int width, int height) {
 
 }
 
-CoverTextureCache::CoverTextureCache(Prepare prepare, size_t budget)
-    : m_prepare(std::move(prepare)), m_budget(budget) {}
+CoverTextureCache::CoverTextureCache(Prepare prepare, size_t budget, size_t workerCount)
+    : m_prepare(std::move(prepare)), m_budget(budget) {
+    const size_t count = std::max<size_t>(1, workerCount);
+    m_workers.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        m_workers.emplace_back([this](std::stop_token stop) { run(stop); });
+    }
+}
 
 void CoverTextureCache::init() {
     for (size_t i = 0; i < m_placeholders.size(); ++i) {
@@ -100,13 +106,15 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
             }
             m_jobs.clear();
             for (const auto path : m_missing) {
-                if (path == m_decoding || std::any_of(m_decoded.begin(), m_decoded.end(),
+                if (std::any_of(m_decoding.begin(), m_decoding.end(),
+                    [&](const InFlight& entry) { return entry.path == path; }) ||
+                    std::any_of(m_decoded.begin(), m_decoded.end(),
                     [&](const Decoded& entry) { return entry.path == path; })) continue;
                 m_jobs.emplace_back(path);
             }
             m_workRequested = !m_missing.empty() || !m_decoding.empty();
         }
-        m_ready.notify_one();
+        m_ready.notify_all();
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -155,7 +163,9 @@ void CoverTextureCache::invalidate(const std::wstring& path) {
     std::lock_guard lock(m_mutex);
     std::erase(m_jobs, path);
     std::erase_if(m_decoded, [&](const Decoded& item) { return item.path == path; });
-    if (m_decoding == path) m_discardCurrent = true;
+    for (auto& entry : m_decoding) {
+        if (entry.path == path) entry.discard = true;
+    }
 }
 
 void CoverTextureCache::run(std::stop_token stop) {
@@ -164,7 +174,8 @@ void CoverTextureCache::run(std::stop_token stop) {
         {
             std::unique_lock lock(m_mutex);
             if (!m_ready.wait(lock, stop, [this] {
-                    if (m_jobs.empty() || m_decoded.size() >= kMaxDecodedCovers) return false;
+                    if (m_jobs.empty() ||
+                        m_decoded.size() + m_decoding.size() >= kMaxDecodedCovers) return false;
                     size_t queuedBytes = 0;
                     for (const auto& entry : m_decoded) queuedBytes += entry.cover.pixels.size();
                     // Finish the next decode only while there is room in the staging queue.
@@ -173,8 +184,7 @@ void CoverTextureCache::run(std::stop_token stop) {
                 stop.stop_requested()) return;
             path = std::move(m_jobs.front());
             m_jobs.pop_front();
-            m_decoding = path;
-            m_discardCurrent = false;
+            m_decoding.push_back({path, false});
         }
 
         PreparedCover cover;
@@ -183,15 +193,22 @@ void CoverTextureCache::run(std::stop_token stop) {
         } catch (const std::exception&) {
             // A bad image must not kill the worker or be retried every frame.
         }
-        std::lock_guard lock(m_mutex);
-        m_decoding.clear();
-        if (!m_discardCurrent) m_decoded.push_back({std::move(path), std::move(cover)});
+        {
+            std::lock_guard lock(m_mutex);
+            const auto it = std::find_if(m_decoding.begin(), m_decoding.end(),
+                [&](const InFlight& entry) { return entry.path == path; });
+            const bool discard = it != m_decoding.end() && it->discard;
+            if (it != m_decoding.end()) m_decoding.erase(it);
+            if (!discard) m_decoded.push_back({std::move(path), std::move(cover)});
+        }
+        m_ready.notify_all();
     }
 }
 
 void CoverTextureCache::shutdown() {
-    m_worker.request_stop();
-    m_worker.join();
+    for (auto& worker : m_workers) worker.request_stop();
+    m_ready.notify_all();
+    for (auto& worker : m_workers) worker.join();
     for (auto& [path, texture] : m_textures) {
         if (texture.id) glDeleteTextures(1, &texture.id);
     }

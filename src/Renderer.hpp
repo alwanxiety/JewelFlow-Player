@@ -91,6 +91,9 @@ public:
     glm::vec2 getBoxTopScreenPos(int slotIndex,
                                  float hoverWeight,
                                  float shelfScroll) const;
+    glm::vec4 getBoxScreenRect(int slotIndex,
+                               float hoverWeight,
+                               float shelfScroll) const;
 
     // Возвращает экранную область внутри задней крышки в текущей позе.
     glm::vec4 getInspectBoxScreenRect() const;
@@ -122,8 +125,8 @@ private:
     bool m_visiblePlayingCase = false;
 
     // Плавное заполнение сцены акцентным цветом при переключении треков
-    glm::vec3 m_prevAccent{0.95f, 0.26f, 0.42f};
-    glm::vec3 m_targetAccent{0.95f, 0.26f, 0.42f};
+    glm::vec3 m_prevAccent{0.52f, 0.53f, 0.55f};
+    glm::vec3 m_targetAccent{0.52f, 0.53f, 0.55f};
     float m_accentTransitionProg = 1.0f;
     glm::vec2 m_accentOrigin{0.5f, 0.45f};
     int m_lastAccentTrack = -999;

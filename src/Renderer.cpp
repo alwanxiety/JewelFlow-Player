@@ -1041,6 +1041,35 @@ glm::vec2 Renderer::getBoxTopScreenPos(int slotIndex, float hoverWeight, float s
     return glm::vec2(screenPt.x, static_cast<float>(m_height) - screenPt.y);
 }
 
+glm::vec4 Renderer::getBoxScreenRect(int slotIndex, float hoverWeight, float shelfScroll) const {
+    const float xPos = kStartX + static_cast<float>(slotIndex) * kSpacing - shelfScroll;
+    const float curY = hoverWeight * 0.22f;
+    glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(xPos, curY, 0.0f));
+    model = glm::rotate(model, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 mvp = m_proj * m_view * model;
+    float minX = 1.0e30f, minY = 1.0e30f, maxX = -1.0e30f, maxY = -1.0e30f;
+    const float xs[2] = {0.0f, kBoxW};
+    const float ys[2] = {-kBoxH * 0.5f, kBoxH * 0.5f};
+    const float zs[2] = {-kBoxD * 0.5f, kBoxD * 0.5f};
+    for (float x : xs) {
+        for (float y : ys) {
+            for (float z : zs) {
+                const glm::vec4 clip = mvp * glm::vec4(x, y, z, 1.0f);
+                if (std::abs(clip.w) <= 1.0e-5f) continue;
+                const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+                const float sx = (ndc.x * 0.5f + 0.5f) * static_cast<float>(m_width);
+                const float sy = (1.0f - (ndc.y * 0.5f + 0.5f)) * static_cast<float>(m_height);
+                minX = std::min(minX, sx);
+                maxX = std::max(maxX, sx);
+                minY = std::min(minY, sy);
+                maxY = std::max(maxY, sy);
+            }
+        }
+    }
+    if (minX > maxX || minY > maxY) return glm::vec4(0.0f);
+    return glm::vec4(minX, minY, maxX, maxY);
+}
+
 glm::vec4 Renderer::getInspectBoxScreenRect() const {
     const glm::mat4 clipFromBox = m_proj * m_view * m_inspectModel;
     const auto project = [&](float x, float y) {

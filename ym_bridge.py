@@ -66,6 +66,16 @@ except ImportError as e:
     print(f"Error importing dependencies: {e}", file=sys.stderr)
     sys.exit(1)
 
+os.environ.setdefault("JEWELFLOW_VK_DATA", os.path.join(_appdata_dir(), "VK"))
+try:
+    from vk_music.service import VKService
+    from vk_music.diagnostics import AuthRequired as VKAuthRequired
+    from vk_music.diagnostics import TrackUnavailable as VKTrackUnavailable
+    from vk_music.diagnostics import VKError as VKServiceError
+except ImportError as e:
+    print(f"Error importing VK Music dependencies: {e}", file=sys.stderr)
+    sys.exit(1)
+
 
 # ---------------------------------------------------------------------------
 # Общий секрет C++ <-> Python (защита локального HTTP-порта от CSRF)
@@ -90,10 +100,12 @@ def configure_helper_hash() -> None:
             value = args[index + 1]
         elif arg.startswith("--helper-sha256="):
             value = arg.split("=", 1)[1]
+        else:
+            continue
         value = value.strip().lower()
         if re.fullmatch(r"[0-9a-f]{64}", value):
             os.environ["JEWELFLOW_HELPER_SHA256"] = value
-        return
+            return
 
 
 configure_helper_hash()
@@ -138,6 +150,7 @@ SOUNDCLOUD_CONNECTION = SoundCloudConnection(BASE_DIR, os.path.join(_appdata_dir
 SOUNDCLOUD_TRACKS = OrderedDict()
 DOWNLOAD_JOBS = {}
 DOWNLOAD_LOCK = threading.Lock()
+VK_SERVICE = VKService()
 
 
 def search_soundcloud(query):
@@ -299,6 +312,11 @@ def soundcloud_artwork_url(url):
 
 
 def fetch_thumbnail(track_id, *, full_size=False):
+    if track_id.startswith("vk_"):
+        try:
+            return VK_SERVICE.fetch_cover_path(track_id)
+        except Exception:
+            return ""
     is_soundcloud = track_id.startswith("sc_")
     if not re.fullmatch(r"(?:sc_)?[0-9]{1,20}", track_id):
         return ""
@@ -800,15 +818,20 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path == "/status":
+            vk_state = VK_SERVICE.status()
             with CLIENT_LOCK:
                 self.send_json({
                     "status": "ok",
                     "authenticated": g_is_authenticated,
                     "user": g_user_name,
                     "token_exists": os.path.exists(TOKEN_FILE),
+                    "vk_authenticated": bool(vk_state.get("authenticated")),
+                    "vk_user": vk_state.get("user", ""),
+                    "vk_message": vk_state.get("message", ""),
+                    "vk_busy": bool(vk_state.get("busy")),
                     "bridge_version": BRIDGE_VERSION,
                     "pid": os.getpid(),
-                    "features": ["tag", "shutdown", "soundcloud"],
+                    "features": ["tag", "shutdown", "soundcloud", "vk"],
                 })
             return
 
@@ -861,6 +884,117 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     pass
             init_yandex_client()
             self.send_json({"status": "ok", "authenticated": False})
+            return
+
+        if path == "/vk/auth":
+            source_path = query.get("path", [""])[0].strip()
+            if not source_path:
+                self.send_json({"status": "error", "message": "Файл сессии не выбран"}, 400)
+                return
+            try:
+                state = VK_SERVICE.import_session(source_path)
+                self.send_json({"status": "ok", "authenticated": state["authenticated"],
+                                "user": state["user"], "message": state["message"]})
+            except VKServiceError as exc:
+                message = getattr(exc, "message", str(exc)) or "Не удалось подключить VK"
+                self.send_json({"status": "error", "message": message}, 400)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось подключить VK"}, 500)
+            return
+
+        if path == "/vk/login":
+            try:
+                state = VK_SERVICE.start_browser_login()
+                self.send_json({"status": "ok", "authenticated": state["authenticated"],
+                                "user": state["user"], "message": state["message"],
+                                "busy": state["busy"]})
+            except VKServiceError as exc:
+                message = getattr(exc, "message", str(exc)) or "Не удалось запустить вход VK через браузер"
+                self.send_json({"status": "error", "message": message}, 400)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось запустить вход VK через браузер"}, 500)
+            return
+
+        if path == "/vk/login/cancel":
+            try:
+                state = VK_SERVICE.cancel_browser_login()
+                self.send_json({"status": "ok", "authenticated": state["authenticated"],
+                                "user": state["user"], "message": state["message"],
+                                "busy": state["busy"]})
+            except VKServiceError as exc:
+                message = getattr(exc, "message", str(exc)) or "Не удалось отменить вход VK"
+                self.send_json({"status": "error", "message": message}, 400)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось отменить вход VK"}, 500)
+            return
+
+        if path == "/vk/logout":
+            try:
+                VK_SERVICE.logout()
+                self.send_json({"status": "ok", "authenticated": False})
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось выйти из аккаунта VK"}, 500)
+            return
+
+        if path == "/vk/search":
+            q = query.get("q", [""])[0].strip()
+            if not q:
+                self.send_json([])
+                return
+            try:
+                limit = max(1, min(int(query.get("limit", ["20"])[0]), 100))
+            except (TypeError, ValueError):
+                limit = 20
+            try:
+                offset = max(0, int(query.get("offset", ["0"])[0]))
+            except (TypeError, ValueError):
+                offset = 0
+            try:
+                res = VK_SERVICE.search(q, limit=limit, offset=offset)
+                results = []
+                for track in res.tracks:
+                    results.append({
+                        "id": "vk_" + track.id,
+                        "title": track.title or "Без названия",
+                        "artist": track.artist or "Неизвестный исполнитель",
+                        "album": track.album or "",
+                        "duration": int(track.duration or 0),
+                        "has_thumbnail": bool(track.cover_url),
+                    })
+                self.send_json(results)
+            except VKAuthRequired as exc:
+                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 401)
+            except VKTrackUnavailable as exc:
+                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 404)
+            except VKServiceError as exc:
+                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 502)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось выполнить поиск в VK Music."}, 500)
+            return
+
+        if path == "/vk/download":
+            track_id = query.get("id", [""])[0].strip()
+            if not track_id:
+                self.send_json({"status": "error", "message": "ID трека не передан"}, 400)
+                return
+            try:
+                restart = query.get("start", ["0"])[0] == "1"
+                self.send_json(VK_SERVICE.download_status(track_id, restart=restart))
+            except VKServiceError as exc:
+                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 400)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось начать загрузку трека VK"}, 500)
+            return
+
+        if path == "/vk/download/cancel":
+            track_id = query.get("id", [""])[0].strip()
+            if not track_id:
+                self.send_json({"status": "error", "message": "ID трека не передан"}, 400)
+                return
+            try:
+                self.send_json(VK_SERVICE.cancel_download(track_id))
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось отменить загрузку"}, 500)
             return
 
         if path in ("/soundcloud/search", "/soundcloud/download"):
@@ -1044,6 +1178,7 @@ def main():
         pass
     finally:
         SOUNDCLOUD_CONNECTION.close()
+        VK_SERVICE.close()
         server.server_close()
 
 

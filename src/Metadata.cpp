@@ -929,37 +929,142 @@ GLuint MetadataParser::uploadCoverBadge(const PreparedCover& badge) {
 
 static GLuint createFallbackCover(const glm::vec3& accent) {
     const int S = 256;
-    std::vector<unsigned char> img(S * S * 4);
-    unsigned char* dst = img.data();
+    std::vector<unsigned char> img(static_cast<size_t>(S) * S * 4);
+    constexpr int kSamples = 3;
+    const float ar = accent.r * 255.0f;
+    const float ag = accent.g * 255.0f;
+    const float ab = accent.b * 255.0f;
+    const float lum = std::clamp(0.299f * accent.r + 0.587f * accent.g + 0.114f * accent.b, 0.0f, 1.0f);
+    const float accentLift = 0.72f + 0.28f * lum;
+    const float diskRadius = 86.0f;
+    const float labelRadius = 31.0f;
+    const float holeRadius = 10.0f;
+    const float lightAngle = -2.28f;
 
-    int ar = static_cast<int>(accent.r * 215.0f);
-    int ag = static_cast<int>(accent.g * 215.0f);
-    int ab = static_cast<int>(accent.b * 215.0f);
+    const auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+    const auto clamp01 = [](float v) { return std::clamp(v, 0.0f, 1.0f); };
+    const auto smooth = [&](float edge0, float edge1, float v) {
+        const float t = clamp01((v - edge0) / (edge1 - edge0));
+        return t * t * (3.0f - 2.0f * t);
+    };
 
     for (int y = 0; y < S; ++y) {
         for (int x = 0; x < S; ++x) {
-            int t = (y * 190 + (S - 1 - x) * 65) >> 8;
-            int invT = 255 - t;
-            int r = (20 * invT + ar * t) >> 8;
-            int g = (23 * invT + ag * t) >> 8;
-            int b = (33 * invT + ab * t) >> 8;
+            float accR = 0.0f, accG = 0.0f, accB = 0.0f;
+            for (int sy = 0; sy < kSamples; ++sy) {
+                for (int sx = 0; sx < kSamples; ++sx) {
+                    const float px = static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) / kSamples;
+                    const float py = static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) / kSamples;
+                    const float nx = px / S;
+                    const float ny = py / S;
 
-            int dx = x - 128;
-            int dy = y - 132;
-            int d2 = dx * dx + dy * dy;
-            if (d2 >= 100 && d2 <= 625) {
-                r = static_cast<int>(accent.r * 250.0f);
-                g = static_cast<int>(accent.g * 250.0f);
-                b = static_cast<int>(accent.b * 250.0f);
-            } else if (d2 < 100) {
-                r = 18; g = 20; b = 26;
+                    // Матовая коробка: глубокий графитовый градиент с мягким акцентным отсветом.
+                    const float bgT = clamp01(0.18f + ny * 0.66f + (1.0f - nx) * 0.16f);
+                    float r = lerp(19.0f, 34.0f, bgT);
+                    float g = lerp(22.0f, 39.0f, bgT);
+                    float b = lerp(30.0f, 52.0f, bgT);
+                    const float glowDx = nx - 0.24f;
+                    const float glowDy = ny - 0.18f;
+                    const float glow = std::exp(-(glowDx * glowDx * 7.5f + glowDy * glowDy * 6.5f));
+                    r += ar * 0.085f * glow;
+                    g += ag * 0.085f * glow;
+                    b += ab * 0.085f * glow;
+
+                    const float dx = px - 128.0f;
+                    const float dy = py - 128.0f;
+                    const float radius = std::sqrt(dx * dx + dy * dy);
+
+                    if (radius < diskRadius + 1.2f) {
+                        const float edgeAlpha = 1.0f - smooth(diskRadius - 0.6f, diskRadius + 1.0f, radius);
+                        const float theta = std::atan2(dy, dx);
+                        const float lightSide = 0.5f + 0.5f * std::cos(theta - lightAngle);
+                        const float shade = clamp01(1.0f - 0.38f * (dx * 0.42f + dy * 0.58f) / diskRadius);
+                        float dr = ar * accentLift * (0.58f + 0.46f * shade);
+                        float dg = ag * accentLift * (0.58f + 0.46f * shade);
+                        float db = ab * accentLift * (0.58f + 0.46f * shade);
+                        // Лёгкий тёплый/холодный сдвиг для живости.
+                        dr += 16.0f * lightSide;
+                        dg += 15.0f * lightSide;
+                        db += 20.0f * lightSide;
+
+                        // Дорожки: тонкие концентрические кольца на рабочей поверхности.
+                        const float grooveBand = smooth(labelRadius + 2.0f, labelRadius + 7.0f, radius) *
+                                                 (1.0f - smooth(diskRadius - 6.0f, diskRadius - 1.0f, radius));
+                        const float groove = std::sin((radius - labelRadius) * 2.35f) * grooveBand;
+                        dr -= groove * 5.5f;
+                        dg -= groove * 5.5f;
+                        db -= groove * 5.5f;
+
+                        // Мягкие радужные блики: два широких сектора + узкий глянцевый лепесток.
+                        const float sheenA = 0.5f + 0.5f * std::cos(theta * 2.0f - 0.75f);
+                        const float sheenB = 0.5f + 0.5f * std::cos(theta * 3.0f + 1.1f);
+                        const float ringMask = grooveBand * (0.35f + 0.65f * smooth(labelRadius + 4.0f, diskRadius - 6.0f, radius) *
+                                                              (1.0f - smooth(diskRadius - 8.0f, diskRadius, radius)));
+                        const float sheen = (std::pow(sheenA, 2.4f) * 0.75f + std::pow(sheenB, 3.0f) * 0.45f) * ringMask;
+                        dr += (46.0f + ar * 0.18f) * sheen;
+                        dg += (44.0f + ag * 0.18f) * sheen;
+                        db += (54.0f + ab * 0.18f) * sheen;
+
+                        const float gloss = std::pow(std::max(0.0f, std::cos(theta - lightAngle)), 10.0f) *
+                                            grooveBand * 0.55f;
+                        dr += 70.0f * gloss;
+                        dg += 70.0f * gloss;
+                        db += 78.0f * gloss;
+
+                        // Центральная этикетка/ступица.
+                        if (radius < labelRadius + 1.4f) {
+                            const float labBlend = 1.0f - smooth(labelRadius - 0.8f, labelRadius + 1.4f, radius);
+                            const float hubShade = 0.58f + 0.30f * lightSide;
+                            const float lr = std::min(255.0f, ar * 0.62f + 62.0f) * hubShade;
+                            const float lg = std::min(255.0f, ag * 0.62f + 62.0f) * hubShade;
+                            const float lb = std::min(255.0f, ab * 0.62f + 68.0f) * hubShade;
+                            dr = lerp(dr, lr, labBlend);
+                            dg = lerp(dg, lg, labBlend);
+                            db = lerp(db, lb, labBlend);
+                            const float labRing = (1.0f - smooth(0.0f, 1.5f, std::abs(radius - labelRadius + 2.0f))) * 0.45f;
+                            dr = lerp(dr, dr * 0.55f + 10.0f, labRing);
+                            dg = lerp(dg, dg * 0.55f + 10.0f, labRing);
+                            db = lerp(db, db * 0.55f + 12.0f, labRing);
+                        }
+
+                        // Внешний кант диска: светлый сверху-слева, тёмный снизу-справа.
+                        const float rimBand = smooth(diskRadius - 2.2f, diskRadius - 1.2f, radius) * edgeAlpha;
+                        const float rimLight = 0.5f + 0.5f * std::cos(theta - lightAngle);
+                        dr = lerp(dr, lerp(24.0f, 225.0f, rimLight), rimBand * 0.55f);
+                        dg = lerp(dg, lerp(27.0f, 230.0f, rimLight), rimBand * 0.55f);
+                        db = lerp(db, lerp(36.0f, 240.0f, rimLight), rimBand * 0.55f);
+
+                        // Центральное отверстие.
+                        if (radius < holeRadius + 1.2f) {
+                            const float holeBlend = 1.0f - smooth(holeRadius - 0.7f, holeRadius + 1.0f, radius);
+                            const float hr = 12.0f + 6.0f * lightSide;
+                            const float hg = 14.0f + 6.0f * lightSide;
+                            const float hb = 20.0f + 8.0f * lightSide;
+                            dr = lerp(dr, hr, holeBlend);
+                            dg = lerp(dg, hg, holeBlend);
+                            db = lerp(db, hb, holeBlend);
+                            const float holeRing = (1.0f - smooth(0.0f, 1.5f, std::abs(radius - holeRadius - 0.5f))) * 0.55f;
+                            dr = lerp(dr, 20.0f, holeRing * 0.45f);
+                            dg = lerp(dg, 23.0f, holeRing * 0.45f);
+                            db = lerp(db, 32.0f, holeRing * 0.45f);
+                        }
+
+                        r = lerp(r, dr, edgeAlpha);
+                        g = lerp(g, dg, edgeAlpha);
+                        b = lerp(b, db, edgeAlpha);
+                    }
+
+                    accR += r;
+                    accG += g;
+                    accB += b;
+                }
             }
-
-            int idx = (y * S + x) * 4;
-            dst[idx + 0] = static_cast<unsigned char>(r);
-            dst[idx + 1] = static_cast<unsigned char>(g);
-            dst[idx + 2] = static_cast<unsigned char>(b);
-            dst[idx + 3] = 255;
+            const float inv = 1.0f / static_cast<float>(kSamples * kSamples);
+            const size_t idx = (static_cast<size_t>(y) * S + x) * 4;
+            img[idx + 0] = static_cast<unsigned char>(std::clamp(std::lround(accR * inv), 0L, 255L));
+            img[idx + 1] = static_cast<unsigned char>(std::clamp(std::lround(accG * inv), 0L, 255L));
+            img[idx + 2] = static_cast<unsigned char>(std::clamp(std::lround(accB * inv), 0L, 255L));
+            img[idx + 3] = 255;
         }
     }
 
@@ -967,20 +1072,19 @@ static GLuint createFallbackCover(const glm::vec3& accent) {
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
     glGenerateMipmap(GL_TEXTURE_2D);
     applyCoverTextureParams();
-
     return tex;
 }
 
 glm::vec3 MetadataParser::fallbackAccent(int index) {
     static const glm::vec3 colors[] = {
-        {0.95f, 0.26f, 0.42f},
-        {0.22f, 0.58f, 0.96f},
-        {0.18f, 0.78f, 0.56f},
-        {0.96f, 0.62f, 0.18f},
-        {0.66f, 0.38f, 0.94f}
+        {0.36f, 0.37f, 0.39f},
+        {0.44f, 0.45f, 0.47f},
+        {0.52f, 0.53f, 0.55f},
+        {0.60f, 0.61f, 0.63f},
+        {0.68f, 0.69f, 0.71f}
     };
     return colors[index % 5];
 }

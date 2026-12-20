@@ -3,7 +3,8 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.3.3 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.4.0 LANGUAGES CXX C)
+enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -78,6 +79,15 @@ add_executable(JewelPlayer WIN32
         src/SmtcManager.cpp
         src/YandexMusicManager.cpp
         src/EmbeddedRuntime.cpp
+        src/ui/UIComponents.cpp
+        src/ui/MetadataEditorUI.cpp
+        src/ui/LyricsUI.cpp
+        src/ui/SettingsUI.cpp
+        src/ui/SearchUI.cpp
+        src/ui/PlayerUI.cpp
+        src/LibraryController.cpp
+        src/PlaybackController.cpp
+        src/Application.cpp
         src/main.cpp
         ${stb_SOURCE_DIR}/stb_vorbis.c
         ${glad_SOURCE_DIR}/src/glad.c
@@ -95,6 +105,16 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ym_bridge.py ${CMAKE_CURRENT_BINARY_D
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_connection.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_connection.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_downloader.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_downloader.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_zapret.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_zapret.py COPYONLY)
+file(GLOB VK_MUSIC_PY_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vk_music/*.py")
+foreach(vk_py IN LISTS VK_MUSIC_PY_FILES)
+    get_filename_component(vk_py_name "${vk_py}" NAME)
+    configure_file("${vk_py}" "${CMAKE_CURRENT_BINARY_DIR}/vk_music/${vk_py_name}" COPYONLY)
+endforeach()
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/resources/jewelflow.rc.in ${CMAKE_CURRENT_BINARY_DIR}/jewelflow.rc @ONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/resources/jewelflow.ico ${CMAKE_CURRENT_BINARY_DIR}/jewelflow.ico COPYONLY)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/jewelflow.rc" PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/jewelflow.ico")
+target_sources(JewelPlayer PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/jewelflow.rc")
 
 set(ZAPRET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zapret")
 set(ZAPRET_ASSETS winws.exe WinDivert.dll WinDivert64.sys cygwin1.dll stun.bin
@@ -217,7 +237,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
             endforeach()
         endif()
 
-        enable_language(RC)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         set(runtime_bundle "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-runtime.bin")
         set(runtime_rc "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-runtime.rc")
@@ -239,9 +258,11 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
         COMMAND ${CMAKE_COMMAND} -E rm -rf "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:JewelPlayer>" "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/JewelPlayer.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/resources/jewelflow.ico" "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/jewelflow.ico"
         COMMAND ${CMAKE_COMMAND} -E chdir "${RELEASE_DIST_DIR}" ${CMAKE_COMMAND} -E tar cf "JewelFlow-Release.zip" --format=zip "${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/JewelPlayer.exe" "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}/JewelPlayer.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RELEASE_DIST_DIR}/${APP_DIST_FOLDER_NAME}/jewelflow.ico" "${ROOT_RELEASE_DIR}/${APP_DIST_FOLDER_NAME}/jewelflow.ico"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RELEASE_DIST_DIR}/JewelFlow-Release.zip" "${ROOT_RELEASE_DIR}/JewelFlow-Release.zip"
     )
 

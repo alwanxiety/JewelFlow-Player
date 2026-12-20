@@ -43,11 +43,20 @@ public:
     std::string getUserName() const;
     bool isBridgeRunning() const;
 
+    bool isVkAuthenticated() const;
+    std::string getVkUserName() const;
+    std::string getVkAuthMessage() const;
+    bool isVkAuthBusy() const;
+
     void submitTokenAsync(const std::string& tokenOrUrl, std::function<void(bool success, const std::string& msg)> onDone = nullptr);
     void logoutAsync(std::function<void()> onDone = nullptr);
+    void importVkSessionAsync(const std::wstring& sessionPath, std::function<void(bool success, const std::string& msg)> onDone = nullptr);
+    void logoutVkAsync(std::function<void()> onDone = nullptr);
+    void startVkBrowserLoginAsync(std::function<void(bool success, const std::string& msg)> onDone = nullptr);
+    void cancelVkBrowserLoginAsync();
 
     // Онлайн-поиск
-    void searchAsync(const std::string& query, bool soundCloud = false);
+    void searchAsync(const std::string& query, bool soundCloud = false, bool vkMusic = false);
     std::shared_ptr<const YmSearchResult> getSearchResult();
     void clearSearchResults();
     std::wstring fetchThumbnailPath(const std::wstring& trackId);
@@ -55,6 +64,7 @@ public:
 
     // Скачивание трека
     void downloadTrackAsync(const YmTrack& track);
+    void cancelDownloadAsync(const std::string& trackId);
     int downloadProgress(const std::string& trackId) const; // -2 idle, -1 waiting for size, 0–95 percent
     std::vector<YmCompletedDownload> pollCompletedDownloads();
 

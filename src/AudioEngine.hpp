@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -74,11 +75,18 @@ public:
     void setAudioEnhanceEnabled(bool enabled) { m_audioEnhanceEnabled.store(enabled, std::memory_order_relaxed); }
     bool isAudioEnhanceEnabled() const { return m_audioEnhanceEnabled.load(std::memory_order_relaxed); }
 
+    // Выравнивание громкости между треками (фиксированный gain на весь трек)
+    void setVolumeNormalizationEnabled(bool enabled);
+    bool isVolumeNormalizationEnabled() const { return m_volumeNormalizationEnabled.load(std::memory_order_relaxed); }
+    std::future<float> precomputeNormalizationGainAsync(const std::wstring& widePath) const;
+
 private:
     ma_engine* m_engine = nullptr;
     bool m_mediaFoundationStarted = false;
     ma_sound* m_sound = nullptr;
     ma_sound* m_fadingSound = nullptr; // Уходящий трек при плавном кроссфейде
+    float m_soundNormGain = 1.0f;
+    float m_fadingSoundNormGain = 1.0f;
     PlaybackState m_state = PlaybackState::Stopped;
     LoopMode m_loopMode = LoopMode::All;
     float m_volume = 0.85f;
@@ -107,6 +115,9 @@ private:
 
     // DSP: Студийный Crystalizer + 32-bit Soft Limiter
     std::atomic<bool> m_audioEnhanceEnabled{true};
+    std::atomic<bool> m_volumeNormalizationEnabled{true};
+    float effectiveVolume(float normalizationGain) const;
+    void applyVolumeToSounds();
     // Коэффициенты и история фильтров принадлежат аудиопотоку:
     // главный поток только выставляет флаг сброса, а сам сброс делает processAudio().
     std::atomic<bool> m_dspReady{false};
