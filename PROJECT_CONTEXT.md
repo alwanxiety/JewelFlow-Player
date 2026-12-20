@@ -2,9 +2,8 @@
 
 Служебный технический контекст для агентов, продолжающих разработку JewelFlow Player.
 Документ составлен по истории разработки и актуальному состоянию рабочей копии на 2026-12-19.
-Последний опубликованный коммит: `5550bcf` (Release v1.3.3), remote git называется `main`.
-В рабочей директории есть незакоммиченные изменения (см. раздел 13). Документ не является
-частью кода приложения и не должен влиять на сборку или поведение плеера.
+Последний опубликованный релиз: `v1.4.1` (тег `v1.4.1`), remote git называется `main`.
+Документ не является частью кода приложения и не должен влиять на сборку или поведение плеера.
 
 Важно: в корне проекта лежат локальные секреты/пользовательские данные (`credentials.json`,
 `ym_token.txt`, `ym_token.dat`, `playlist.txt`, `settings.cfg`, кэши, `library-index.sqlite`, `*.log`). Они
@@ -53,16 +52,18 @@ JewelFlow Player — нативный Windows-плеер локальной и �
 
 ### Текущая версия
 
-- `CMakeLists.txt`: `project(JewelPlayer VERSION 1.3.3 LANGUAGES CXX C)`.
-- Последний релиз на GitHub: **v1.3.3**, тег `v1.3.3`, коммит `5550bcf`, URL:
-  `https://github.com/alwanxiety/JewelFlow-Player/releases/tag/v1.3.3`.
-- В `v1.3.3` вошли: Calm Glass UI, экран настроек, новая анимация запуска трека,
-  матовое стекло поиска/контекстных меню, тени/отражения, фиксы караоке и тултипов,
-  иконка и идентификация приложения.
-- После `v1.3.3` в рабочей копии накоплен большой незакоммиченный набор изменений:
-  fixed-gain нормализация громкости и её кэш, VK Music, `vk_music/`, Playwright-авторизация
-  VK, inline-управление аккаунтами в настройках, новая fallback-обложка, иконки/ресурсы,
-  исправление `ym_bridge.py` для UAC/Zapret и др. (см. раздел 13).
+- `CMakeLists.txt`: `project(JewelPlayer VERSION 1.4.1 LANGUAGES CXX C)`.
+- Последний релиз на GitHub: **v1.4.1**, тег `v1.4.1`, URL:
+  `https://github.com/alwanxiety/JewelFlow-Player/releases/tag/v1.4.1`.
+- В `v1.4.1` вошла стабилизация после `v1.4.0`: защищённое DPAPI-хранение токена
+  Яндекса и исправленный logout, POST `/auth` с generation, отмена/очистка загрузок
+  VK Music и FFmpeg HLS remux, согласованная ошибка для сырого AAC, оптимизация и
+  кооперативная отмена анализа нормализации с уплотнением кэша, исправление
+  crossfade при паузе и своевременное скрытие бокового мини-караоке, регрессионные
+  тесты CTest/Python.
+- Предыдущий релиз `v1.4.0` (коммит `16ddf3b`) включал VK Music, мини-караоке,
+  модульный рефакторинг и обновлённый UI; `v1.3.3` (`5550bcf`) — Calm Glass UI,
+  настройки, анимации, Genius-пояснения и идентификация приложения.
 
 ### Технологический стек
 
@@ -1367,7 +1368,7 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
 - Для VK/звука: при желании ffmpeg для HLS-remux (не обязателен для MP3/AAC);
   Edge/Chrome для Playwright-входа VK; права администратора для Zapret/UAC
   SoundCloud.
-- CMake-проект (`project(JewelPlayer VERSION 1.3.3 LANGUAGES CXX C)`, C++20,
+- CMake-проект (`project(JewelPlayer VERSION 1.4.1 LANGUAGES CXX C)`, C++20,
   `WIN32` target `JewelPlayer`): FetchContent GLFW 3.4, GLM 1.0.1, GLAD master,
   ImGui v1.90.4, FreeType VER-2-13-3, stb master. Подключаются `WIN32`/libs:
   `freetype`, `glfw`, `glm::glm`, `opengl32`, `comdlg32`, `gdi32`, `shell32`,
@@ -1377,7 +1378,7 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
   `jewelflow.rc`, `resources/jewelflow.ico` → build; `target_sources(JewelPlayer
   PRIVATE jewelflow.rc)`. `resources/jewelflow.rc.in` содержит `GLFW_ICON ICON`,
   `IDI_APP_ICON ICON`, `VS_VERSION_INFO`: ProductName/FileDescription `JewelFlow
-  Player`, CompanyName `JewelFlow`, FileVersion/ProductVersion `1.3.3.0`,
+  Player`, CompanyName `JewelFlow`, FileVersion/ProductVersion `1.4.1.0`,
   OriginalFilename `JewelPlayer.exe`. Иконка приложения — последняя версия
   `JewelFlow-Soft.ico` (светло-серый rounded square с J/play), пользователь просил
   заменить ею `JewelFlow-Matte`/первую розовую; файлы `resources/jewelflow.ico` и
@@ -1433,7 +1434,7 @@ git diff --check
   запуске распакует runtime в `%LOCALAPPDATA%/JewelFlow/runtime/<id>`).
 - Проверка версии/иконки: `Get-Item cmake-build-release\JewelPlayer.exe |
   Select-Object -ExpandProperty VersionInfo` (ProductName/FileDescription JewelFlow
-  Player, CompanyName JewelFlow, версия 1.3.3.0), `ExtractAssociatedIcon`/PowerShell
+  Player, CompanyName JewelFlow, версия 1.4.1.0), `ExtractAssociatedIcon`/PowerShell
   для проверки иконки. SMTC-идентификация проверялась через WinRT
   `GlobalSystemMediaTransportControlsSessionManager` (`SourceAppUserModelId =
   JewelFlow.Player`), `Get-StartApps` и ярлык меню «Пуск».
@@ -1642,15 +1643,13 @@ git diff --check
 
 ## 13. Текущее состояние разработки
 
-### Статус git и сборки (на 2026-12-19)
+### Статус git и сборки (на 2026-12-20)
 
-- Ветка/remote: `main`, последний опубликованный коммит `5550bcf` (v1.3.3).
-- Незакоммиченные изменения в рабочем дереве:
-  `M CMakeLists.txt`, `M requirements.txt`, `M ym_bridge.py`,
-  `M src/AudioEngine.cpp`, `M src/AudioEngine.hpp`, `M src/Metadata.cpp`,
-  `M src/YandexMusicManager.cpp`, `M src/YandexMusicManager.hpp`,
-  `M src/main.cpp`; неотслеживаемые `resources/` (`jewelflow.ico`,
-  `jewelflow.png`, `jewelflow.rc.in`) и `vk_music/` (пакет VK).
+- Ветка/remote: `main`, релиз `v1.4.1`; рабочее дерево после релизного коммита чистое.
+- Перед релизом `v1.4.1` стабилизационные изменения закоммичены в `f8892d2`;
+  `v1.4.0` остался на `16ddf3b`.
+- Release-сборка `JewelPlayer.exe` + `jewelflow_tests` собрана заново, встроенный
+  `ym_bridge.exe` пересобран PyInstaller с `--collect-all playwright`.
 - Release-сборка после последних inline-изменений успешно собиралась,
   `ctest` 1/1 passed; `git diff --check` — только предупреждения CRLF для
   `src/Metadata.cpp`/`src/main.cpp`. После последних правок в `src/main.cpp`
