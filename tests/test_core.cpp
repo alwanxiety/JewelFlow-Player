@@ -3,6 +3,8 @@
 #include "CoverFetcher.hpp"
 #include "Metadata.hpp"
 #include "LibraryLoader.hpp"
+#include "MiniLyricsTransition.hpp"
+#include "Normalization.hpp"
 
 #include <chrono>
 #include <fstream>
@@ -439,6 +441,53 @@ int main(int argc, char** argv) {
         fs::remove(second, cleanup);
         fs::remove(ignored, cleanup);
         fs::remove(folder, cleanup);
+    }
+
+    {
+        // Raw AAC is rejected by the library and Media Foundation decoder; M4A stays supported.
+        CHECK(!isSupportedAudioExt(L"track.aac"));
+        CHECK(!isSupportedAudioExt(L"track.AAC"));
+        CHECK(isSupportedAudioExt(L"track.m4a"));
+        CHECK(isSupportedAudioExt(L"track.mp3"));
+        CHECK(isSupportedAudioExt(L"track.flac"));
+        CHECK(isSupportedAudioExt(L"track.ogg"));
+        CHECK(isSupportedAudioExt(L"track.wav"));
+
+        // Normalization cache stamp invalidation and compaction policy.
+        Normalization::CacheEntry entry{1024, 42, 1.25f};
+        CHECK(Normalization::stampMatches(entry, 1024, 42));
+        CHECK(!Normalization::stampMatches(entry, 1025, 42));
+        CHECK(!Normalization::stampMatches(entry, 1024, 43));
+        CHECK(!Normalization::shouldCompact(20, 10, 5));
+        CHECK(Normalization::shouldCompact(100, 20, 32));
+        CHECK(!Normalization::shouldCompact(40, 20, 32));
+
+        // Stale analysis cancellation: stop, generation change, task flag, or disabled normalization.
+        CHECK(Normalization::analysisCancelled(true, 1, 1, false, true));
+        CHECK(Normalization::analysisCancelled(false, 1, 2, false, true));
+        CHECK(Normalization::analysisCancelled(false, 1, 1, true, true));
+        CHECK(Normalization::analysisCancelled(false, 1, 1, false, false));
+        CHECK(!Normalization::analysisCancelled(false, 1, 1, false, true));
+
+        // Side mini-lyrics transition: hysteresis, immediate hide, adaptive fast scroll, reversal.
+        const float appearMargin = MiniLyricsTransition::kAppearMarginPx;
+        CHECK(!MiniLyricsTransition::spaceEnough(404.0f, 400.0f, appearMargin, false));
+        CHECK(MiniLyricsTransition::spaceEnough(408.0f, 400.0f, appearMargin, false));
+        CHECK(MiniLyricsTransition::spaceEnough(400.0f, 400.0f, appearMargin, true));
+        CHECK(MiniLyricsTransition::hideDuration(0.126f, -1.0f, -100.0f, true) == 0.0f);
+        CHECK(MiniLyricsTransition::hideDuration(0.126f, 1.0f, -100.0f, true) == 0.0f);
+        const float adaptiveHide = MiniLyricsTransition::hideDuration(0.126f, 20.0f, -500.0f, true);
+        CHECK(adaptiveHide > 0.0f && adaptiveHide < 0.126f);
+        CHECK(MiniLyricsTransition::hideDuration(0.126f, 20.0f, 0.0f, true) == 0.126f);
+        const float firstHideStep = MiniLyricsTransition::advanceVisibility(1.0f, false, 0.016f, 0.126f, 0.126f);
+        CHECK(firstHideStep < 1.0f && firstHideStep > 0.0f);
+        const float reversed = MiniLyricsTransition::advanceVisibility(firstHideStep, true, 0.008f, 0.126f, 0.126f);
+        CHECK(reversed > firstHideStep && reversed < 1.0f);
+        CHECK(MiniLyricsTransition::advanceVisibility(1.0f, false, 0.016f, 0.126f, 0.0f) == 0.0f);
+        CHECK(MiniLyricsTransition::sideAlpha(0.0f) == 0.0f);
+        CHECK(MiniLyricsTransition::sideAlpha(1.0f) == 1.0f);
+        CHECK(MiniLyricsTransition::sideAlpha(0.5f) > 0.49f &&
+              MiniLyricsTransition::sideAlpha(0.5f) < 0.51f);
     }
 
     if (g_failures == 0) {

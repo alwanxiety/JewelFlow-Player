@@ -23,6 +23,7 @@
 #include "ApplicationState.hpp"
 #include "ui/UIComponents.hpp"
 #include "LyricsUI.hpp"
+#include "MiniLyricsTransition.hpp"
 
 extern std::vector<TrackData> g_playlist;
 extern LyricsFetcher g_lyricsFetcher;
@@ -906,18 +907,22 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         float lastPlaybackSec = 0.0f;
         float visibility = 0.0f;
         float sideBlend = 0.0f;
+        float sideVisibility = 0.0f;
     };
     static MiniLyricsState state;
     constexpr double lineDuration = 0.27;
     constexpr float fadeInDuration = 0.20f;
     constexpr float fadeOutDuration = 0.15f;
     constexpr float sideBlendDuration = 0.42f;
+    constexpr float sideFadeInDuration = sideBlendDuration * 0.30f;
+    constexpr float sideFadeOutDuration = sideBlendDuration * 0.30f;
 
     if (!g_miniLyricsEnabled) {
         state.visibility = 0.0f;
         state.activeLine = -1;
         state.prevLine = -1;
         state.sideBlend = 0.0f;
+        state.sideVisibility = 0.0f;
         return;
     }
     if (state.trackPath != track->widePath) {
@@ -929,6 +934,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         state.lastPlaybackSec = ctx.audio.getPlaybackPosition();
         state.visibility = 0.0f;
         state.sideBlend = 0.0f;
+        state.sideVisibility = 0.0f;
     }
 
     std::shared_ptr<const LyricsResult> lyrics;
@@ -941,6 +947,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         state.prevLine = -1;
         state.visibility = 0.0f;
         state.sideBlend = 0.0f;
+        state.sideVisibility = 0.0f;
         return;
     }
 
@@ -975,6 +982,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     }
     if (state.visibility <= 0.001f) {
         state.sideBlend = 0.0f;
+        state.sideVisibility = 0.0f;
         return;
     }
 
@@ -1177,9 +1185,28 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     const float columnW = fixedColumnW;
     sideClipLeft = lastBoxOnScreen ? std::max(0.0f, lastBox.z + 1.0f) : 0.0f;
     const float availW = lastBoxOnScreen ? (sideRight - sideX) : 0.0f;
-    const bool sideActive = sideWindowValid && state.sideBlend > 0.001f;
-    const float requiredSpace = fixedColumnW + (sideActive ? 0.0f : 8.0f * sideScale);
-    const bool spaceEnough = lastBoxOnScreen && availW >= requiredSpace;
+    const bool sideActive = sideWindowValid && state.sideVisibility > 0.001f;
+    const float appearMargin = MiniLyricsTransition::kAppearMarginPx * sideScale;
+    const bool actualSpaceEnough = lastBoxOnScreen &&
+        MiniLyricsTransition::spaceEnough(availW, fixedColumnW, appearMargin, sideActive);
+
+    glm::vec4 targetBox(0.0f);
+    bool haveTargetBox = false;
+    if (ctx.visibleShelfCount > 0) {
+        const glm::vec4 rect = ctx.renderer.getBoxScreenRect(ctx.visibleShelfCount - 1, 0.0f,
+            ctx.targetShelfScroll);
+        if (rect.z > rect.x && rect.w > rect.y) {
+            targetBox = rect;
+            haveTargetBox = true;
+        }
+    }
+    const bool targetBoxOnScreen = haveTargetBox && targetBox.z > 0.0f &&
+        targetBox.x < static_cast<float>(w) && targetBox.w > 0.0f && targetBox.y < static_cast<float>(h);
+    const float targetSideX = targetBoxOnScreen ? (targetBox.z + gapX) : sideWindowX;
+    const float targetAvailW = targetBoxOnScreen ? (sideRight - targetSideX) : 0.0f;
+    const bool targetSpaceEnough = targetBoxOnScreen &&
+        MiniLyricsTransition::spaceEnough(targetAvailW, fixedColumnW, appearMargin, sideActive);
+    const bool spaceEnough = actualSpaceEnough && targetSpaceEnough;
 
     if (safeH >= activeH) {
         if (fixedColumnW > 1.0f) {
@@ -1374,13 +1401,48 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         state.sideBlend = Animation::advance(state.sideBlend, targetSideBlend, dt / sideBlendDuration);
         ctx.lastActiveTime = now;
     }
+
+    float hideDuration = sideFadeOutDuration;
+    if (!sideTarget) {
+        float availWRate = 0.0f;
+        if (lastBoxOnScreen && std::abs(ctx.shelfScrollVelocity) > 0.001f && ctx.visibleShelfCount > 0) {
+            const float lookahead = 0.02f;
+            const glm::vec4 futureRect = ctx.renderer.getBoxScreenRect(ctx.visibleShelfCount - 1, 0.0f,
+                ctx.shelfScroll + ctx.shelfScrollVelocity * lookahead);
+            const bool futureOnScreen = futureRect.z > 0.0f && futureRect.x < static_cast<float>(w) &&
+                                        futureRect.w > futureRect.y;
+            float futureAvailW = 0.0f;
+            if (futureOnScreen) {
+                futureAvailW = sideRight - (futureRect.z + gapX);
+            } else if (futureRect.z <= 0.0f) {
+                // Коробка ушла влево за экран — справа от неё места становится больше, а не меньше.
+                futureAvailW = sideRight;
+            }
+            availWRate = (futureAvailW - availW) / lookahead;
+        }
+        const bool actualHasSpace = lastBoxOnScreen && availW >= fixedColumnW;
+        hideDuration = MiniLyricsTransition::hideDuration(
+            sideFadeOutDuration, availW - fixedColumnW, availWRate, actualHasSpace);
+    }
+
+    if (sideTarget) {
+        state.sideVisibility = MiniLyricsTransition::advanceVisibility(
+            state.sideVisibility, true, dt, sideFadeInDuration, sideFadeOutDuration);
+        if (state.sideVisibility > 0.0f && state.sideVisibility < 1.0f) ctx.lastActiveTime = now;
+    } else {
+        state.sideVisibility = MiniLyricsTransition::advanceVisibility(
+            state.sideVisibility, false, dt, sideFadeInDuration, hideDuration);
+        if (state.sideVisibility > 0.0f) ctx.lastActiveTime = now;
+    }
     if (!sideTarget && state.sideBlend <= 0.001f) {
         sideWindowValid = false;
         sideScrollInit = false;
+        state.sideVisibility = 0.0f;
     }
     const float sideEase = Animation::smootherStep(state.sideBlend);
-    const float bottomFade = 1.0f - Animation::smoothStep(std::clamp(state.sideBlend / 0.30f, 0.0f, 1.0f));
-    const bool sideModeVisual = state.sideBlend > 0.001f && sideWindowValid &&
+    const float sideAppear = MiniLyricsTransition::sideAlpha(state.sideVisibility);
+    const float bottomFade = 1.0f - sideAppear;
+    const bool sideModeVisual = state.sideVisibility > 0.001f && sideWindowValid &&
                                 sideCache.lyricsKey == lyrics.get() && !sideCache.allRows.empty();
     const ImVec4 ink = ImLerp(ImVec4(0.93f, 0.95f, 0.98f, 1.0f), ImVec4(0.14f, 0.16f, 0.20f, 1.0f), ctx.themeEase);
     glm::vec3 accent = ctx.currentThemeAccent;
@@ -1491,7 +1553,6 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     }
 
     if (sideModeVisual) {
-        const float sideAppear = Animation::smoothStep(std::clamp(state.sideBlend / 0.30f, 0.0f, 1.0f));
         const int activeLine = state.activeLine;
         if (sideShownActiveLine != activeLine) {
             if (sideShownActiveLine >= 0 && std::abs(activeLine - sideShownActiveLine) == 1) {

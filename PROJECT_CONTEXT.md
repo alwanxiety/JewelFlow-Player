@@ -7,7 +7,7 @@
 частью кода приложения и не должен влиять на сборку или поведение плеера.
 
 Важно: в корне проекта лежат локальные секреты/пользовательские данные (`credentials.json`,
-`ym_token.txt`, `playlist.txt`, `settings.cfg`, кэши, `library-index.sqlite`, `*.log`). Они
+`ym_token.txt`, `ym_token.dat`, `playlist.txt`, `settings.cfg`, кэши, `library-index.sqlite`, `*.log`). Они
 перечислены в `.gitignore`; не копировать их в исходники, отчёты, патчи и дистрибутив.
 
 ## Оглавление
@@ -591,6 +591,16 @@ C:\Users\tezak\CLionProjects\player\
 - Караоке: активная строка увеличивается (отдельные baked-шрифты 30/37/45 по tier),
   белая/яркая; клик по строке — seek к её `timeSec`; hover-подсветка; автопрокрутка
   (`karaokeScroll`) с плавным следованием; текст центрируется.
+- Мини-караоке (`drawMiniLyricsUI`): нижний режим — 3 строки между полкой и доком,
+  боковой — 5 логических строк у правого края последнего бокса с постоянным отступом
+  `32 px * DPI scale`, фиксированной шириной колонки и переносами. Позиция следует за
+  фактическим сглаженным `g_shelfScroll`, без отдельного сглаживания X и с игнором
+  hover-анимации бокса. `MiniLyricsTransition.hpp` содержит проверяемую логику:
+  hysteresis 8 px на появление, немедленное скрытие без 294-мс задержки, адаптивная
+  длительность fade по `g_targetScroll`, скорости полки и запасу места справа
+  (мгновенное скрытие при нехватке места/экстремальном движении), плавное продолжение
+  при смене направления; `bottomFade = 1 - sideAlpha(sideVisibility)` сохраняет
+  переход между нижним и боковым режимами.
 - Genius-пояснения: карточка `##GeniusAnnotationCard` — теперь НЕ отдельное
   ImGui-окно, а ручной рендер в `ImGui::GetForegroundDrawList()`: матовый rounded
   прямоугольник 18 px + рамка accent 0.34*alpha, заголовок «ПОЯСНЕНИЕ», бейдж
@@ -690,9 +700,14 @@ C:\Users\tezak\CLionProjects\player\
   иначе — `clearPlayback(false)`, сброс DSP, новый звук стартует или встаёт на паузу.
 - `seekTo(normalized)`: очищает fadingSound, сбрасывает fadeEnd, `requestDSPReset()`,
   `ma_sound_seek_to_pcm_frame`, `ma_sound_set_fade_in_pcm_frames(1,1,0)`,
-  `setVolume(effectiveVolume(m_soundNormGain))`. `seekBySeconds` вызывает `seekTo`.
+  `setVolume(effectiveVolume(currentSoundGain()))`. `seekBySeconds` вызывает `seekTo`.
 - `stop(keepDuration)`: `clearPlayback` очищает звуки/историю, состояние `Stopped`;
-  `pause/resume/togglePlayPause`; `update()` ретайрит отыгравшие fading-звуки.
+  `pause/resume/togglePlayPause`; `update()` ретайрит отыгравшие fading-звуки, но не в
+  `Paused`. На паузе сохраняются остаток fade и текущая громкость fading-звука; при
+  resume сбрасываются устаревшие stop-time/fade miniaudio и заново планируется
+  оставшийся fade до остановки (исправляет исчезновение уходящего трека после паузы
+  посередине crossfade). `update()` также двигает normalization ramp (0.35 с) и
+  применяет готовый результат фонового анализа.
 - `triggerFadeEnd`/`m_fadeEndTriggered` — плавное затухание к концу трека; `m_loopMode`
   (`None/Track/All`) и `shuffle` логика в main (`getNextTrackIndex/Prev`,
   `checkTrackEndAndAdvance`, `applyPendingPlayback`); `requestTrackPlayback` создаёт
@@ -722,7 +737,7 @@ C:\Users\tezak\CLionProjects\player\
 
 - Настройка `m_volumeNormalizationEnabled` (по умолчанию `true`), API
   `setVolumeNormalizationEnabled(bool)` / `isVolumeNormalizationEnabled()`.
-- `analyzeTrackNormalizationGain(widePath, useMediaFoundation)` (static в
+- `analyzeTrackNormalizationGain(widePath, useMediaFoundation, isCancelled)` (static в
   `AudioEngine.cpp`) анализирует трек целиком через `ma_decoder`:
   `ma_decoder_config_init(ma_format_f32, 2, 0)`, при необходимости MediaFoundation
   vtable (`s_platformDecoders`), читает блоками по 4096 кадров. Блоки по 0.5 с
@@ -733,6 +748,9 @@ C:\Users\tezak\CLionProjects\player\
   было 0.13 — треки были слишком тихими), затем peak-limit `if totalPeak*gain > 0.98:
   gain = 0.98/totalPeak`, clamp `0.25..4.0`. Результат — фиксированный множитель на
   весь трек, никаких изменений усиления во время воспроизведения (нет скачков/AGC).
+  Кооперативная отмена проверяется до/между блоками чтения через `stop_token`,
+  поколение загрузки и флаг задачи (`Normalization::analysisCancelled`); при отмене
+  декодер освобождается, частичный/пропущенный результат в кэш не пишется.
 - `PreparedTrack::normalizationGain` сохраняется при `prepareFile`. При `finishFile`
   текущий gain кладётся в `m_soundNormGain`, уходящий — в
   `m_fadingSoundNormGain`; громкость выставляется через `effectiveVolume(gain)`.
@@ -741,15 +759,28 @@ C:\Users\tezak\CLionProjects\player\
   меняет флаг и вызывает `applyVolumeToSounds()`, чтобы применить/снять gain сразу.
 - **Кэш** `normalization-cache-v2.txt` в каталоге exe (`GetModuleFileNameW`):
   строки `size\tmtime\tgain\tutf8Path`; ключ — нормализованный путь + размер + mtime;
-  entry `{size, mtime, gain}`. При совпадении stamp gain возвращается без декодирования;
-  при изменении файла — пересчёт; запись — дозапись `storeNormalizationGain`,
-  загрузка при первом обращении под mutex. Версия v2 появилась после смены target
-  0.13→0.24, чтобы старые заниженные значения не использовались.
-- **Асинхронный анализ для скачанных треков**: `AudioEngine::precomputeNormalizationGainAsync`
-  запускает `std::async(std::launch::async)`, ошибки ловятся и дают 1.0. В `main.cpp`
-  `processDownloads` для новых download запускает future и кладёт `PendingDownloadAnalysis{path,future}`
-  в вектор; `g_waitingDownloads` заполняется, `enqueueTrackForLoad` вызывается только
-  после готовности future (трек добавляется в коллекцию после анализа; при ошибке/
+  entry `{size, mtime, gain}`. При совпадении stamp (`Normalization::stampMatches`)
+  gain возвращается без декодирования; при изменении файла — пересчёт; запись —
+  дозапись `storeNormalizationGain`, загрузка при первом обращении под mutex. При
+  накоплении устаревших/дублирующих строк (`Normalization::shouldCompact`) выполняется
+  периодическое уплотнение: временный файл + атомарная замена `MoveFileExW`
+  (`MOVEFILE_REPLACE_EXISTING|WRITE_THROUGH`), только из фонового worker, не в UI-потоке.
+  Версия v2 появилась после смены target 0.13→0.24, чтобы старые заниженные значения
+  не использовались.
+- **Асинхронный анализ**: единый фоновый worker `AudioEngine::normalizationWorker`
+  (`std::jthread`, очередь `NormalizationTask` с promise/future) вместо отдельных
+  `std::async` на трек; при выключенной нормализации `prepareFile` не декодирует трек,
+  а только ищет готовый stamp в кэше, и `processDownloads` не запускает precompute.
+  `precomputeNormalizationGainAsync` ставит задачу в тот же worker и возвращает future
+  (совместимость с `PendingDownloadAnalysis`); `processDownloads` ждёт `wait_for(0)`.
+  При включении нормализации во время воспроизведения текущего трека с нерассчитанным
+  gain запускается один task с кооперативной отменой; результат применяется только к
+  актуальному треку плавным ramp 0.35 с (`startNormalizationRamp`/`update`), без
+  резкого скачка громкости. Отменённый/пропущенный анализ не пишет 1.0 в кэш.
+  В `main.cpp` `processDownloads` для новых download при включённой нормализации
+  запускает future и кладёт `PendingDownloadAnalysis{path,future}` в вектор;
+  `g_waitingDownloads` заполняется, `enqueueTrackForLoad` вызывается только после
+  готовности future (трек добавляется в коллекцию после анализа; при ошибке/
   исключении — всё равно добавляется). Опрос неблокирующий (`wait_for(0)==ready`).
   Чтобы отмена загрузки не перезапускала её при следующем опросе, введён
   `restart`/`start=1`: `VKService.download_status(track_id, restart=False)` возвращает
@@ -940,15 +971,26 @@ C++ периодически, UI не блокируется. Ключевые �
 
 - Архитектура: Python `ym_bridge.py` (yandex_music `Client`, `search(type_="track")`,
   `tracks`, `albums`, `download_info`, `lyrics`), `YandexMusicManager` C++; токен
-  хранится в `TOKEN_FILE` (`%LOCALAPPDATA%/JewelFlow/ym_token.txt`), не логируется;
-  `CLIENT_LOCK`/глобальные `g_client,g_is_authenticated,g_user_name`; `ym_bridge.py`
-  запускается как локальный процесс `ym_bridge.exe` (PyInstaller) или `ym_bridge.py`
-  в dev-режиме.
-- Авторизация: `/auth?token=` принимает OAuth-токен или ссылку, извлекает token
-  regex, `Client(token).init(timeout=(3,8))`, имя из `c.me.account.full_name/login`,
-  сохраняет токен, `/logout` удаляет токен и сбрасывает клиент; `/status` возвращает
-  `authenticated`, `user`, `token_exists`. C++ `submitTokenAsync`/`logoutAsync`/
-  `queryStatusDirect` (GET `/status` 1500 мс, каждые 10 с).
+  хранится защищённо через Windows DPAPI в `%LOCALAPPDATA%/JewelFlow/ym_token.dat`
+  (формат `YMT1`: magic + версия, entropy `JewelFlow/YandexToken/v1`, атомарная запись
+  с проверкой обратного чтения), не логируется; старые `ym_token.txt` в
+  `LEGACY_TOKEN_FILES` мигрируют в защищённый файл с проверкой и удаляются только после
+  успешной записи (при ошибке сессия сохраняется). `CLIENT_LOCK`/глобальные
+  `g_client,g_is_authenticated,g_user_name,g_auth_epoch,g_logout_blocked,
+  g_last_logout_generation`; `ym_bridge.py` запускается как локальный процесс
+  `ym_bridge.exe` (PyInstaller) или `ym_bridge.py` в dev-режиме.
+- Авторизация: `POST /auth` с JSON `{token, generation}` (ключ моста обязателен, GET
+  `/auth` → 405) принимает OAuth-токен или ссылку, извлекает token regex,
+  `Client(token).init(timeout=(3,8))`, имя из `c.me.account.full_name/login`,
+  сохраняет защищённый токен, удаляет legacy-файлы; `/logout?generation=` под
+  `CLIENT_LOCK` увеличивает `g_auth_epoch`, сбрасывает клиент/имя/флаг, блокирует
+  восстановление, удаляет `TOKEN_FILE` и все `LEGACY_TOKEN_FILES`; при ошибке удаления
+  возвращает 500 и не сообщает успешный выход. Устаревший фоновый `restore_saved_account`
+  и `/auth` с generation ниже последнего logout отклоняются (409/игнор), повторный вход
+  работает. `/status` возвращает `authenticated`, `user`, `token_exists` (учитывает
+  secure+legacy). C++ `submitTokenAsync` отправляет POST с generation и проверяет
+  `authEpoch`, `logoutAsync` передаёт generation и применяет ответ, `queryStatusDirect`
+  (GET `/status` 1500 мс, каждые 10 с) не перезаписывает состояние устаревшим ответом.
 - Поиск: `/search?q=` → `client.search(q, type_="track", timeout=(2.5,4))`, первые
   30 треков, `id=str(t.id)`, title, artist (join), album, duration (мс→сек),
   `has_thumbnail` + `remember_thumbnail(tid, track)`. Ошибки TimedOut→504,
@@ -1063,16 +1105,25 @@ player/ui/cli/checks`. Его `player.py`/mpv/CLI/UI в JewelFlow не пере�
 - **Скачивание**: `VKService._download_worker` (daemon thread на job): lookup_track
   (кэш), resolve_audio, отмена через `threading.Event`; `cache_dir` =
   `%LOCALAPPDATA%/JewelFlow/VK/cache`; имена `vk_<owner>_<audio>.<ext>`.
-  - mp3/aac — `_download_direct`: requests stream (65536 байт), UA Desktop/CDN,
-    прогресс по Content-Length (0..95), до 3 попыток на 429/5xx/сетевые ошибки,
-    временный `vk_...tmp`, `os.replace`; без перекодирования, сохраняется исходный
-    битрейт.
+  - mp3/m4a/ogg/flac/wav — `_download_direct`: requests stream (65536 байт), UA
+    Desktop/CDN, прогресс по Content-Length (0..95), до 3 попыток на 429/5xx/сетевые
+    ошибки; временный `vk_...tmp<ext>` (валидное расширение для mutagen), финальный
+    `vk_<raw><ext>` публикуется атомарно `os.replace` только после обложки, метаданных,
+    проверки размера и отмены под `_job_lock`; без перекодирования. Отмена проверяется
+    до/после сети, обложки, тегов и перед публикацией; отменённый/ошибочный job не
+    получает `ok`, временные файлы задачи удаляются в `finally`, существующий финальный
+    файл при отмене не трогается; `close()` отменяет загрузки, ждёт worker и чистит
+    оставшиеся task-temp файлы.
+  - Сырой AAC (`.aac`/fmt aac без `.m4a`) не поддерживается: `_extension_for` бросает
+    `AAC_UNSUPPORTED` до скачивания, т.к. `LibraryLoader::isSupportedAudioExt` и
+    `MediaFoundationDecoder::openFile` поддерживают только `.m4a` (и mp3/flac/wav/ogg).
   - HLS — `_download_hls`: парсит m3u8, выбирает variant по BANDWIDTH, AES-128
-    ключи через Cryptodome (если есть), конкатенирует сегменты; при наличии ffmpeg
-    (`FFMPEG_PATH`, `imageio_ffmpeg`, системный `ffmpeg`) делает remux `-c copy` в
-    `.m4a`; без ffmpeg — ошибка `FFMPEG_NOT_FOUND`/HLS unsupported; fMP4 (`EXT-X-MAP`)
-    не поддержан — известное ограничение. Реальные VK-треки в тестах были MP3 320
-    kbps, HLS не встречался.
+    ключи через Cryptodome (если есть), конкатенирует сегменты в `.ts`; ffmpeg
+    (`FFMPEG_PATH` или системный `ffmpeg`) делает remux `-c copy` во временный
+    `vk_...tmp.m4a` (FFmpeg сам определяет muxer по расширению), затем публикация в
+    `.m4a`; `Popen` с опросом/`kill` при отмене или таймауте 60 с, `.ts` и временный
+    выход чистятся worker-ом при ошибке/отмене; без ffmpeg — `FFMPEG_NOT_FOUND`;
+    fMP4 (`EXT-X-MAP`) не поддержан — известное ограничение.
   - Обложка: `_cover_url_for`/`_download_cover_bytes`, trusted-хосты userapi.com/
     vkuserphoto.ru/vk.com/vk.ru, лимит 8 МБ, кэш `covers/vk_cover_<raw>.jpg`.
   - Теги: `_embed_media_tags` через mutagen встраивает title/artist/album/cover
@@ -1093,9 +1144,12 @@ player/ui/cli/checks`. Его `player.py`/mpv/CLI/UI в JewelFlow не пере�
 - SoundCloud зависит от yt-dlp и сетевых маршрутов/UAC-helper; при отказе всех
   маршрутов ошибка «SoundCloud не ответил на запрос после проверки доступных
   маршрутов». Не пытаться решать блокировку только кодом без прав/UAC.
-- Яндекс зависит от `yandex_music` и токена; токен в `%LOCALAPPDATA%/JewelFlow/
-  ym_token.txt`; OAuth-ссылка открывается системным браузером, пользователь копирует
-  ссылку/токен обратно; без токена — 401/ошибка.
+- Яндекс зависит от `yandex_music` и токена; токен хранится защищённо Windows DPAPI в
+  `%LOCALAPPDATA%/JewelFlow/ym_token.dat` (формат `YMT1`); старые `ym_token.txt`
+  автоматически мигрируют с проверкой и удаляются после успешной записи. OAuth-ссылка
+  открывается системным браузером, пользователь копирует ссылку/токен обратно; без
+  токена — 401/ошибка. Токен передаётся мосту только в POST-теле с generation, не в URL
+  и не логируется.
 - VK зависит от валидной VK-сессии (DPAPI `session.dat` или Playwright login) и
   доверенных CDN URL; C++/bridge не хранят/не логируют cookies. VKMedia/аудио
   доступно только для авторизованного аккаунта; при истечении сессии — понятное
@@ -1147,8 +1201,8 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
 |---|---|
 | `/status` | `{status:"ok", authenticated, user, token_exists, bridge_version, pid, features:["tag","shutdown","soundcloud","vk"], vk_authenticated, vk_user, vk_message, vk_busy}` (Yandex-поля из глобалов, VK из `VK_SERVICE.status()`) |
 | `/shutdown` | Останов моста (ответ ok, затем `server.shutdown()` в потоке) |
-| `/auth?token=...` | Яндекс: токен/ссылка, `Client.init`, сохраняет токен, `{status,authenticated,user}` |
-| `/logout` | Яндекс: удалить токен/сбросить клиент |
+| `/auth` (POST) | Яндекс: JSON `{token, generation}` (ключ моста обязателен), `Client.init`, сохраняет DPAPI-токен, `{status,authenticated,user}`; GET → 405, устаревший generation → 409 |
+| `/logout?generation=` | Яндекс: сбросить клиент/имя/флаг, удалить secure+legacy токены; при ошибке удаления → 500 `{status:"error",authenticated:false,message}` |
 | `/search?q=` | Яндекс-поиск, JSON-массив `{id,title,artist,album,duration,has_thumbnail}` (до 30) |
 | `/thumbnail?id=` | Обложка: `{thumb_path: ...}`; для `sc_`/`vk_` идёт в соответствующий сервис; числовой — Яндекс |
 | `/lyrics?id=` | Текст для `ym_<digits>` (LRC/TEXT) |
@@ -1252,9 +1306,11 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
   `takeScannedPaths(64)`); `PlaylistWriter` отдельный поток; не блокировать главный
   поток на диске/сети.
 - `AudioEngine` loader — отдельный `std::jthread` (`loadWorker`), подготовка
-  `PreparedTrack`/анализ нормализации не в UI-потоке. Для скачанных треков анализ
-  нормализации — `std::async` future, не блокирует UI; `processDownloads` опрашивает
-  `wait_for(0)`.
+  `PreparedTrack`/анализ нормализации не в UI-потоке. Анализ нормализации идёт через
+  единый `normalizationWorker` (`std::jthread`, очередь задач, кооперативная отмена);
+  `processDownloads` опрашивает `wait_for(0)` и не запускает анализ при выключенной
+  нормализации. При выключенной нормализации `prepareFile` только ищет stamp в кэше,
+  не декодируя файл.
 - `ScreenBlur` (frozen glass) — 4 уровня downsample/upsample в `smallFBO/smallTex`
   (делители 4, 8, 16, 32; уровни 0..3, `kLevels=4`), `capture()` блитит
   backbuffer→1/4→1/8→1/16→1/32 и обратно; используется только для frosted-панелей/
@@ -1281,8 +1337,9 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
   частые перерисовки/создание текстур, полный скан библиотеки; исправлялось
   вынесением в фоновые worker-потоки, ограничением загрузок за кадр и кэшами.
 - Тяжёлый анализ VK-нормализации на каждый `prepareFile` создавал задержку запуска
-  трека; исправлено кэшем `normalization-cache-v2.txt` и async-анализом скачанных
-  треков до `enqueueTrackForLoad`; повторные включения — из кэша.
+  трека; исправлено кэшем `normalization-cache-v2.txt`, анализом только при включённой
+  нормализации и единым фоновым `normalizationWorker` с кооперативной отменой;
+  `normalization-cache-v2.txt` периодически уплотняется атомарной заменой.
 - Не добавлять полноэкранные `glReadPixels`, постоянные blur-вызовы, лишние
   per-frame аллокации/потоки и тяжёлые сетевые вызовы в UI-поток.
 - Реальные измерения из истории: время анализа нормализации композиции 10.7 МБ —
@@ -1482,8 +1539,11 @@ git diff --check
   следующем опросе due `download_status` логики — исправлено флагом `restart`/
   `start=1`; не убирать его.
 - **Кроссфейд/фейды**: 700 мс crossfade, fade-in/out через `ma_sound_set_fade*`;
-  `m_fadingSound` ретайрится в `update`. Нормализация применяется к обоим звукам
-  через отдельные `NormGain`, чтобы не было скачка громкости на кроссфейде.
+  `m_fadingSound` ретайрится в `update` только не в `Paused`; на паузе сохраняется
+  остаток fade/громкость, на resume stop-time/fade перенастраиваются miniaudio
+  (иначе scheduled stopTime истекает во время паузы и уходящий трек пропадает).
+  Нормализация применяется к обоим звукам через отдельные `NormGain`, чтобы не было
+  скачка громкости на кроссфейде.
 - **Old test audio/player**: `VKMusicTest` использовал mpv/ffmpeg/Playwright;
   в JewelFlow mpv/ffmpeg-плеер не переносились: воспроизведение только через
   `AudioEngine` (miniaudio + MediaFoundation). Не добавлять mpv/второй плеер.
@@ -1610,11 +1670,16 @@ git diff --check
   (при наличии ffmpeg), встраивание тегов/обложек mutagen, нормализация,
   библиотека/плейлист, браузерный вход Playwright (запуск/отмена проверены; реальный
   ввод пользователем — нет), импорт `session.dat`.
-- **Проверки из истории**: Release/ctest 1/1; VK auth/поиск Code80/Whitehammer/
-  русский через сервис, UI-поиск Code80 (30), скачивание 5 529 903 байт,
-  воспроизведение/перезапуск/перемотка 0:00→1:08, нормализация 0.888873, отмена
-  через сервис; SoundCloud unit-тесты 2 OK; UAC-исправление (helper hash) и
-  packaged bridge tests; скриншоты настроек/аккаунтов/модалок/тултипов/караоке/меню.
+- **Проверки из истории**: Release/ctest core 1/1 (включая проверки форматов,
+  `Normalization.hpp`, `MiniLyricsTransition.hpp`); Python unittest:
+  `test_yandex_bridge.py` 9 OK (DPAPI/миграция/logout/устаревший generation),
+  `test_vk_service.py` 13 OK (отмена на всех этапах, очистка temp, сохранность
+  существующего файла, HLS/ffmpeg remux на реальном AAC/MPEG-TS, AAC rejection,
+  close во время загрузки), `test_soundcloud_downloader.py` 2 OK; VK auth/поиск
+  Code80/Whitehammer/русский через сервис, UI-поиск Code80 (30), скачивание
+  5 529 903 байт, воспроизведение/перезапуск/перемотка 0:00→1:08, нормализация
+  0.888873, отмена через сервис; UAC-исправление (helper hash) и packaged bridge
+  tests; скриншоты настроек/аккаунтов/модалок/тултипов/караоке/меню.
 
 ### Что требует дополнительной проверки / известные ограничения
 

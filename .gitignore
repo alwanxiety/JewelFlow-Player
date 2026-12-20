@@ -20,6 +20,7 @@ third_party/zapret/*.bin
 
 # secrets / credentials (никогда не коммитить)
 ym_token.txt
+ym_token.dat
 ym_bridge.key
 credentials.json
 *.key

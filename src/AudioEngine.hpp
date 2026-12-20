@@ -2,7 +2,9 @@
 #include <string>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -81,12 +83,25 @@ public:
     std::future<float> precomputeNormalizationGainAsync(const std::wstring& widePath) const;
 
 private:
+    struct NormalizationTask {
+        std::wstring path;
+        std::promise<float> promise;
+        bool cancelWithPlayback = false;
+        uint64_t playbackGeneration = 0;
+        std::atomic<bool> cancelRequested{false};
+        std::atomic<bool> completed{false};
+        std::atomic<float> result{1.0f};
+    };
+
     ma_engine* m_engine = nullptr;
     bool m_mediaFoundationStarted = false;
     ma_sound* m_sound = nullptr;
     ma_sound* m_fadingSound = nullptr; // Уходящий трек при плавном кроссфейде
     float m_soundNormGain = 1.0f;
     float m_fadingSoundNormGain = 1.0f;
+    float m_fadingFadeRemainingMs = 0.0f;
+    std::chrono::steady_clock::time_point m_fadingFadeLast{};
+    float m_fadingPausedVolume = 1.0f;
     PlaybackState m_state = PlaybackState::Stopped;
     LoopMode m_loopMode = LoopMode::All;
     float m_volume = 0.85f;
@@ -98,18 +113,42 @@ private:
     bool m_crossfadeEnabled = false;
     bool m_fadeEndTriggered = false;
 
+    std::wstring m_currentTrackPath;
+    bool m_soundNormalizationResolved = true;
+    bool m_normRampActive = false;
+    float m_normRampFrom = 1.0f;
+    float m_normRampTo = 1.0f;
+    float m_normRampValue = 1.0f;
+    float m_normRampElapsed = 0.0f;
+    float m_normRampDuration = 0.35f;
+    std::chrono::steady_clock::time_point m_normRampLast{};
+    std::shared_ptr<NormalizationTask> m_pendingNormalizationTask;
+    bool m_hasPendingNormalization = false;
+
     struct PreparedTrack;
     std::mutex m_loaderMutex;
     std::condition_variable_any m_loaderReady;
     std::wstring m_queuedPath;
     uint64_t m_loadGeneration = 0;
+    std::atomic<uint64_t> m_loadGenerationSignal{0};
     bool m_loaderBusy = false;
     std::unique_ptr<PreparedTrack> m_preparedTrack;
     std::vector<ma_sound*> m_retiredSounds;
     std::jthread m_loader;
 
+    mutable std::mutex m_normMutex;
+    mutable std::condition_variable_any m_normReady;
+    mutable std::deque<std::shared_ptr<NormalizationTask>> m_normQueue;
+    std::jthread m_normWorker;
+
     void loadWorker(std::stop_token stop);
-    void prepareFile(PreparedTrack& track, const std::wstring& path);
+    void prepareFile(PreparedTrack& track, const std::wstring& path, uint64_t generation, std::stop_token stop);
+    void normalizationWorker(std::stop_token stop);
+    void enqueueNormalizationTask(std::shared_ptr<NormalizationTask> task) const;
+    void requestCurrentTrackNormalizationAnalysis();
+    void startNormalizationRamp(float targetGain, float fromGain = -1.0f);
+    void clearPendingNormalizationAnalysis();
+    float currentSoundGain() const;
     void retireSound(ma_sound*& sound);
     void clearPlayback(bool keepDuration);
 

@@ -58,6 +58,8 @@ struct MiniLyricsUIContext {
     AudioEngine& audio;
     Renderer& renderer;
     float shelfScroll;
+    float targetShelfScroll;
+    float shelfScrollVelocity;
     int visibleShelfCount;
     float lastShelfHover;
     double now;

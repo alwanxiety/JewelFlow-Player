@@ -1267,6 +1267,7 @@ int runApplication() {
             }
         }
 
+        const float prevShelfScroll = g_shelfScroll;
         bool isScrolling = false;
         if (removalPhase != RemovalPhase::Idle) {
             g_targetScroll = g_shelfScroll;
@@ -1295,6 +1296,7 @@ int runApplication() {
             g_targetScroll = 0.0f;
             g_shelfScroll = 0.0f;
         }
+        const float shelfScrollVelocity = dt > 1e-5f ? (g_shelfScroll - prevShelfScroll) / dt : 0.0f;
 
         if (g_roulette.active) {
             hoverIndex = g_roulette.currentTrack;
@@ -1815,7 +1817,8 @@ int runApplication() {
         const float lastShelfHover = (lastShelfTrackIdx >= 0 && lastShelfTrackIdx < static_cast<int>(g_hoverWeights.size()))
             ? g_hoverWeights[lastShelfTrackIdx] : 0.0f;
         drawMiniLyricsUI(MiniLyricsUIContext{g_activePlayingTrack, currentThemeAccent, audio,
-            renderer, g_shelfScroll, static_cast<int>(g_visibleIndices.size()), lastShelfHover,
+            renderer, g_shelfScroll, g_targetScroll, shelfScrollVelocity,
+            static_cast<int>(g_visibleIndices.size()), lastShelfHover,
             now, lastActiveTime, dt, w, h, dockRestY, themeEase, miniLyricsSuppressed, io});
 
         // ------------------ 5. КЛИКИ ПО БОКСАМ И КОНТЕКСТНОЕ МЕНЮ ПО ПКМ ------------------

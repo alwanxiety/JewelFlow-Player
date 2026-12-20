@@ -3,6 +3,7 @@ import sys
 import re
 import json
 import base64
+import ctypes
 import shutil
 import tempfile
 import threading
@@ -41,11 +42,15 @@ def _appdata_dir() -> str:
     return path
 
 
-# Токен хранится только в пользовательском профиле, а не рядом с exe/в исходниках.
-TOKEN_FILE = os.path.join(_appdata_dir(), "ym_token.txt")
+# Защищённое хранение токена в пользовательском профиле (DPAPI, формат YMT1).
+YANDEX_TOKEN_MAGIC = b"YMT1"
+YANDEX_TOKEN_ENTROPY = b"JewelFlow/YandexToken/v1"
+YANDEX_TOKEN_DESCRIPTION = "JewelFlow Yandex Music Token"
+TOKEN_FILE = os.path.join(_appdata_dir(), "ym_token.dat")
 
 # Старые пути только для чтения/миграции (чтобы пользователь не потерял токен).
 LEGACY_TOKEN_FILES = [
+    os.path.join(_appdata_dir(), "ym_token.txt"),
     os.path.join(DATA_DIR, "ym_token.txt"),
     os.path.join(BASE_DIR, "ym_token.txt"),
     os.path.join(os.path.dirname(BASE_DIR), "ym_token.txt"),
@@ -385,29 +390,124 @@ def fetch_thumbnail(track_id, *, full_size=False):
 g_client = None
 g_is_authenticated = False
 g_user_name = ""
+g_auth_epoch = 0
+g_logout_blocked = False
+g_last_logout_generation = 0
 
 
 # ---------------------------------------------------------------------------
 # Токен
 # ---------------------------------------------------------------------------
-def find_saved_token() -> str:
-    candidates = [TOKEN_FILE] + LEGACY_TOKEN_FILES
-    for p in candidates:
-        if os.path.exists(p):
+def _yandex_dpapi(data: bytes, decrypt: bool = False) -> bytes:
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    def blob(raw: bytes):
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        return DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte))), buf
+
+    src, _src_buf = blob(data)
+    entropy, _entropy_buf = blob(YANDEX_TOKEN_ENTROPY)
+    out = DATA_BLOB()
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    if decrypt:
+        ok = crypt32.CryptUnprotectData(ctypes.byref(src), None, ctypes.byref(entropy),
+                                        None, None, 0, ctypes.byref(out))
+    else:
+        ok = crypt32.CryptProtectData(ctypes.byref(src), YANDEX_TOKEN_DESCRIPTION,
+                                      ctypes.byref(entropy), None, None, 0, ctypes.byref(out))
+    if not ok:
+        raise OSError("Windows DPAPI operation failed")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(out.pbData)
+
+
+def _decode_secure_token(raw: bytes) -> str:
+    if not raw.startswith(YANDEX_TOKEN_MAGIC):
+        return ""
+    payload = json.loads(_yandex_dpapi(raw[len(YANDEX_TOKEN_MAGIC):], decrypt=True).decode("utf-8"))
+    return str(payload.get("token", "")).strip()
+
+
+def _read_secure_token() -> str:
+    try:
+        with open(TOKEN_FILE, "rb") as f:
+            raw = f.read()
+        return _decode_secure_token(raw)
+    except FileNotFoundError:
+        return ""
+    except Exception as exc:
+        print(f"[ym_bridge] Secure Yandex token read failed: {type(exc).__name__}")
+        return ""
+
+
+def _write_secure_token(token: str) -> None:
+    payload = json.dumps({"token": token, "saved_at": int(time.time())}, ensure_ascii=False).encode("utf-8")
+    encrypted = _yandex_dpapi(payload, decrypt=False)
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+    tmp = TOKEN_FILE + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(YANDEX_TOKEN_MAGIC + encrypted)
+            f.flush()
+            os.fsync(f.fileno())
+        with open(tmp, "rb") as f:
+            if _decode_secure_token(f.read()) != token:
+                raise OSError("Secure token verification failed")
+        os.replace(tmp, TOKEN_FILE)
+        if _read_secure_token() != token:
+            raise OSError("Secure token verification failed")
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _token_exists() -> bool:
+    if os.path.exists(TOKEN_FILE):
+        return True
+    for path in LEGACY_TOKEN_FILES:
+        if os.path.exists(path):
             try:
-                with open(p, "r", encoding="utf-8") as f:
-                    t = f.read().strip()
-                    if t:
-                        # Миграция старого токена в %LOCALAPPDATA%
-                        if p != TOKEN_FILE:
-                            try:
-                                with open(TOKEN_FILE, "w", encoding="utf-8") as out:
-                                    out.write(t)
-                            except Exception:
-                                pass
-                        return t
-            except Exception:
-                pass
+                if os.path.getsize(path) > 0:
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def find_saved_token() -> str:
+    if g_logout_blocked:
+        return ""
+    token = _read_secure_token()
+    if token:
+        return token
+    for path in LEGACY_TOKEN_FILES:
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                legacy_token = f.read().strip()
+            if not legacy_token:
+                continue
+            try:
+                _write_secure_token(legacy_token)
+                try:
+                    os.remove(path)
+                except Exception as exc:
+                    print(f"[ym_bridge] Warning: cannot remove legacy Yandex token: {type(exc).__name__}")
+            except Exception as exc:
+                print(f"[ym_bridge] Warning: cannot migrate Yandex token: {type(exc).__name__}")
+            return legacy_token
+        except Exception as exc:
+            print(f"[ym_bridge] Warning: cannot read legacy Yandex token: {type(exc).__name__}")
     return ""
 
 
@@ -422,35 +522,85 @@ def init_yandex_client():
     global g_client, g_is_authenticated, g_user_name
     token = find_saved_token()
     with CLIENT_LOCK:
+        epoch = g_auth_epoch
         client = Client(token or None)
         g_client = client
         g_is_authenticated = bool(token)
         g_user_name = ""
     if token:
-        threading.Thread(target=restore_saved_account, args=(token, client), daemon=True).start()
+        threading.Thread(target=restore_saved_account, args=(token, client, epoch), daemon=True).start()
 
 
-def restore_saved_account(token, original_client):
+def restore_saved_account(token, original_client, epoch):
     global g_client, g_is_authenticated, g_user_name
     try:
         verified = Client(token).init(timeout=(3, 5))
     except UnauthorizedError:
-        # The account endpoint explicitly rejected the token. Leave it on disk
-        # until the user signs out or replaces it.
         with CLIENT_LOCK:
-            if g_client is original_client:
+            if g_auth_epoch == epoch and g_client is original_client:
                 g_client = Client()
                 g_is_authenticated = False
         return
     except Exception as exc:
-        # A transport or upstream failure must not discard a saved session.
         print(f"[ym_bridge] Account lookup unavailable: {type(exc).__name__}")
         return
 
     with CLIENT_LOCK:
-        if g_client is original_client:
+        if g_auth_epoch == epoch and g_client is original_client:
             g_client = verified
+            g_is_authenticated = True
             g_user_name = client_user_name(verified)
+
+
+def authenticate_yandex_token(token_val, generation=None):
+    global g_client, g_is_authenticated, g_user_name, g_logout_blocked
+    token_val = str(token_val or "").strip()
+    match = re.search(r'access_token=([^&]+)', token_val)
+    if match:
+        token_val = match.group(1)
+    token_val = token_val.strip()
+    if not token_val:
+        return {"status": "error", "message": "Токен не передан"}, 400
+    try:
+        request_generation = int(generation) if generation is not None else None
+    except (TypeError, ValueError):
+        request_generation = None
+    with CLIENT_LOCK:
+        if (request_generation is not None and
+                request_generation < g_last_logout_generation):
+            return {"status": "error", "message": "Авторизация отменена"}, 409
+        epoch = g_auth_epoch
+    try:
+        c = Client(token_val).init(timeout=(3, 8))
+        name = client_user_name(c) or "Yandex User"
+    except Exception as exc:
+        print(f"[ym_bridge] Yandex authorization failed: {type(exc).__name__}")
+        return {"status": "error", "message": "Ошибка авторизации"}, 400
+
+    warning = ""
+    with CLIENT_LOCK:
+        if g_auth_epoch != epoch:
+            return {"status": "error", "message": "Авторизация отменена"}, 409
+        g_client = c
+        g_is_authenticated = True
+        g_user_name = name
+        g_logout_blocked = False
+        try:
+            _write_secure_token(token_val)
+            for path in LEGACY_TOKEN_FILES:
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except Exception as exc:
+                    print(f"[ym_bridge] Warning: cannot remove legacy Yandex token: {type(exc).__name__}")
+        except Exception as exc:
+            warning = "Не удалось сохранить токен на диск"
+            print(f"[ym_bridge] Warning: cannot save Yandex token: {type(exc).__name__}")
+    print(f"[ym_bridge] New login successful: {name}")
+    result = {"status": "ok", "authenticated": True, "user": name}
+    if warning:
+        result["message"] = warning
+    return result, 200
 
 
 if "--soundcloud-diagnostic" not in sys.argv[1:]:
@@ -806,8 +956,34 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def do_POST(self):
+        if not self._authorized():
+            self.send_json({"status": "error", "message": "forbidden"}, 403)
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/auth":
+            self.send_json({"status": "error", "message": "not found"}, 404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            self.send_json({"status": "error", "message": "Токен не передан"}, 400)
+            return
+        try:
+            body = self.rfile.read(length)
+            data = json.loads(body.decode("utf-8"))
+            token_val = data.get("token") or data.get("code") or ""
+            generation = data.get("generation")
+        except Exception:
+            self.send_json({"status": "error", "message": "Некорректный запрос"}, 400)
+            return
+        result, status_code = authenticate_yandex_token(token_val, generation)
+        self.send_json(result, status_code)
+
     def do_GET(self):
-        global g_client, g_is_authenticated, g_user_name
+        global g_client, g_is_authenticated, g_user_name, g_auth_epoch, g_logout_blocked, g_last_logout_generation
 
         if not self._authorized():
             self.send_json({"status": "error", "message": "forbidden"}, 403)
@@ -824,7 +1000,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "authenticated": g_is_authenticated,
                     "user": g_user_name,
-                    "token_exists": os.path.exists(TOKEN_FILE),
+                    "token_exists": _token_exists(),
                     "vk_authenticated": bool(vk_state.get("authenticated")),
                     "vk_user": vk_state.get("user", ""),
                     "vk_message": vk_state.get("message", ""),
@@ -841,49 +1017,46 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/auth":
-            token_val = query.get("token", [None])[0] or query.get("code", [None])[0]
-            if not token_val:
-                self.send_json({"status": "error", "message": "Токен не передан"}, 400)
-                return
-
-            match = re.search(r'access_token=([^&]+)', token_val)
-            if match:
-                token_val = match.group(1)
-            token_val = token_val.strip()
-
-            try:
-                c = Client(token_val).init(timeout=(3, 8))
-                name = ""
-                if hasattr(c, 'me') and c.me and hasattr(c.me, 'account'):
-                    name = c.me.account.full_name or c.me.account.login or ""
-
-                with CLIENT_LOCK:
-                    g_client = c
-                    g_is_authenticated = True
-                    g_user_name = name or "Yandex User"
-                    user_out = g_user_name
-
-                try:
-                    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
-                        f.write(token_val)
-                except Exception as e:
-                    print(f"[ym_bridge] Warning: cannot save token: {e}")
-
-                print(f"[ym_bridge] New login successful: {user_out}")
-                self.send_json({"status": "ok", "authenticated": True, "user": user_out})
-            except Exception as e:
-                self.send_json({"status": "error", "message": f"Ошибка авторизации: {e}"}, 400)
+            self.send_json({"status": "error", "message": "Используйте POST /auth"}, 405)
             return
 
         if path == "/logout":
-            for sp in [TOKEN_FILE] + LEGACY_TOKEN_FILES:
+            generation_raw = query.get("generation", [""])[0]
+            with CLIENT_LOCK:
                 try:
-                    if os.path.exists(sp):
-                        os.remove(sp)
+                    generation = int(generation_raw) if generation_raw else None
+                except (TypeError, ValueError):
+                    generation = None
+                if generation is not None and generation > g_last_logout_generation:
+                    g_last_logout_generation = generation
+                g_auth_epoch += 1
+                g_client = Client()
+                g_is_authenticated = False
+                g_user_name = ""
+                g_logout_blocked = True
+            failed = 0
+            for path in [TOKEN_FILE] + LEGACY_TOKEN_FILES:
+                if not os.path.exists(path):
+                    continue
+                try:
+                    os.remove(path)
                 except Exception:
-                    pass
-            init_yandex_client()
-            self.send_json({"status": "ok", "authenticated": False})
+                    failed += 1
+                    # Не оставляем старый токен доступным для чтения после выхода.
+                    try:
+                        with open(path, "w", encoding="utf-8"):
+                            pass
+                    except Exception:
+                        pass
+            if failed:
+                print(f"[ym_bridge] Warning: failed to remove {failed} saved Yandex token file(s)")
+                self.send_json({
+                    "status": "error",
+                    "authenticated": False,
+                    "message": "Не удалось удалить сохранённый токен Яндекса. Войдите снова или удалите файл вручную.",
+                }, 500)
+            else:
+                self.send_json({"status": "ok", "authenticated": False})
             return
 
         if path == "/vk/auth":

@@ -34,7 +34,7 @@ from .models import SearchResult, Track
 MAX_JOBS = 16
 JOB_TTL_SECONDS = 600
 COVER_MAX_BYTES = 8 * 1024 * 1024
-AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac", ".ogg", ".flac", ".wav")
+AUDIO_EXTENSIONS = (".mp3", ".m4a", ".ogg", ".flac", ".wav")
 MEDIA_HOST_ROOTS = ("vkuseraudio.ru", "vkuseraudio.net", "vkuseraudio.com")
 COVER_HOST_ROOTS = ("userapi.com", "vkuserphoto.ru", "vkuserphoto.net", "vkuserphoto.com", "vk.com", "vk.ru")
 
@@ -56,16 +56,31 @@ def _is_trusted_host(url: str, roots: tuple[str, ...]) -> bool:
 
 def _extension_for(url: str, fmt: str) -> str:
     path = urlsplit(url).path.lower()
+    if path.endswith(".aac"):
+        raise VKError(
+            "AAC_UNSUPPORTED",
+            "VK отдал аудио в формате AAC без контейнера M4A — этот формат не поддерживается",
+            stage="download",
+        )
     for ext in AUDIO_EXTENSIONS:
         if path.endswith(ext):
             return ext
     if fmt == "mp3":
         return ".mp3"
     if fmt == "aac":
-        return ".m4a"
+        raise VKError(
+            "AAC_UNSUPPORTED",
+            "VK отдал аудио в формате AAC без контейнера M4A — этот формат не поддерживается",
+            stage="download",
+        )
     if fmt == "hls":
         return ".m4a"
     return ".mp3"
+
+
+def _raise_if_cancelled(cancel: Optional[threading.Event]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
 
 
 def _mime_for(data: bytes) -> str:
@@ -98,7 +113,7 @@ def _embed_media_tags(path: Path, title: str, artist: str, album: str, cover: Op
             if cover:
                 tags.add(APIC(encoding=3, mime=_mime_for(cover), type=3, desc="Cover", data=cover))
             tags.save(str(path))
-        elif ext in (".m4a", ".aac") and ext == ".m4a":
+        elif ext == ".m4a":
             from mutagen.mp4 import MP4, MP4Cover
 
             media = MP4(str(path))
@@ -170,6 +185,8 @@ class VKService:
         self._cover_urls: "OrderedDict[str, str]" = OrderedDict()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel: dict[str, threading.Event] = {}
+        self._download_workers: list[threading.Thread] = []
+        self._active_temps: set[Path] = set()
 
     # --- авторизация ---
     def _auth_state(self) -> dict[str, Any]:
@@ -451,10 +468,12 @@ class VKService:
             return self._cover_urls.get(raw_id, "")
         return ""
 
-    def _download_cover_bytes(self, url: str) -> bytes:
+    def _download_cover_bytes(self, url: str, cancel: Optional[threading.Event] = None) -> bytes:
         if not _is_trusted_host(url, COVER_HOST_ROOTS):
             return b""
+        _raise_if_cancelled(cancel)
         for attempt in range(2):
+            _raise_if_cancelled(cancel)
             try:
                 with requests.get(
                     url,
@@ -463,26 +482,40 @@ class VKService:
                     stream=True,
                     allow_redirects=True,
                 ) as response:
+                    _raise_if_cancelled(cancel)
                     if response.status_code != 200:
                         if attempt == 0 and response.status_code >= 500:
-                            time.sleep(0.4)
+                            if cancel is not None:
+                                if cancel.wait(0.4):
+                                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                            else:
+                                time.sleep(0.4)
                             continue
                         return b""
                     data = bytearray()
                     for chunk in response.iter_content(65536):
+                        _raise_if_cancelled(cancel)
                         if not chunk:
                             continue
                         data.extend(chunk)
                         if len(data) > COVER_MAX_BYTES:
                             return b""
+                    _raise_if_cancelled(cancel)
                     return bytes(data) if len(data) > 100 else b""
+            except VKError:
+                raise
             except requests.RequestException:
+                _raise_if_cancelled(cancel)
                 if attempt == 0:
-                    time.sleep(0.4)
+                    if cancel is not None:
+                        if cancel.wait(0.4):
+                            raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                    else:
+                        time.sleep(0.4)
                     continue
         return b""
 
-    def fetch_cover_path(self, track_id: str) -> str:
+    def fetch_cover_path(self, track_id: str, cancel: Optional[threading.Event] = None) -> str:
         raw = _span_key(track_id)
         if not raw:
             return ""
@@ -493,12 +526,14 @@ class VKService:
                 return str(target.resolve())
         except OSError:
             pass
+        _raise_if_cancelled(cancel)
         url = self._cover_url_for(raw)
         if not url:
             return ""
-        data = self._download_cover_bytes(url)
+        data = self._download_cover_bytes(url, cancel)
         if not data:
             return ""
+        _raise_if_cancelled(cancel)
         tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             tmp.write_bytes(data)
@@ -526,12 +561,17 @@ class VKService:
             "status", "progress", "path", "cover_path", "title", "artist", "album", "duration", "message"
         )}
 
-    def _set_job(self, raw_id: str, **fields: Any) -> None:
+    def _set_job(self, raw_id: str, cancel: Optional[threading.Event] = None, **fields: Any) -> None:
         with self._job_lock:
+            if cancel is not None and self._cancel.get(raw_id) is not cancel:
+                return
             job = self._jobs.get(raw_id)
-            if job is not None:
-                job.update(fields)
-                job["updated"] = time.monotonic()
+            if job is None:
+                return
+            if cancel is not None and cancel.is_set() and fields.get("status") == "ok":
+                return
+            job.update(fields)
+            job["updated"] = time.monotonic()
 
     def _cleanup_jobs_locked(self) -> None:
         now = time.monotonic()
@@ -574,7 +614,10 @@ class VKService:
             self._jobs[raw] = job
             self._cancel[raw] = cancel
             snapshot = self._snapshot_locked(job)
-        threading.Thread(target=self._download_worker, args=(raw, cancel), daemon=True).start()
+            self._download_workers = [t for t in self._download_workers if t.is_alive()]
+            thread = threading.Thread(target=self._download_worker, args=(raw, cancel), daemon=True)
+            self._download_workers.append(thread)
+        thread.start()
         return snapshot
 
     def cancel_download(self, track_id: str) -> dict[str, Any]:
@@ -584,34 +627,53 @@ class VKService:
             if event is not None:
                 event.set()
             job = self._jobs.get(raw)
+            if job is not None and job.get("status") == "pending":
+                job.update(status="error", message="Загрузка отменена", updated=time.monotonic())
             result = self._snapshot_locked(job) if job else {"status": "error", "message": "Загрузка не найдена"}
         return result
 
     def cancel_all(self) -> None:
         with self._job_lock:
-            for event in self._cancel.values():
+            for raw_id, event in self._cancel.items():
                 event.set()
+                job = self._jobs.get(raw_id)
+                if job is not None and job.get("status") == "pending":
+                    job.update(status="error", message="Загрузка отменена", updated=time.monotonic())
 
     def _download_worker(self, raw_id: str, cancel: threading.Event) -> None:
         track_id = "vk_" + raw_id
-        temp_path: Optional[Path] = None
+        temp_paths: list[Path] = []
         try:
+            _raise_if_cancelled(cancel)
             self._ensure_authenticated()
+            _raise_if_cancelled(cancel)
             track = self.client.lookup_track(raw_id)
             if track is None:
                 raise TrackUnavailable("Трек VK не найден в кэше. Повторите поиск.")
+            _raise_if_cancelled(cancel)
             audio = self.client.resolve_audio(track)
-            if cancel.is_set():
-                raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+            _raise_if_cancelled(cancel)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             ext = _extension_for(audio.url, audio.format)
+            token = uuid.uuid4().hex
             if audio.format == "hls":
-                final, temp_path = self._download_hls(track, audio.url, raw_id, cancel)
+                final = self.cache_dir / f"vk_{raw_id}.m4a"
+                ts_tmp = self.cache_dir / f"vk_{raw_id}.{token}.ts"
+                tmp = self.cache_dir / f"vk_{raw_id}.{token}.tmp.m4a"
+                temp_paths.extend([tmp, ts_tmp])
+                with self._job_lock:
+                    self._active_temps.update(temp_paths)
+                self._download_hls(track, audio.url, raw_id, cancel, ts_tmp=ts_tmp, tmp=tmp, final=final)
             else:
-                final, temp_path = self._download_direct(track, audio.url, raw_id, ext, cancel)
-            if cancel.is_set():
-                raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
-            cover_path = self.fetch_cover_path(track_id)
+                final = self.cache_dir / f"vk_{raw_id}{ext}"
+                tmp = self.cache_dir / f"vk_{raw_id}.{token}.tmp{ext}"
+                temp_paths.append(tmp)
+                with self._job_lock:
+                    self._active_temps.update(temp_paths)
+                self._download_direct(track, audio.url, raw_id, ext, cancel, tmp=tmp, final=final)
+            _raise_if_cancelled(cancel)
+            cover_path = self.fetch_cover_path(track_id, cancel)
+            _raise_if_cancelled(cancel)
             cover: Optional[bytes] = None
             if cover_path:
                 try:
@@ -624,30 +686,48 @@ class VKService:
                     album = self.client.album_title(track) or ""
                 except Exception:
                     album = ""
-            _embed_media_tags(final, track.title or "", track.artist or "", album, cover)
-            self._set_job(
-                raw_id,
-                status="ok",
-                progress=100,
-                path=str(final.resolve()),
-                cover_path=cover_path,
-                title=track.title or "",
-                artist=track.artist or "",
-                album=album,
-                duration=int(track.duration or 0),
-                message="",
-            )
+            _raise_if_cancelled(cancel)
+            _embed_media_tags(tmp, track.title or "", track.artist or "", album, cover)
+            _raise_if_cancelled(cancel)
+            try:
+                size = tmp.stat().st_size
+            except OSError:
+                size = 0
+            if size <= 512:
+                raise VKError("MEDIA_EMPTY", "Получен пустой аудиофайл VK", stage="download")
+            with self._job_lock:
+                if cancel.is_set() or self._cancel.get(raw_id) is not cancel:
+                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                job = self._jobs.get(raw_id)
+                if job is None or job.get("status") != "pending":
+                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                os.replace(tmp, final)
+                job.update(
+                    status="ok",
+                    progress=100,
+                    path=str(final.resolve()),
+                    cover_path=cover_path,
+                    title=track.title or "",
+                    artist=track.artist or "",
+                    album=album,
+                    duration=int(track.duration or 0),
+                    message="",
+                    updated=time.monotonic(),
+                )
         except VKError as exc:
             if isinstance(exc, AuthRequired):
                 self._mark_expired()
             message = sanitize(exc.message) or "Не удалось скачать трек VK"
-            self._set_job(raw_id, status="error", message=message)
+            self._set_job(raw_id, cancel=cancel, status="error", message=message)
         except Exception as exc:
-            self._set_job(raw_id, status="error", message=sanitize(str(exc)) or "Не удалось скачать трек VK")
+            self._set_job(raw_id, cancel=cancel, status="error",
+                          message=sanitize(str(exc)) or "Не удалось скачать трек VK")
         finally:
-            if temp_path is not None:
+            with self._job_lock:
+                self._active_temps.difference_update(temp_paths)
+            for path in temp_paths:
                 try:
-                    temp_path.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 except OSError:
                     pass
 
@@ -655,29 +735,40 @@ class VKService:
                        timeout: tuple[float, float] = (8, 20)) -> requests.Response:
         last_error: Optional[Exception] = None
         for attempt in range(3):
-            if cancel.is_set():
-                raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+            _raise_if_cancelled(cancel)
             try:
                 response = requests.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+                if cancel.is_set():
+                    response.close()
+                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
                 if response.status_code in (200, 206):
                     return response
+                status_code = response.status_code
                 response.close()
-                if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
+                if status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    if cancel.wait(0.5 * (attempt + 1)):
+                        raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
                     continue
-                raise VKError("MEDIA_HTTP_ERROR", f"Сервер аудио VK вернул HTTP {response.status_code}",
-                              stage="download", http_status=response.status_code)
+                raise VKError("MEDIA_HTTP_ERROR", f"Сервер аудио VK вернул HTTP {status_code}",
+                              stage="download", http_status=status_code)
+            except VKError:
+                raise
             except requests.RequestException as exc:
                 last_error = exc
+                _raise_if_cancelled(cancel)
                 if attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
+                    if cancel.wait(0.5 * (attempt + 1)):
+                        raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
                     continue
         raise VKError("MEDIA_NETWORK_ERROR", "Ошибка сети при загрузке аудио VK: " + sanitize(str(last_error or "")),
                       stage="download")
 
-    def _download_direct(self, track: Track, url: str, raw_id: str, ext: str, cancel: threading.Event):
-        tmp = self.cache_dir / f"vk_{raw_id}.{uuid.uuid4().hex}.tmp"
-        final = self.cache_dir / f"vk_{raw_id}{ext}"
+    def _download_direct(self, track: Track, url: str, raw_id: str, ext: str, cancel: threading.Event,
+                         tmp: Optional[Path] = None, final: Optional[Path] = None):
+        if tmp is None:
+            tmp = self.cache_dir / f"vk_{raw_id}.{uuid.uuid4().hex}.tmp{ext}"
+        if final is None:
+            final = self.cache_dir / f"vk_{raw_id}{ext}"
         headers = {"User-Agent": UA_DESKTOP, "Accept": "*/*"}
         response = self._request_media(url, headers, cancel)
         try:
@@ -685,35 +776,34 @@ class VKService:
             written = 0
             with open(tmp, "wb") as output:
                 for chunk in response.iter_content(65536):
-                    if cancel.is_set():
-                        raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                    _raise_if_cancelled(cancel)
                     if not chunk:
                         continue
                     output.write(chunk)
                     written += len(chunk)
                     if total > 0:
-                        self._set_job(raw_id, progress=max(0, min(95, int(written * 95 / total))))
+                        self._set_job(raw_id, cancel=cancel,
+                                      progress=max(0, min(95, int(written * 95 / total))))
+            _raise_if_cancelled(cancel)
             if written <= 512:
                 raise VKError("MEDIA_EMPTY", "Получен пустой аудиофайл VK", stage="download")
-            os.replace(tmp, final)
             return final, tmp
-        except Exception:
+        finally:
             try:
                 response.close()
             except Exception:
                 pass
-            raise
 
     def _fetch_text(self, url: str, cancel: threading.Event) -> str:
         response = self._request_media(url, {"User-Agent": UA_DESKTOP, "Accept": "*/*"}, cancel)
         try:
             data = bytearray()
             for chunk in response.iter_content(65536):
-                if cancel.is_set():
-                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                _raise_if_cancelled(cancel)
                 data.extend(chunk)
                 if len(data) > 8 * 1024 * 1024:
                     raise VKError("HLS_ERROR", "Слишком большой HLS-плейлист VK", stage="download")
+            _raise_if_cancelled(cancel)
             return bytes(data).decode("utf-8", errors="replace")
         finally:
             response.close()
@@ -728,7 +818,9 @@ class VKService:
                 return candidate
         return ""
 
-    def _download_hls(self, track: Track, url: str, raw_id: str, cancel: threading.Event):
+    def _download_hls(self, track: Track, url: str, raw_id: str, cancel: threading.Event,
+                      ts_tmp: Optional[Path] = None, tmp: Optional[Path] = None,
+                      final: Optional[Path] = None):
         if not _is_trusted_host(url, MEDIA_HOST_ROOTS):
             raise VKError("HLS_ERROR", "VK вернул HLS-поток вне доверенных доменов", stage="download")
         playlist_url = url
@@ -765,8 +857,13 @@ class VKService:
         if not ffmpeg:
             raise VKError("FFMPEG_NOT_FOUND", "Для HLS-потока VK требуется FFmpeg", stage="download")
 
-        ts_tmp = self.cache_dir / f"vk_{raw_id}.{uuid.uuid4().hex}.ts"
-        tmp = self.cache_dir / f"vk_{raw_id}.{uuid.uuid4().hex}.tmp"
+        token = uuid.uuid4().hex
+        if ts_tmp is None:
+            ts_tmp = self.cache_dir / f"vk_{raw_id}.{token}.ts"
+        if tmp is None:
+            tmp = self.cache_dir / f"vk_{raw_id}.{token}.tmp.m4a"
+        if final is None:
+            final = self.cache_dir / f"vk_{raw_id}.m4a"
         key_url = ""
         key_data: Optional[bytes] = None
         key_iv = b""
@@ -812,9 +909,9 @@ class VKService:
         total_segments = len(segment_urls)
         with open(ts_tmp, "wb") as output:
             for index, segment in enumerate(segment_urls):
-                if cancel.is_set():
-                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                _raise_if_cancelled(cancel)
                 data = self._download_media_bytes(segment, cancel)
+                _raise_if_cancelled(cancel)
                 if not data:
                     raise VKError("HLS_ERROR", "Не удалось скачать сегмент HLS VK", stage="download")
                 if key_data:
@@ -826,34 +923,63 @@ class VKService:
                     cipher = AES.new(key_data, AES.MODE_CBC, iv)
                     data = cipher.decrypt(data)
                 output.write(data)
-                self._set_job(raw_id, progress=max(0, min(90, int((index + 1) * 90 / total_segments))))
+                self._set_job(raw_id, cancel=cancel,
+                              progress=max(0, min(90, int((index + 1) * 90 / total_segments))))
+        _raise_if_cancelled(cancel)
         import subprocess
-        final = self.cache_dir / f"vk_{raw_id}.m4a"
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,crypto,data",
+            "-i", str(ts_tmp), "-c", "copy", "-movflags", "+faststart", str(tmp),
+        ]
+        proc = None
         try:
-            result = subprocess.run(
-                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,crypto,data",
-                 "-i", str(ts_tmp), "-c", "copy", "-movflags", "+faststart", str(tmp)],
-                capture_output=True, timeout=60,
-            )
-            if result.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 512:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 60
+            while True:
+                if cancel.is_set():
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise VKError("HLS_ERROR", "FFmpeg не успел обработать HLS-поток VK", stage="download")
+                try:
+                    proc.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            _raise_if_cancelled(cancel)
+            if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 512:
                 raise VKError("HLS_ERROR", "Не удалось сохранить HLS-поток VK без перекодирования", stage="download")
-            os.replace(tmp, final)
-            return final, ts_tmp
+            return final, tmp
+        except VKError:
+            raise
+        except Exception as exc:
+            raise VKError("HLS_ERROR", "Не удалось запустить FFmpeg для HLS-потока VK", stage="download") from exc
         finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
 
     def _download_media_bytes(self, url: str, cancel: threading.Event) -> bytes:
         response = self._request_media(url, {"User-Agent": UA_DESKTOP, "Accept": "*/*"}, cancel)
         try:
             data = bytearray()
             for chunk in response.iter_content(65536):
-                if cancel.is_set():
-                    raise VKError("DOWNLOAD_CANCELLED", "Загрузка отменена", stage="download")
+                _raise_if_cancelled(cancel)
                 if chunk:
                     data.extend(chunk)
+            _raise_if_cancelled(cancel)
             return bytes(data)
         finally:
             response.close()
@@ -863,6 +989,22 @@ class VKService:
             if self._login_cancel_event is not None:
                 self._login_cancel_event.set()
         self.cancel_all()
+        with self._job_lock:
+            workers = list(self._download_workers)
+        deadline = time.monotonic() + 1.5
+        for worker in workers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if worker.is_alive():
+                worker.join(timeout=remaining)
+        with self._job_lock:
+            leftover = list(self._active_temps)
+        for path in leftover:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             self.client.close()
         except Exception:

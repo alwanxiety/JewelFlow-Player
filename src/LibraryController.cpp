@@ -621,13 +621,15 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
                     g_waitingDownloads.insert_or_assign(path, std::move(download));
                     continue;
                 }
-                try {
-                    auto future = audio.precomputeNormalizationGainAsync(path);
-                    pendingDownloadAnalyses.push_back({path, std::move(future)});
-                    g_waitingDownloads.insert_or_assign(path, std::move(download));
-                    continue;
-                } catch (...) {
-                    // Ошибка запуска анализа не должна мешать добавлению трека.
+                if (audio.isVolumeNormalizationEnabled()) {
+                    try {
+                        auto future = audio.precomputeNormalizationGainAsync(path);
+                        pendingDownloadAnalyses.push_back({path, std::move(future)});
+                        g_waitingDownloads.insert_or_assign(path, std::move(download));
+                        continue;
+                    } catch (...) {
+                        // Ошибка запуска анализа не должна мешать добавлению трека.
+                    }
                 }
                 if (enqueueTrackForLoad(path)) {
                     g_waitingDownloads.insert_or_assign(path, std::move(download));

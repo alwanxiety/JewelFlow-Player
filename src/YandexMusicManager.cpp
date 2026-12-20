@@ -13,6 +13,7 @@
 #include "Metadata.hpp"
 
 #include <iostream>
+#include <cstdio>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
@@ -70,7 +71,8 @@ static int findFreeLocalPort() {
     return resultPort;
 }
 
-static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, int timeoutMs, const std::wstring& bridgeKey) {
+static std::string httpRequestLocalUtf8(int port, const wchar_t* method, const std::wstring& pathAndQuery,
+                                        const std::string* body, int timeoutMs, const std::wstring& bridgeKey) {
     std::string result;
     HINTERNET hSession = WinHttpOpen(L"JewelPlayer/1.0",
                                      WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -86,7 +88,7 @@ static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, 
         return result;
     }
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", pathAndQuery.c_str(),
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, pathAndQuery.c_str(),
                                             nullptr, WINHTTP_NO_REFERER,
                                             WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
     if (!hRequest) {
@@ -96,14 +98,27 @@ static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, 
     }
 
     std::wstring headers = L"Accept: application/json\r\n";
+    if (body) {
+        headers += L"Content-Type: application/json; charset=utf-8\r\n";
+    }
     if (!bridgeKey.empty()) {
         headers += L"X-JewelFlow-Key: " + bridgeKey + L"\r\n";
     }
 
-    BOOL bResults = WinHttpSendRequest(hRequest,
-                                       headers.c_str(),
-                                       static_cast<DWORD>(-1),
-                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    BOOL bResults = FALSE;
+    if (body) {
+        bResults = WinHttpSendRequest(hRequest,
+                                      headers.c_str(),
+                                      static_cast<DWORD>(-1),
+                                      const_cast<char*>(body->data()),
+                                      static_cast<DWORD>(body->size()),
+                                      static_cast<DWORD>(body->size()), 0);
+    } else {
+        bResults = WinHttpSendRequest(hRequest,
+                                      headers.c_str(),
+                                      static_cast<DWORD>(-1),
+                                      WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    }
     if (bResults) {
         bResults = WinHttpReceiveResponse(hRequest, nullptr);
     }
@@ -132,6 +147,41 @@ static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, 
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return result;
+}
+
+static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, int timeoutMs, const std::wstring& bridgeKey) {
+    return httpRequestLocalUtf8(port, L"GET", pathAndQuery, nullptr, timeoutMs, bridgeKey);
+}
+
+static std::string httpPostLocalUtf8(int port, const std::wstring& pathAndQuery, const std::string& body,
+                                     int timeoutMs, const std::wstring& bridgeKey) {
+    return httpRequestLocalUtf8(port, L"POST", pathAndQuery, &body, timeoutMs, bridgeKey);
+}
+
+static std::string jsonEscapeUtf8(const std::string& value) {
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (unsigned char c : value) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
 }
 
 static void appendUtf8Codepoint(std::string& out, uint32_t cp) {
@@ -368,6 +418,7 @@ struct YandexMusicManager::Impl {
     std::string vkUserName;
     std::string vkAuthMessage;
     std::atomic<bool> isVkAuthBusy{false};
+    std::atomic<uint64_t> authEpoch{0};
     mutable std::mutex authMutex;
 
     std::atomic<uint64_t> searchSeq{0};
@@ -544,6 +595,7 @@ struct YandexMusicManager::Impl {
     }
 
     void queryStatusDirect() {
+        const uint64_t epoch = authEpoch.load();
         std::string json = httpGetLocalUtf8(bridgePort, L"/status", 1500, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning = true;
@@ -555,12 +607,14 @@ struct YandexMusicManager::Impl {
             bool vkBusy = extractJsonBool(json, "vk_busy");
             {
                 std::lock_guard<std::mutex> lock(authMutex);
-                isAuthenticated = auth;
-                userName = user;
-                if (auth) {
-                    authMessage = "Авторизован как: " + (user.empty() ? std::string("Пользователь") : user);
-                } else {
-                    authMessage = "";
+                if (authEpoch.load() == epoch) {
+                    isAuthenticated = auth;
+                    userName = user;
+                    if (auth) {
+                        authMessage = "Авторизован как: " + (user.empty() ? std::string("Пользователь") : user);
+                    } else {
+                        authMessage = "";
+                    }
                 }
                 isVkAuthenticated = vkAuth;
                 vkUserName = vkUser;
@@ -849,11 +903,15 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
         std::lock_guard<std::mutex> lock(m_impl->authMutex);
         m_impl->authMessage = "Проверка токена в Яндекс Музыке...";
     }
+    const uint64_t epoch = m_impl->authEpoch.fetch_add(1) + 1;
 
-    m_impl->runAsync([this, tokenOrUrl, onDone]() {
-        std::string encoded = urlEncodeUtf8(tokenOrUrl);
-        std::wstring path = L"/auth?token=" + MetadataParser::utf8ToWide(encoded);
-        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 15000, m_impl->bridgeKey);
+    m_impl->runAsync([this, tokenOrUrl, onDone, epoch]() {
+        const std::string body = std::string("{\"token\":\"") + jsonEscapeUtf8(tokenOrUrl) +
+            "\",\"generation\":" + std::to_string(epoch) + "}";
+        std::string resp;
+        if (m_impl->authEpoch.load() == epoch) {
+            resp = httpPostLocalUtf8(m_impl->bridgePort, L"/auth", body, 15000, m_impl->bridgeKey);
+        }
 
         bool success = false;
         std::string msg;
@@ -861,15 +919,20 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
         if (!resp.empty()) {
             std::string st = extractJsonString(resp, "status");
             if (st == "ok") {
-                success = true;
                 bool auth = extractJsonBool(resp, "authenticated");
                 std::string user = extractJsonString(resp, "user");
                 {
                     std::lock_guard<std::mutex> lock(m_impl->authMutex);
-                    m_impl->isAuthenticated = auth;
-                    m_impl->userName = user;
-                    m_impl->authMessage = "Успешно авторизован как: " + user;
-                    msg = m_impl->authMessage;
+                    if (m_impl->authEpoch.load() != epoch) {
+                        m_impl->authMessage = "Авторизация отменена";
+                        msg = m_impl->authMessage;
+                    } else {
+                        success = true;
+                        m_impl->isAuthenticated = auth;
+                        m_impl->userName = user;
+                        m_impl->authMessage = "Успешно авторизован как: " + user;
+                        msg = m_impl->authMessage;
+                    }
                 }
             } else {
                 std::string err = extractJsonString(resp, "message");
@@ -881,9 +944,13 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
                 }
             }
         } else {
-            msg = "Нет ответа от локального моста Яндекс Музыки (127.0.0.1:" +
-                  std::to_string(m_impl->bridgePort) + ")";
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
+            if (m_impl->authEpoch.load() != epoch) {
+                msg = "Авторизация отменена";
+            } else {
+                msg = "Нет ответа от локального моста Яндекс Музыки (127.0.0.1:" +
+                      std::to_string(m_impl->bridgePort) + ")";
+            }
             m_impl->authMessage = msg;
         }
 
@@ -896,13 +963,27 @@ void YandexMusicManager::submitTokenAsync(const std::string& tokenOrUrl, std::fu
 
 void YandexMusicManager::logoutAsync(std::function<void()> onDone) {
     if (!m_impl) return;
-    m_impl->runAsync([this, onDone]() {
-        httpGetLocalUtf8(m_impl->bridgePort, L"/logout", 5000, m_impl->bridgeKey);
+    const uint64_t generation = m_impl->authEpoch.fetch_add(1) + 1;
+    m_impl->runAsync([this, onDone, generation]() {
+        const std::wstring path = L"/logout?generation=" + std::to_wstring(generation);
+        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 5000, m_impl->bridgeKey);
+        std::string message;
+        if (resp.empty()) {
+            message = "Нет ответа от локального моста Яндекс Музыки — выход выполнен локально";
+        } else {
+            std::string st = extractJsonString(resp, "status");
+            if (st == "ok") {
+                message = "Вы вышли из аккаунта";
+            } else {
+                message = extractJsonString(resp, "message");
+                if (message.empty()) message = "Не удалось полностью удалить сохранённый токен Яндекса";
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
             m_impl->isAuthenticated = false;
             m_impl->userName = "";
-            m_impl->authMessage = "Вы вышли из аккаунта";
+            m_impl->authMessage = message;
         }
         if (onDone) onDone();
     });
