@@ -4,6 +4,8 @@
 #include <winhttp.h>
 
 #include "LyricsFetcher.hpp"
+#include "LyricsMatch.hpp"
+#include "TextUtils.hpp"
 #include "Metadata.hpp"
 
 #include <filesystem>
@@ -16,17 +18,15 @@
 #include <iterator>
 
 namespace fs = std::filesystem;
+using TextUtils::isEscapedAt;
+using TextUtils::appendUtf8Codepoint;
+using TextUtils::urlEncodeUtf8;
+using TextUtils::trimCopy;
 
 // Флаг аварийной остановки: позволяет воркеру прервать сетевые попытки
 // при завершении приложения, не дожидаясь всех таймаутов WinHTTP.
 static std::atomic<bool> g_lyricsAbort{false};
 
-static std::string trimCopy(const std::string& s) {
-    auto first = s.find_first_not_of(" \t\r\n\0");
-    if (first == std::string::npos) return "";
-    auto last = s.find_last_not_of(" \t\r\n\0");
-    return s.substr(first, last - first + 1);
-}
 
 static void replaceAllInPlace(std::string& str, const std::string& from, const std::string& to) {
     if (from.empty()) return;
@@ -37,22 +37,6 @@ static void replaceAllInPlace(std::string& str, const std::string& from, const s
     }
 }
 
-static std::string urlEncodeUtf8(const std::string& value) {
-    std::ostringstream escaped;
-    escaped.fill('0');
-    escaped << std::hex;
-
-    for (unsigned char c : value) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            escaped << c;
-        } else if (c == ' ') {
-            escaped << "%20";
-        } else {
-            escaped << '%' << std::uppercase << std::setw(2) << int(c) << std::nouppercase;
-        }
-    }
-    return escaped.str();
-}
 
 // Постоянный HTTP-клиент: один WinHTTP-сеанс и keep-alive соединения по хостам.
 // Раньше на каждый запрос открывался новый сеанс — это добавляло TLS-handshake
@@ -186,23 +170,6 @@ static std::string httpGetUtf8(const std::wstring& host, const std::wstring& pat
 }
 
 // Быстрый парсер JSON-строки по ключу (корректно обрабатывает экранирование \n, \", \\ и \uXXXX в UTF-8)
-static void appendUtf8Codepoint(std::string& out, uint32_t cp) {
-    if (cp <= 0x7F) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
-        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-}
 
 static std::string extractJsonStringField(const std::string& json, const std::string& fieldName, size_t startSearchPos = 0, size_t* outNextPos = nullptr) {
     std::string pattern = "\"" + fieldName + "\"";
@@ -343,14 +310,6 @@ static float extractJsonNumberField(const std::string& json, const std::string& 
     }
 }
 
-static bool isEscapedAt(const std::string& s, size_t pos) {
-    size_t backslashes = 0;
-    while (pos > 0 && s[pos - 1] == '\\') {
-        ++backslashes;
-        --pos;
-    }
-    return (backslashes & 1) != 0;
-}
 
 static std::vector<std::string> extractJsonObjectsFromArray(const std::string& json, size_t maxObjects = 25) {
     std::vector<std::string> objects;
@@ -1664,8 +1623,87 @@ void LyricsFetcher::workerFunc(const Request& req) {
         R"(\s*(?:\(|\[|\s-\s)(?:[^()\[\]]*\s)?(?:remaster(?:ed)?|radio edit|album version|single version|live|acoustic|deluxe|sped up|slowed)(?:[^()\[\]]*)[)\]]?\s*$)",
         std::regex::icase);
     const auto baseTitle = trimCopy(std::regex_replace(cTitle, releaseSuffix, ""));
+    const LyricsMatch::TrackMeta trackMeta{cTitle, cArtist, durationSec};
 
-    // 2. Запрос к https://lrclib.net/api/get (точный поиск синхронизированного караоке)
+    struct ScoredCandidate {
+        std::string synced;
+        std::string plain;
+        float score = -1.0f;
+        bool syncedSuitable = false;
+        bool hasSynced = false;
+        bool hasPlain = false;
+    };
+    ScoredCandidate bestSynced;
+    ScoredCandidate bestPlain;
+
+    auto considerLrclibObject = [&](const std::string& obj) {
+        if (m_requestId.load() != reqId) return;
+        LyricsMatch::Candidate cand;
+        cand.trackName = extractJsonStringField(obj, "trackName");
+        cand.artistName = extractJsonStringField(obj, "artistName");
+        cand.albumName = extractJsonStringField(obj, "albumName");
+        cand.durationSec = extractJsonNumberField(obj, "duration");
+        const std::string synced = extractJsonStringField(obj, "syncedLyrics");
+        const std::string plain = extractJsonStringField(obj, "plainLyrics");
+        if (synced.empty() && plain.empty()) return;
+
+        if (!synced.empty()) {
+            LyricsMatch::Candidate syncedCand = cand;
+            syncedCand.hasSynced = true;
+            syncedCand.hasPlain = false;
+            const auto sc = LyricsMatch::scoreCandidate(trackMeta, syncedCand);
+            if (sc.plausible && sc.total > bestSynced.score) {
+                bestSynced.synced = synced;
+                bestSynced.plain = plain;
+                bestSynced.score = sc.total;
+                bestSynced.syncedSuitable = sc.syncedSuitable;
+                bestSynced.hasSynced = true;
+                bestSynced.hasPlain = !plain.empty();
+            }
+        }
+        if (!plain.empty()) {
+            LyricsMatch::Candidate plainCand = cand;
+            plainCand.hasSynced = false;
+            plainCand.hasPlain = true;
+            const auto sc = LyricsMatch::scoreCandidate(trackMeta, plainCand);
+            if (sc.plausible && sc.total > bestPlain.score) {
+                bestPlain.plain = plain;
+                bestPlain.score = sc.total;
+                bestPlain.hasPlain = true;
+            }
+        }
+    };
+
+    auto commitStrongSynced = [&]() -> bool {
+        if (bestSynced.hasSynced && bestSynced.syncedSuitable && bestSynced.score >= 100.0f) {
+            commitResult(parseRawLyrics(bestSynced.synced, "LRCLIB"));
+            return true;
+        }
+        return false;
+    };
+
+    auto commitBestLrclib = [&]() -> bool {
+        if (bestSynced.hasSynced && bestSynced.syncedSuitable &&
+            (!bestPlain.hasPlain || bestSynced.score >= bestPlain.score)) {
+            commitResult(parseRawLyrics(bestSynced.synced, "LRCLIB"));
+            return true;
+        }
+        if (!fallbackPlain.empty()) {
+            commitResult(parseRawLyrics(fallbackPlain, fallbackSource.empty() ? "LRCLIB" : fallbackSource));
+            return true;
+        }
+        if (bestPlain.hasPlain) {
+            commitResult(parseRawLyrics(bestPlain.plain, "LRCLIB"));
+            return true;
+        }
+        if (bestSynced.hasSynced) {
+            commitResult(parseRawLyrics(bestSynced.synced, "LRCLIB"));
+            return true;
+        }
+        return false;
+    };
+
+    // 2. Запрос к https://lrclib.net/api/get (точный поиск)
     {
         std::string query = "/api/get?track_name=" + urlEncodeUtf8(cTitle);
         if (!cArtist.empty()) {
@@ -1679,18 +1717,8 @@ void LyricsFetcher::workerFunc(const Request& req) {
         if (m_requestId.load() != reqId) return;
 
         if (!json.empty()) {
-            std::string synced = extractJsonStringField(json, "syncedLyrics");
-            if (!synced.empty()) {
-                commitResult(parseRawLyrics(synced, "LRCLIB"));
-                return;
-            }
-            if (fallbackPlain.empty()) {
-                std::string pl = extractJsonStringField(json, "plainLyrics");
-                if (!pl.empty()) {
-                    fallbackPlain = pl;
-                    fallbackSource = "LRCLIB";
-                }
-            }
+            considerLrclibObject(json);
+            if (commitStrongSynced()) return;
         }
     }
 
@@ -1708,83 +1736,23 @@ void LyricsFetcher::workerFunc(const Request& req) {
         if (m_requestId.load() != reqId) return;
 
         if (!json.empty()) {
-            std::string synced = extractJsonStringField(json, "syncedLyrics");
-            if (!synced.empty()) {
-                commitResult(parseRawLyrics(synced, "LRCLIB"));
-                return;
-            }
-            if (fallbackPlain.empty()) {
-                std::string pl = extractJsonStringField(json, "plainLyrics");
-                if (!pl.empty()) {
-                    fallbackPlain = pl;
-                    fallbackSource = "LRCLIB";
-                }
-            }
+            considerLrclibObject(json);
+            if (commitStrongSynced()) return;
         }
     }
 
-    // 3. Поиск караоке через https://lrclib.net/api/search со строгой приоритезацией караоке
-    auto searchLrclibForSynced = [&](const std::string& queryPath) -> bool {
+    // 3. Поиск через https://lrclib.net/api/search с оценкой кандидатов по метаданным
+    auto searchLrclib = [&](const std::string& queryPath) -> bool {
         if (m_requestId.load() != reqId) return false;
         std::string sJson = httpGetUtf8(L"lrclib.net", MetadataParser::utf8ToWide(queryPath));
         if (m_requestId.load() != reqId || sJson.empty()) return false;
 
         auto objects = extractJsonObjectsFromArray(sJson);
         if (objects.empty()) return false;
-
-        struct Candidate {
-            std::string synced;
-            std::string plain;
-            float score = -1.0f;
-        };
-        Candidate bestCandidate;
-
         for (const auto& obj : objects) {
-            std::string synced = extractJsonStringField(obj, "syncedLyrics");
-            std::string plain = extractJsonStringField(obj, "plainLyrics");
-            float itemDur = extractJsonNumberField(obj, "duration");
-            if (synced.empty() && plain.empty()) continue;
-
-            float score = 0.0f;
-            if (!synced.empty()) {
-                // Абсолютный приоритет караоке
-                score = 1000.0f;
-                if (durationSec > 0 && itemDur > 0.0f) {
-                    float diff = std::abs(itemDur - static_cast<float>(durationSec));
-                    if (diff <= 2.5f) {
-                        score += 500.0f - diff * 20.0f;
-                    } else if (diff <= 6.0f) {
-                        score += 300.0f - diff * 10.0f;
-                    } else if (diff <= 15.0f) {
-                        score += 100.0f - diff * 5.0f;
-                    } else {
-                        score -= std::min(diff * 2.0f, 200.0f);
-                    }
-                }
-            } else if (!plain.empty()) {
-                score = 50.0f;
-                if (durationSec > 0 && itemDur > 0.0f) {
-                    float diff = std::abs(itemDur - static_cast<float>(durationSec));
-                    if (diff <= 3.5f) score += 40.0f;
-                }
-            }
-
-            if (score > bestCandidate.score) {
-                bestCandidate.score = score;
-                bestCandidate.synced = synced;
-                bestCandidate.plain = plain;
-            }
+            considerLrclibObject(obj);
         }
-
-        if (!bestCandidate.synced.empty()) {
-            commitResult(parseRawLyrics(bestCandidate.synced, "LRCLIB"));
-            return true;
-        }
-        if (fallbackPlain.empty() && !bestCandidate.plain.empty()) {
-            fallbackPlain = bestCandidate.plain;
-            fallbackSource = "LRCLIB";
-        }
-        return false;
+        return commitStrongSynced();
     };
 
     // Небольшая пауза перед поиском во избежание burst rate-limit
@@ -1793,34 +1761,32 @@ void LyricsFetcher::workerFunc(const Request& req) {
     // Сначала точный поиск по имени трека и полному исполнителю
     std::string sPath1 = "/api/search?track_name=" + urlEncodeUtf8(cTitle);
     if (!cArtist.empty()) sPath1 += "&artist_name=" + urlEncodeUtf8(cArtist);
-    if (searchLrclibForSynced(sPath1)) return;
+    if (searchLrclib(sPath1)) return;
 
     // Затем поиск по имени трека и primaryArtist (если отличается)
     if (primaryArtist != cArtist) {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
         std::string sPathPrimary = "/api/search?track_name=" + urlEncodeUtf8(cTitle) + "&artist_name=" + urlEncodeUtf8(primaryArtist);
-        if (searchLrclibForSynced(sPathPrimary)) return;
+        if (searchLrclib(sPathPrimary)) return;
     }
 
     // Затем общий поиск по q=...
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     std::string searchQuery = cArtist.empty() ? cTitle : (cArtist + " " + cTitle);
     std::string sPath2 = "/api/search?q=" + urlEncodeUtf8(searchQuery);
-    if (searchLrclibForSynced(sPath2)) return;
+    if (searchLrclib(sPath2)) return;
     if (!baseTitle.empty() && baseTitle != cTitle) {
         const auto& searchArtist = primaryArtist.empty() ? cArtist : primaryArtist;
         std::string baseQuery = "/api/search?track_name=" + urlEncodeUtf8(baseTitle);
         if (!searchArtist.empty()) baseQuery += "&artist_name=" + urlEncodeUtf8(searchArtist);
-        if (searchLrclibForSynced(baseQuery)) return;
+        if (searchLrclib(baseQuery)) return;
     }
 
     if (m_requestId.load() != reqId) return;
 
-    // Если караоке нигде не нашлось, но был найден обычный текст песни — сохраняем его
-    if (!fallbackPlain.empty()) {
-        commitResult(parseRawLyrics(fallbackPlain, fallbackSource.empty() ? "LRCLIB" : fallbackSource));
-        return;
-    }
+    // Выбираем лучшего кандидата LRCLIB: подходящее караоке имеет приоритет,
+    // но при существенном расхождении длительности/версии предпочитаем обычный текст.
+    if (commitBestLrclib()) return;
 
     // 4. Фолбэк на Genius (plain text)
     {

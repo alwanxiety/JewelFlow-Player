@@ -5,6 +5,11 @@
 #include "LibraryLoader.hpp"
 #include "MiniLyricsTransition.hpp"
 #include "Normalization.hpp"
+#include "PlaybackLogic.hpp"
+#include "LyricsMatch.hpp"
+#include <map>
+#include <set>
+#include <algorithm>
 
 #include <chrono>
 #include <fstream>
@@ -488,6 +493,251 @@ int main(int argc, char** argv) {
         CHECK(MiniLyricsTransition::sideAlpha(1.0f) == 1.0f);
         CHECK(MiniLyricsTransition::sideAlpha(0.5f) > 0.49f &&
               MiniLyricsTransition::sideAlpha(0.5f) < 0.51f);
+    }
+
+    {
+        // Roulette: uniform selection among all candidates except the current track.
+        std::mt19937 rng(12345);
+        CHECK(PlaybackLogic::selectRouletteTargetSlot(0, 0, rng) == -1);
+        CHECK(PlaybackLogic::selectRouletteTargetSlot(1, 0, rng) == 0);
+        CHECK(PlaybackLogic::selectRouletteTargetSlot(1, -1, rng) == 0);
+        for (int i = 0; i < 50; ++i) {
+            CHECK(PlaybackLogic::selectRouletteTargetSlot(2, 0, rng) == 1);
+            CHECK(PlaybackLogic::selectRouletteTargetSlot(2, 1, rng) == 0);
+        }
+        std::map<int, int> counts;
+        std::mt19937 distRng(777);
+        constexpr int kSamples = 20000;
+        for (int i = 0; i < kSamples; ++i) {
+            const int slot = PlaybackLogic::selectRouletteTargetSlot(5, 2, distRng);
+            CHECK(slot >= 0 && slot < 5 && slot != 2);
+            ++counts[slot];
+        }
+        CHECK(counts[2] == 0);
+        for (int slot = 0; slot < 5; ++slot) {
+            if (slot == 2) continue;
+            CHECK(counts[slot] > 4300 && counts[slot] < 5700);
+        }
+        std::mt19937 sameA(42), sameB(42);
+        for (int i = 0; i < 20; ++i) {
+            CHECK(PlaybackLogic::selectRouletteTargetSlot(6, 1, sameA) ==
+                  PlaybackLogic::selectRouletteTargetSlot(6, 1, sameB));
+        }
+
+        // Visible shelf slot lookup must use slot position, not library index.
+        const std::vector<int> visible{5, 2, 9};
+        CHECK(PlaybackLogic::findVisibleSlot(visible, 5) == 0);
+        CHECK(PlaybackLogic::findVisibleSlot(visible, 2) == 1);
+        CHECK(PlaybackLogic::findVisibleSlot(visible, 9) == 2);
+        CHECK(PlaybackLogic::findVisibleSlot(visible, 7) == -1);
+        CHECK(PlaybackLogic::findVisibleSlot({}, 0) == -1);
+
+        // Crossfade timing: 700 ms overlap, preload lead, safe fallbacks.
+        CHECK(PlaybackLogic::CrossfadeTiming::kFadeMs == 700.0f);
+        CHECK(PlaybackLogic::CrossfadeTiming::fadeSeconds() == 0.7f);
+        CHECK(PlaybackLogic::CrossfadeTiming::shouldStartPreload(10.0f));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartPreload(10.01f));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartPreload(0.05f));
+        CHECK(PlaybackLogic::CrossfadeTiming::shouldStartPreload(0.06f));
+        CHECK(PlaybackLogic::CrossfadeTiming::shouldStartCrossfade(0.7f, true, true, true, true, false));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartCrossfade(0.71f, true, true, true, true, false));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartCrossfade(0.05f, true, true, true, true, false));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartCrossfade(0.7f, false, true, true, true, false));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartCrossfade(0.7f, true, false, true, true, false));
+        CHECK(!PlaybackLogic::CrossfadeTiming::shouldStartCrossfade(0.7f, true, true, true, true, true));
+        CHECK(PlaybackLogic::CrossfadeTiming::reachedEnd(0.04f, false, 10.0f));
+        CHECK(!PlaybackLogic::CrossfadeTiming::reachedEnd(0.04f, false, 0.5f));
+        CHECK(PlaybackLogic::CrossfadeTiming::reachedEnd(0.04f, true, 0.5f));
+
+        // Preload invalidation/cancellation conditions and safe commit gates.
+        using PlaybackLogic::PreloadRules;
+        CHECK(!PreloadRules::shouldCancel(true, false, true, true));
+        CHECK(PreloadRules::shouldCancel(false, false, true, true));
+        CHECK(PreloadRules::shouldCancel(true, true, true, true));
+        CHECK(PreloadRules::shouldCancel(true, false, false, true));
+        CHECK(PreloadRules::shouldCancel(true, false, true, false));
+        CHECK(PreloadRules::canStart(true, true, true, false, false, 5.0f));
+        CHECK(!PreloadRules::canStart(false, true, true, false, false, 5.0f));
+        CHECK(!PreloadRules::canStart(true, false, true, false, false, 5.0f));
+        CHECK(!PreloadRules::canStart(true, true, false, false, false, 5.0f));
+        CHECK(!PreloadRules::canStart(true, true, true, true, false, 5.0f));
+        CHECK(!PreloadRules::canStart(true, true, true, false, true, 5.0f));
+        CHECK(!PreloadRules::canStart(true, true, true, false, false, 20.0f));
+        CHECK(PreloadRules::canCommit(true, true, true, false, true, 0.5f));
+        CHECK(!PreloadRules::canCommit(true, true, true, false, false, 0.5f));
+        CHECK(!PreloadRules::canCommit(false, true, true, false, true, 0.5f));
+        CHECK(!PreloadRules::canCommit(true, true, true, true, true, 0.5f));
+        CHECK(!PreloadRules::canCommit(true, true, true, false, true, 0.8f));
+    }
+
+    {
+        // Shuffle bag: full cycle without repeats, refill without immediate repeat.
+        using PlaybackLogic::ShuffleNavigator;
+        const std::vector<std::wstring> pool{L"A", L"B", L"C", L"D"};
+        ShuffleNavigator nav;
+        std::mt19937 rng(2024);
+        nav.onTrackStarted(L"A");
+        nav.setShuffleEnabled(true, pool, L"A", rng);
+        CHECK(nav.isShuffleEnabled());
+        std::vector<std::wstring> cycle;
+        std::wstring current = L"A";
+        for (int i = 0; i < 3; ++i) {
+            std::wstring next = nav.takeNext(pool, current, false, rng);
+            CHECK(!next.empty() && next != current && next != L"A");
+            nav.confirmRequest(next);
+            nav.onTrackStarted(next);
+            cycle.push_back(next);
+            current = next;
+        }
+        CHECK(std::set<std::wstring>(cycle.begin(), cycle.end()).size() == 3);
+        CHECK(nav.takeNext(pool, current, false, rng).empty()); // Loop None ends after cycle.
+        std::wstring refill = nav.takeNext(pool, current, true, rng);
+        CHECK(!refill.empty() && refill != current);
+        nav.confirmRequest(refill);
+        nav.onTrackStarted(refill);
+        CHECK(nav.history().size() == 5);
+
+        // Previous / Next navigate actually played history without consuming a new random track.
+        const size_t historyBefore = nav.history().size();
+        const std::wstring prev = nav.takePrev(pool, refill, rng);
+        CHECK(!prev.empty() && prev == nav.history()[nav.historyPosition() - 1]);
+        nav.confirmRequest(prev);
+        nav.onTrackStarted(prev);
+        const int posAfterPrev = nav.historyPosition();
+        const std::wstring forward = nav.takeNext(pool, prev, true, rng);
+        CHECK(forward == refill);
+        nav.confirmRequest(forward);
+        nav.onTrackStarted(forward);
+        CHECK(nav.history().size() == historyBefore);
+        CHECK(nav.historyPosition() == posAfterPrev + 1);
+
+        // Failed/cancelled selection is not written into history.
+        const std::wstring failed = nav.takeNext(pool, forward, true, rng);
+        CHECK(!failed.empty());
+        nav.confirmRequest(failed);
+        nav.onTrackFailed(failed);
+        CHECK(nav.history().size() == historyBefore);
+        CHECK(nav.history().back() == forward);
+
+        // Manual selection truncates forward history and syncs with the bag.
+        nav.confirmRequest(L"B");
+        nav.onTrackStarted(L"B");
+        CHECK(nav.history().back() == L"B");
+        CHECK(nav.historyPosition() == static_cast<int>(nav.history().size()) - 1);
+
+        // Removal/add/sort-filter sync: removed IDs never returned; new IDs enter the bag.
+        nav.onLibraryChanged({L"A", L"C", L"D", L"E"});
+        CHECK(std::find(nav.history().begin(), nav.history().end(), L"B") == nav.history().end());
+        const std::vector<std::wstring> filtered{L"E", L"D", L"C"};
+        std::set<std::wstring> drawn;
+        current = L"C";
+        nav.setShuffleEnabled(true, filtered, current, rng);
+        for (int i = 0; i < 2; ++i) {
+            const std::wstring next = nav.takeNext(filtered, current, false, rng);
+            if (next.empty()) break;
+            drawn.insert(next);
+            nav.confirmRequest(next);
+            nav.onTrackStarted(next);
+            current = next;
+        }
+        CHECK(drawn.count(L"C") == 0);
+        CHECK(drawn.count(L"E") == 1);
+        CHECK(drawn.count(L"D") == 1);
+
+        // Disabling shuffle clears bag/pending; single and empty pools are safe.
+        nav.setShuffleEnabled(false, filtered, current, rng);
+        CHECK(!nav.isShuffleEnabled());
+        CHECK(nav.bag().empty());
+        ShuffleNavigator emptyNav;
+        std::mt19937 emptyRng(5);
+        emptyNav.setShuffleEnabled(true, {}, {}, emptyRng);
+        CHECK(emptyNav.takeNext({}, {}, true, emptyRng).empty());
+        CHECK(emptyNav.takePrev({}, {}, emptyRng).empty());
+        ShuffleNavigator singleNav;
+        singleNav.onTrackStarted(L"Only");
+        singleNav.setShuffleEnabled(true, {L"Only"}, L"Only", emptyRng);
+        CHECK(singleNav.takeNext({L"Only"}, L"Only", false, emptyRng).empty());
+        CHECK(singleNav.takeNext({L"Only"}, {}, false, emptyRng) == L"Only");
+    }
+
+    {
+        // Lyrics candidate scoring: original, versions, duration and synced preference.
+        using namespace LyricsMatch;
+        const TrackMeta meta{"Song Title", "Artist", 200};
+        Candidate exactSynced{"Song Title", "Artist", "", 200.2f, true, false};
+        Candidate exactPlain{"Song Title", "Artist", "", 200.1f, false, true};
+        Candidate remixSynced{"Song Title (Remix)", "Artist", "", 200.0f, true, false};
+        Candidate slowedSynced{"Song Title (Slowed)", "Artist", "", 200.0f, true, false};
+        Candidate liveSynced{"Song Title (Live)", "Artist", "", 200.0f, true, false};
+        Candidate acousticSynced{"Song Title (Acoustic)", "Artist", "", 200.0f, true, false};
+        Candidate instrumentalSynced{"Song Title (Instrumental)", "Artist", "", 200.0f, true, false};
+        Candidate radioSynced{"Song Title (Radio Edit)", "Artist", "", 200.0f, true, false};
+        Candidate coverSynced{"Song Title (Cover)", "Artist", "", 200.0f, true, false};
+        Candidate nightcoreSynced{"Song Title (Nightcore)", "Artist", "", 200.0f, true, false};
+        Candidate spedSynced{"Song Title (Sped Up)", "Artist", "", 200.0f, true, false};
+        Candidate wrongDurationSynced{"Song Title", "Artist", "", 260.0f, true, false};
+        Candidate wrongArtistSynced{"Song Title", "Different Performer", "", 200.0f, true, false};
+        Candidate simplifiedPlain{"Song Title", "Artist", "", 200.0f, false, true};
+
+        const Score sExactSynced = scoreCandidate(meta, exactSynced);
+        const Score sExactPlain = scoreCandidate(meta, exactPlain);
+        CHECK(sExactSynced.plausible && sExactSynced.syncedSuitable);
+        CHECK(sExactSynced.total > sExactPlain.total);
+        CHECK(sExactSynced.versionScore == 15.0f);
+
+        const Score sRemix = scoreCandidate(meta, remixSynced);
+        const Score sSlowed = scoreCandidate(meta, slowedSynced);
+        const Score sLive = scoreCandidate(meta, liveSynced);
+        const Score sAcoustic = scoreCandidate(meta, acousticSynced);
+        const Score sInstrumental = scoreCandidate(meta, instrumentalSynced);
+        const Score sRadio = scoreCandidate(meta, radioSynced);
+        const Score sCover = scoreCandidate(meta, coverSynced);
+        const Score sNightcore = scoreCandidate(meta, nightcoreSynced);
+        const Score sSped = scoreCandidate(meta, spedSynced);
+        for (const Score* s : {&sRemix, &sSlowed, &sLive, &sAcoustic, &sInstrumental,
+                               &sRadio, &sCover, &sNightcore, &sSped}) {
+            CHECK(!s->syncedSuitable);
+            CHECK(s->versionScore < 0.0f);
+            CHECK(s->total < sExactPlain.total);
+        }
+        CHECK(sRemix.requestedVersion == 0 && sRemix.candidateVersion != 0);
+        CHECK(sLive.candidateVersion != sAcoustic.candidateVersion);
+        CHECK(sSlowed.candidateVersion != sNightcore.candidateVersion);
+        CHECK(sRadio.candidateVersion != sRemix.candidateVersion);
+
+        // Version-specific metadata: exact version match preferred over simplified/base title.
+        const TrackMeta liveMeta{"Song Title (Live)", "Artist", 200};
+        const Score liveExact = scoreCandidate(liveMeta, liveSynced);
+        const Score liveBase = scoreCandidate(liveMeta, {"Song Title", "Artist", "", 200.0f, true, false});
+        const Score liveRemix = scoreCandidate(liveMeta, remixSynced);
+        CHECK(liveExact.syncedSuitable && liveExact.total > liveBase.total);
+        CHECK(liveExact.total > liveRemix.total);
+
+        // Significant duration mismatch: reliable plain beats wrong karaoke.
+        const Score sWrongDur = scoreCandidate(meta, wrongDurationSynced);
+        CHECK(!sWrongDur.syncedSuitable);
+        CHECK(sWrongDur.total < sExactPlain.total);
+
+        // Artist mismatch is not a plausible match.
+        const Score sWrongArtist = scoreCandidate(meta, wrongArtistSynced);
+        CHECK(!sWrongArtist.plausible || sWrongArtist.total < sExactPlain.total);
+
+        // Simplified title fallback still finds a candidate when exact title has a suffix.
+        const TrackMeta radioMeta{"Song Title (Radio Edit)", "Artist", 200};
+        const Score sSimplified = scoreCandidate(radioMeta, simplifiedPlain);
+        CHECK(sSimplified.plausible);
+        CHECK(sSimplified.titleScore > 30.0f);
+        CHECK(!sSimplified.syncedSuitable);
+        CHECK(sSimplified.versionScore < 0.0f);
+
+        // A word like "Live" inside the actual song title is not a Live version tag.
+        const TrackMeta liveForeverMeta{"Live Forever", "Oasis", 276};
+        const Score sLiveForever = scoreCandidate(liveForeverMeta, {"Live Forever", "Oasis", "", 276.0f, false, true});
+        CHECK(sLiveForever.requestedVersion == 0);
+        CHECK(sLiveForever.versionScore == 15.0f);
+        const Score sLiveForeverLive = scoreCandidate(liveForeverMeta, {"Live Forever (Live)", "Oasis", "", 276.0f, true, false});
+        CHECK(sLiveForeverLive.candidateVersion != 0);
+        CHECK(sLiveForeverLive.total < sLiveForever.total);
     }
 
     if (g_failures == 0) {

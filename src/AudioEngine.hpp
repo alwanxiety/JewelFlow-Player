@@ -38,6 +38,9 @@ public:
 
     bool init();
     bool requestFile(const std::wstring& widePath);
+    bool preloadFile(const std::wstring& widePath);
+    bool isFilePreloaded(const std::wstring& widePath);
+    void cancelPreloadedFile();
     TrackLoad finishFile(bool startPaused, bool useCrossfade);
     void cancelPendingFile();
     bool fileLoaderIdle();

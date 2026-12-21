@@ -795,88 +795,6 @@ ImVec4 CalmGlassField(float light, float opacity) {
     return c;
 }
 
-bool DrawYandexAuthButton(const char* idStr, ImVec2 size, bool isAuthenticated, const std::string& userName, float alpha, float lightSurface, bool vkMode) {
-    ImGuiWindow* window = ImGui::GetCurrentWindow();
-    if (window->SkipItems) return false;
-
-    const ImGuiID id = window->GetID(idStr);
-    ImVec2 pos = window->DC.CursorPos;
-    const ImRect bb(pos, ImVec2(pos.x + size.x, pos.y + size.y));
-    ImGui::ItemSize(bb, 0.0f);
-    if (!ImGui::ItemAdd(bb, id)) return false;
-
-    bool hovered = false, held = false;
-    bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held);
-
-    ImDrawList* dl = window->DrawList;
-    ImVec2 c((bb.Min.x + bb.Max.x) * 0.5f, (bb.Min.y + bb.Max.y) * 0.5f);
-
-    const ImVec4 bgCol = CalmGlassField(lightSurface, alpha * (held ? 2.0f : (hovered ? 1.5f : 1.0f)));
-    const ImVec4 borderCol = CalmGlassBorder(lightSurface, alpha * (hovered || held ? 1.6f : 1.0f));
-    float rounding = size.y * 0.44f;
-    dl->AddRectFilled(bb.Min, bb.Max, ImColor(bgCol), rounding);
-    dl->AddRect(bb.Min, bb.Max, ImColor(borderCol), rounding, 0, 1.0f);
-
-    // Фирменный круг сервиса по центру кнопки
-    ImVec2 iconCenter(c.x, c.y);
-    float iconRadius = 8.5f;
-    ImVec4 iconColor = vkMode ? ImVec4(0.25f, 0.52f, 0.96f, 1.0f * alpha)
-                              : ImVec4(0.988f, 0.235f, 0.118f, 1.0f * alpha);
-    dl->AddCircleFilled(iconCenter, iconRadius, ImColor(iconColor), 24);
-
-    // Буква/логотип внутри круга
-    if (g_fontUiBadge) {
-        const char* letter = vkMode ? "VK" : "Я";
-        const float fontSize = g_fontUiBadge->FontSize * (vkMode ? 0.68f : 1.0f);
-        ImVec2 textSz = g_fontUiBadge->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, letter);
-        dl->AddText(g_fontUiBadge, fontSize,
-                    ImVec2(iconCenter.x - textSz.x * 0.5f, iconCenter.y - textSz.y * 0.5f - 0.5f),
-                    ImColor(1.0f, 1.0f, 1.0f, 1.0f * alpha), letter);
-    }
-
-    // Мини-индикатор статуса авторизации в правом нижнем углу кнопки
-    ImVec2 badgePos(bb.Max.x - 5.5f, bb.Max.y - 5.5f);
-    float badgeR = 3.8f;
-
-    // Тёмный контур подложки вокруг индикатора
-    dl->AddCircleFilled(badgePos, badgeR + 1.2f, ImColor(0.06f, 0.07f, 0.10f, 1.0f * alpha), 16);
-
-    if (isAuthenticated) {
-        // Зелёная точка со стилизованной векторной галочкой
-        ImVec4 greenCol = ImVec4(0.18f, 0.85f, 0.44f, 1.0f * alpha);
-        dl->AddCircleFilled(badgePos, badgeR, ImColor(greenCol), 16);
-
-        ImU32 checkCol = ImColor(1.0f, 1.0f, 1.0f, 1.0f * alpha);
-        dl->AddLine(ImVec2(badgePos.x - 1.6f, badgePos.y + 0.1f),
-                    ImVec2(badgePos.x - 0.3f, badgePos.y + 1.4f), checkCol, 1.2f);
-        dl->AddLine(ImVec2(badgePos.x - 0.3f, badgePos.y + 1.4f),
-                    ImVec2(badgePos.x + 1.6f, badgePos.y - 1.2f), checkCol, 1.2f);
-    } else {
-        // Красная точка со стилизованным векторным крестиком
-        ImVec4 redCol = ImVec4(0.88f, 0.28f, 0.28f, 0.95f * alpha);
-        dl->AddCircleFilled(badgePos, badgeR, ImColor(redCol), 16);
-
-        ImU32 crossCol = ImColor(1.0f, 1.0f, 1.0f, 0.95f * alpha);
-        dl->AddLine(ImVec2(badgePos.x - 1.2f, badgePos.y - 1.2f),
-                    ImVec2(badgePos.x + 1.2f, badgePos.y + 1.2f), crossCol, 1.1f);
-        dl->AddLine(ImVec2(badgePos.x - 1.2f, badgePos.y + 1.2f),
-                    ImVec2(badgePos.x + 1.2f, badgePos.y - 1.2f), crossCol, 1.1f);
-    }
-
-    if (hovered) {
-        const std::string serviceName = vkMode ? "VK Music" : "Яндекс Музыка";
-        if (isAuthenticated) {
-            std::string tip = serviceName + ": " + (userName.empty() ? std::string("Подключено") : userName) + "\nНажмите для управления аккаунтом";
-            showItemTooltip(tip.c_str());
-        } else {
-            const std::string tip = serviceName + ": Не авторизован\nНажмите для входа в аккаунт";
-            showItemTooltip(tip.c_str());
-        }
-    }
-
-    return pressed;
-}
-
 ImVec4 AccountStatusColor(int state, float light) {
     if (state == 2) {
         return ImLerp(ImVec4(0.46f, 0.92f, 0.62f, 1.0f), ImVec4(0.08f, 0.48f, 0.26f, 1.0f), light);
@@ -917,20 +835,9 @@ void DrawPanelDepth(ImVec2 min, ImVec2 max, float rounding, float light, float o
     panel->PopClipRect();
 }
 
-void DrawMatteFinish(ImDrawList&, ImVec2, ImVec2, float, float, float,
-                            ImDrawFlags, bool) {
-    // Плоское полупрозрачное стекло: без градиентов и внутренних теней.
-}
-
 void DrawWindowMaterial(float light, float opacity) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     const ImRect bounds = window->Rect();
-    ImDrawList& draw = *window->DrawList;
-    // Keep ImGui's scrollbar above the finish when the window needs to scroll.
-    const ImVec2 materialClip(bounds.Max.x - window->ScrollbarSizes.x, bounds.Max.y - window->ScrollbarSizes.y);
-    draw.PushClipRect(bounds.Min, materialClip, false);
-    DrawMatteFinish(draw, bounds.Min, bounds.Max, window->WindowRounding, light, opacity);
-    draw.PopClipRect();
     DrawPanelDepth(bounds.Min, bounds.Max, window->WindowRounding, light, opacity);
 }
 
@@ -1010,7 +917,7 @@ bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, float it
 }
 
 
-// ------------------ РАЗМЫТИЕ ФОНА ПОД МОДАЛЬНЫМ РЕДАКТОРОМ ------------------
+// ------------------ РАЗМЫТИЕ ФОНА ПОД СТЕКЛЯННЫМИ ПОВЕРХНОСТЯМИ ------------------
 // Дешёвый frosted-glass blur: захватываем уже нарисованный фон (3D + UI)
 // в текстуру, несколько раз уменьшаем и возвращаем обратно с GL_LINEAR.
 // Такой подход не требует отдельного шейдера и хорошо смотрится на тёмной теме.

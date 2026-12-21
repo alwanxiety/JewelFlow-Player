@@ -2,6 +2,7 @@
 #include "Animation.hpp"
 #include "RenderProfiler.hpp"
 #include "CoverTextureCache.hpp"
+#include "PlaybackLogic.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <cmath>
@@ -1311,17 +1312,22 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         if (inspectProgress > 0.01f) {
             m_accentOrigin = glm::vec2(0.5f, 0.46f);
         } else if (currentTrack >= 0 && currentTrack < static_cast<int>(playlist.size())) {
-            glm::vec2 boxPt = getBoxTopScreenPos(currentTrack, 0.0f, shelfScroll);
-            float u = boxPt.x / static_cast<float>(m_width);
-            float v = (static_cast<float>(m_height) - boxPt.y) / static_cast<float>(m_height);
-            m_accentOrigin = glm::vec2(std::clamp(u, 0.08f, 0.92f), std::clamp(v, 0.22f, 0.68f));
+            const int visibleSlot = PlaybackLogic::findVisibleSlot(visibleIndices, currentTrack);
+            if (visibleSlot >= 0) {
+                glm::vec2 boxPt = getBoxTopScreenPos(visibleSlot, 0.0f, shelfScroll);
+                float u = boxPt.x / static_cast<float>(m_width);
+                float v = (static_cast<float>(m_height) - boxPt.y) / static_cast<float>(m_height);
+                m_accentOrigin = glm::vec2(std::clamp(u, 0.08f, 0.92f), std::clamp(v, 0.22f, 0.68f));
+            } else {
+                m_accentOrigin = glm::vec2(0.5f, 0.45f);
+            }
         } else {
             m_accentOrigin = glm::vec2(0.5f, 0.45f);
         }
     }
 
     if (m_accentTransitionProg < 1.0f) {
-        // Плавное заполнение сцены длится ~1.35 секунды
+        // Плавное заполнение сцены длится ~1.2 секунды
         m_accentTransitionProg = std::min(1.0f, m_accentTransitionProg + dt / 1.2f);
     }
 

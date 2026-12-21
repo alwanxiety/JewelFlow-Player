@@ -302,6 +302,35 @@ bool AudioEngine::requestFile(const std::wstring& widePath) {
     return true;
 }
 
+bool AudioEngine::preloadFile(const std::wstring& widePath) {
+    if (!m_engine || widePath.empty()) return false;
+    {
+        std::lock_guard lock(m_loaderMutex);
+        ++m_loadGeneration;
+        m_loadGenerationSignal.store(m_loadGeneration, std::memory_order_release);
+        m_queuedPath = widePath;
+    }
+    m_loaderReady.notify_one();
+    return true;
+}
+
+bool AudioEngine::isFilePreloaded(const std::wstring& widePath) {
+    if (widePath.empty()) return false;
+    std::lock_guard lock(m_loaderMutex);
+    return m_preparedTrack && m_preparedTrack->generation == m_loadGeneration &&
+           m_preparedTrack->path == widePath && m_preparedTrack->sound != nullptr;
+}
+
+void AudioEngine::cancelPreloadedFile() {
+    {
+        std::lock_guard lock(m_loaderMutex);
+        ++m_loadGeneration;
+        m_loadGenerationSignal.store(m_loadGeneration, std::memory_order_release);
+        m_queuedPath.clear();
+    }
+    m_loaderReady.notify_one();
+}
+
 void AudioEngine::cancelPendingFile() {
     clearPendingNormalizationAnalysis();
     {
@@ -797,7 +826,7 @@ TrackLoad AudioEngine::finishFile(bool startPaused, bool useCrossfade) {
                            m_sound && m_isLoaded && (m_state == PlaybackState::Playing) && !startPaused;
 
     if (shouldCrossfade) {
-        // Уходящий трек плавно затихает с 1 до 0 за 1 секунду
+        // Уходящий трек плавно затихает с 1 до 0 за 700 мс
         cleanupFadingSound();
         m_fadingSound = m_sound;
         m_fadingSoundNormGain = m_soundNormGain;
@@ -822,7 +851,7 @@ TrackLoad AudioEngine::finishFile(bool startPaused, bool useCrossfade) {
 
         // Мастер-громкость всегда устанавливается в m_volume (никогда не 0!)
         ma_sound_set_volume(m_sound, effectiveVolume(m_soundNormGain));
-        // Линейный кроссфейд: старый трек 1.0 -> 0.0, новый 0.0 -> 1.0.
+        // Линейный кроссфейд 700 мс: старый трек 1.0 -> 0.0, новый 0.0 -> 1.0.
         // Сумма громкостей не превышает 1.0, поэтому нет перегрузки и клиппинга.
         ma_sound_set_fade_in_milliseconds(m_sound, 0.0f, 1.0f, 700);
         ma_sound_start(m_sound);

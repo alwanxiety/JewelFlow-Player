@@ -15,8 +15,16 @@ void stopPlayback(AudioEngine& audio, bool keepDuration = false);
 void togglePlayback(AudioEngine& audio, int fallbackTrack);
 bool applyPendingPlayback(AudioEngine& audio, float& discFlightProgress);
 void startRandomRoulette(const std::vector<int>& visibleIndices, AudioEngine& audio);
+const std::vector<int>* getNavigationList();
 int getNextTrackIndex(const std::vector<int>& activeList, bool allowWrap);
 int getPrevTrackIndex(const std::vector<int>& activeList);
+bool navigateNextTrack(AudioEngine& audio);
+bool navigatePrevTrack(AudioEngine& audio);
+void notifyPlaybackLibraryChanged();
+void notifyPlaybackNavigationChanged();
+void syncPlaybackNavigationState();
+void updateCrossfadePreload(AudioEngine& audio, double now, double& lastActiveTime);
 void processMediaActions(AudioEngine& audio, double now, double& lastActiveTime);
-void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveTime);
+void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveTime,
+                             float* discFlightProgress = nullptr);
 void syncSmtcPlaybackState(AudioEngine& audio);

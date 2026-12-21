@@ -97,20 +97,20 @@ extern std::wstring g_pendingRestorePath;
 extern bool g_hasSavedTrackPath;
 extern bool g_searchDirty;
 extern float g_shelfScroll;
-extern float g_targetScroll;
 extern char g_searchQuery[256];
 extern std::string g_lastSearchQuery;
 extern std::wstring g_localSearchKey;
 extern SearchSource g_searchSource;
 extern SearchSource g_lastSearchSource;
 extern int g_activePlayingTrack;
-extern int g_selectedTrack;
 extern bool g_sortShelfByArtist;
 extern PendingPlayback g_pendingPlayback;
 extern CoverFetcher g_coverFetcher;
 
 bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused = false, bool useCrossfade = true, float seekSeconds = 0.0f, bool stopOnFailure = false);
 void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndices);
+void notifyPlaybackLibraryChanged();
+void notifyPlaybackNavigationChanged();
 
 fs::path getExeDir() {
     wchar_t exePath[MAX_PATH] = {0};
@@ -605,6 +605,7 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
                     invalidateTrackBadge(index);
                     g_searchDirty = true;
                     rebuildVisibleIndicesIfNeeded();
+                    notifyPlaybackLibraryChanged();
                 }
                 if (requestTrackPlayback(index, audio)) focusTrackOnShelf(index, g_visibleIndices);
             } else if (known != g_trackPaths.end()) {

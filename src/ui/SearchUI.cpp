@@ -31,7 +31,6 @@
 extern std::vector<TrackData> g_playlist;
 extern std::unordered_map<std::wstring, int> g_trackPaths;
 extern std::deque<std::wstring> g_pendingLoadQueue;
-extern std::unordered_map<std::wstring, YmCompletedDownload> g_waitingDownloads;
 extern std::unordered_map<std::string, ImVec2> g_downloadOrigins;
 extern std::vector<DownloadArrival> g_downloadArrivals;
 extern std::vector<int> g_visibleIndices;
@@ -406,8 +405,6 @@ void drawSearchUI(const SearchUIContext& ctx) {
             panel->PushClipRect(panelMin, panelMax, false);
             DrawFrostedBackdrop(*panel, ImVec2(panelMin.x, panelBgTop), panelMax, searchRadius,
                                 ImDrawFlags_RoundCornersBottom, topLight, topBarAcc, w, h);
-            DrawMatteFinish(*panel, ImVec2(panelMin.x, std::max(panelMin.y, topBarY + topBarH - 1.0f)),
-                            panelMax, searchRadius, topLight, 1.0f, ImDrawFlags_RoundCornersBottom, true);
             panel->PushClipRect(ImVec2(panelMin.x, panelMin.y + 1.0f), panelMax, true);
             panel->AddRect(panelMin, panelMax, ImColor(searchBorder), searchRadius, ImDrawFlags_RoundCornersBottom);
             panel->PopClipRect();

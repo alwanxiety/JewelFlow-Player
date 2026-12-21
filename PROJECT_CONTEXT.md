@@ -2,7 +2,7 @@
 
 Служебный технический контекст для агентов, продолжающих разработку JewelFlow Player.
 Документ составлен по истории разработки и актуальному состоянию рабочей копии на 2026-12-19.
-Последний опубликованный релиз: `v1.4.2` (тег `v1.4.2`), remote git называется `main`.
+Последний опубликованный релиз: `v1.4.3` (тег `v1.4.3`), remote git называется `main`.
 Документ не является частью кода приложения и не должен влиять на сборку или поведение плеера.
 
 Важно: в корне проекта лежат локальные секреты/пользовательские данные (`credentials.json`,
@@ -52,9 +52,15 @@ JewelFlow Player — нативный Windows-плеер локальной и �
 
 ### Текущая версия
 
-- `CMakeLists.txt`: `project(JewelPlayer VERSION 1.4.2 LANGUAGES CXX C)`.
-- Последний релиз на GitHub: **v1.4.2**, тег `v1.4.2`, URL:
-  `https://github.com/alwanxiety/JewelFlow-Player/releases/tag/v1.4.2`.
+- `CMakeLists.txt`: `project(JewelPlayer VERSION 1.4.3 LANGUAGES CXX C)`.
+- Последний релиз на GitHub: **v1.4.3**, тег `v1.4.3`, URL:
+  `https://github.com/alwanxiety/JewelFlow-Player/releases/tag/v1.4.3`.
+- В `v1.4.3` вошла стабилизация v1.4.2: равномерная рулетка без перекоса текущего
+  трека, полноценная shuffle-очередь с историей навигации, настоящий автоматический
+  crossfade 700 мс с фоновой предзагрузкой, улучшенный подбор караоке LRCLIB по
+  метаданным/версии/длительности, корректный эпицентр цветовой волны на видимой
+  полке, единая навигация Next/Prev для дока, горячих клавиш и SMTC, очистка legacy
+  и расширенные регрессионные тесты.
 - В `v1.4.2` вошли: кнопки-стрелки перехода к началу/концу библиотеки у краёв окна
   и тумблер «Стрелки у краёв» в настройках (`edgeArrows` в `settings.cfg`),
   минималистичный ползунок библиотеки на линии полки с матовым размытым фоном,
@@ -225,10 +231,10 @@ C:\Users\tezak\CLionProjects\player\
 - **`src/ui/UIComponents.hpp/.cpp`** — Calm Glass и общие UI-примитивы:
   `CalmGlassSurface/Border`, `GlassOverlaySurface`, `SettingsGlassSurface`,
   `MatteSurface`, `CalmGlassField`, `DrawFrostedBackdrop*`, `DrawPanelDepth`,
-  `DrawMatteFinish`, `DrawWindowMaterial`, `ScreenBlur`, `IconButton`,
+  `DrawWindowMaterial`, `ScreenBlur`, `IconButton`,
   `AnimatedToggle`, `CustomScrubber`, `showItemTooltip`, `drawTriangle`,
   `DrawSearchSourceToggle`, `DrawAccountStatusLine`, `AccountStatusColor`,
-  `RoundedMenuItem`, legacy `DrawYandexAuthButton` (без вызова).
+  `RoundedMenuItem`.
 - **`src/ui/PlayerUI.hpp/.cpp`** — `drawPlayerDock`, `drawUnderBoxHoverPopup`,
   `drawTopLeftPills`, `drawWindowControls`, `drawEmptyHint`, `drawHotkeysDialog`.
 - **`src/ui/SearchUI.hpp/.cpp`** — `drawSearchUI` (топбар `TopBarClean`, `+ Файлы`,
@@ -255,9 +261,12 @@ C:\Users\tezak\CLionProjects\player\
   `processDownloads`, `openFileDialog`, `openFolderDialog`.
 - **`src/PlaybackController.hpp/.cpp`** — `triggerAutoLyricsForTrack`,
   `requestTrackPlayback`, `stopPlayback`, `togglePlayback`, `applyPendingPlayback`,
-  `startRandomRoulette`, `playbackNavigationIndex`, `getNextTrackIndex`,
-  `getPrevTrackIndex`, `processMediaActions`, `checkTrackEndAndAdvance`,
-  `syncSmtcPlaybackState`, `getRng`.
+  `startRandomRoulette`, `playbackNavigationIndex`, `getNavigationList`,
+  `getNextTrackIndex`, `getPrevTrackIndex`, `navigateNextTrack`, `navigatePrevTrack`,
+  `notifyPlaybackLibraryChanged`, `notifyPlaybackNavigationChanged`,
+  `syncPlaybackNavigationState`, `updateCrossfadePreload`, `processMediaActions`,
+  `checkTrackEndAndAdvance`, `syncSmtcPlaybackState`, `getRng`.
+  Чистая логика выбора/очередей — в `src/PlaybackLogic.hpp`.
 - **`src/main.cpp`** — только `main()` с вызовом `runApplication()`.
 
 Общие глобальные переменные (плейлист, индексы, кэш текстур, состояние поиска,
@@ -268,7 +277,8 @@ C:\Users\tezak\CLionProjects\player\
 
 ### `src/AudioEngine.hpp/.cpp`
 
-- Класс `AudioEngine`: публичные `init()`, `requestFile`, `finishFile(startPaused,useCrossfade)`,
+- Класс `AudioEngine`: публичные `init()`, `requestFile`, `preloadFile`,
+  `isFilePreloaded`, `cancelPreloadedFile`, `finishFile(startPaused,useCrossfade)`,
   `cancelPendingFile`, `fileLoaderIdle`, `pause/resume/togglePlayPause/stop`,
   `update`, `seekTo/seekBySeconds`, `setVolume/toggleMute`, getters,
   `setLoopMode/getLoopMode`, `setCrossfadeEnabled/isCrossfadeEnabled`,
@@ -347,11 +357,15 @@ C:\Users\tezak\CLionProjects\player\
 - `src/LyricsFetcher.*` — модель `LyricLine`, `LyricAnnotation`, `LyricsResult`,
   статусы (`Loading/FoundSynced/FoundPlain/NotFound...`), сетевые источники
   LRCLIB (synced/plain), Genius annotations, кэши (`lyrics_cache`), асинхронные
-  запросы; `LyricsLayout.hpp` — перенос/отрисовка (см. раздел 4).
+  запросы; `LyricsMatch.hpp` — оценка кандидатов LRCLIB по исполнителю, названию,
+  длительности и версии (Original/Remix/Slowed/Sped Up/Nightcore/Live/Acoustic/
+  Instrumental/Radio Edit/Cover); `LyricsLayout.hpp` — перенос/отрисовка (см. раздел 4).
 - `src/Logger.hpp` — `AppLog`, лог в `jewelflow.log`; не логировать cookies/токены.
 - `src/RenderProfiler.hpp` — профайлер/F3-оверлей (`RenderProfiler`, `RenderStage`).
 - `src/Animation.hpp` — `smoothStep`, `smootherStep`, `follow`, `followWeight`,
   `advance` и др. для анимаций.
+- `src/TextUtils.hpp` — общие `trimCopy`, `urlEncodeUtf8`, `appendUtf8Codepoint`,
+  `isEscapedAt` (вынесены из дублирующих копий).
 - `vk_music/` — перенесённая бизнес-логика VKMusicTest (см. раздел 7).
 - `soundcloud_*.py`, `ym_bridge.py` — Python-мост (см. раздел 8).
 
@@ -497,8 +511,8 @@ C:\Users\tezak\CLionProjects\player\
 - `DrawFrostedBackdropSurface`/`DrawFrostedBackdrop` — матовое стекло: размытый
   захваченный кадр (`ScreenBlur`) + полупрозрачная тонировка + рамка. Используется
   в поисковой панели/результатах, контекстных меню, тултипах, настройках, доке/панелях;
-- `DrawWindowMaterial`/`DrawPanelDepth`/`DrawMatteFinish` — тонкие рамки/глубина
-  панелей; тяжёлых теней и градиентов у панелей нет.
+- `DrawWindowMaterial`/`DrawPanelDepth` — тонкие рамки/глубина панелей;
+  тяжёлых теней и градиентов у панелей нет.
 
 ### Цвета, палитра и темы
 
@@ -699,12 +713,15 @@ C:\Users\tezak\CLionProjects\player\
 
 ### Воспроизведение, перемотка, переключение
 
-- `requestFile(path)` ставит файл в очередь загрузчику; `finishFile` разбирает
-  `m_preparedTrack` по generation, отклоняет устаревшие (`TrackLoad::Pending/
-  Failed/Ready`). При `shouldCrossfade` (useCrossfade && crossfadeEnabled && playing
-  && loaded && !startPaused): старый звук уходит в `m_fadingSound`, получает
-  `ma_sound_stop_with_fade_in_milliseconds(..., 700)`, новый — fade in 0→1 за 700 мс;
-  иначе — `clearPlayback(false)`, сброс DSP, новый звук стартует или встаёт на паузу.
+- `requestFile(path)` ставит файл в очередь загрузчику; `preloadFile(path)` заранее
+  готовит следующий трек для кроссфейда без изменения активного звука/нормализации;
+  `isFilePreloaded` проверяет готовность, `cancelPreloadedFile` инвалидирует
+  предзагрузку. `finishFile` разбирает `m_preparedTrack` по generation, отклоняет
+  устаревшие (`TrackLoad::Pending/Failed/Ready`). При `shouldCrossfade`
+  (useCrossfade && crossfadeEnabled && playing && loaded && !startPaused): старый звук
+  уходит в `m_fadingSound`, получает `ma_sound_stop_with_fade_in_milliseconds(..., 700)`,
+  новый — fade in 0→1 за 700 мс; иначе — `clearPlayback(false)`, сброс DSP, новый звук
+  стартует или встаёт на паузу.
 - `seekTo(normalized)`: очищает fadingSound, сбрасывает fadeEnd, `requestDSPReset()`,
   `ma_sound_seek_to_pcm_frame`, `ma_sound_set_fade_in_pcm_frames(1,1,0)`,
   `setVolume(effectiveVolume(currentSoundGain()))`. `seekBySeconds` вызывает `seekTo`.
@@ -715,10 +732,17 @@ C:\Users\tezak\CLionProjects\player\
   оставшийся fade до остановки (исправляет исчезновение уходящего трека после паузы
   посередине crossfade). `update()` также двигает normalization ramp (0.35 с) и
   применяет готовый результат фонового анализа.
-- `triggerFadeEnd`/`m_fadeEndTriggered` — плавное затухание к концу трека; `m_loopMode`
-  (`None/Track/All`) и `shuffle` логика в main (`getNextTrackIndex/Prev`,
-  `checkTrackEndAndAdvance`, `applyPendingPlayback`); `requestTrackPlayback` создаёт
-  pending playback и плавно запускает.
+- Автоматический кроссфейд: `updateCrossfadePreload` заранее (за 10 с до конца)
+  запускает `preloadFile` следующего трека (с учётом Shuffle/поиска/LoopMode),
+  `checkTrackEndAndAdvance` при остатке 700 мс забирает готовый `PreparedTrack` через
+  `commitPreloadedPlayback` и запускает перекрытие без повторного декодирования;
+  при неготовности — безопасный переход после конца. Предзагрузка не меняет активный
+  трек/UI/историю Shuffle и отменяется при смене очереди, настроек, удалении трека.
+  `triggerFadeEnd` оставлен как API, но автоматическое предзатухание перед концом
+  больше не вызывается (исключено двойное снижение громкости). `m_loopMode`
+  (`None/Track/All`) и `shuffle` логика — в `PlaybackController` (shuffle bag с
+  устойчивыми путями и историей, `getNextTrackIndex/Prev`, `navigateNext/Prev`);
+  `requestTrackPlayback` создаёт pending playback и плавно запускает.
 - Громкость: `m_volume` clamp 0..1, `m_isMuted`; `setVolume` при >0 снимает mute,
   обновляет `applyVolumeToSounds`; `toggleMute` переключает mute и применяет 0.
   `effectiveVolume(normGain)`: при mute 0, иначе `m_volume * (normalizationEnabled ?
@@ -1374,7 +1398,7 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
 - Для VK/звука: при желании ffmpeg для HLS-remux (не обязателен для MP3/AAC);
   Edge/Chrome для Playwright-входа VK; права администратора для Zapret/UAC
   SoundCloud.
-- CMake-проект (`project(JewelPlayer VERSION 1.4.2 LANGUAGES CXX C)`, C++20,
+- CMake-проект (`project(JewelPlayer VERSION 1.4.3 LANGUAGES CXX C)`, C++20,
   `WIN32` target `JewelPlayer`): FetchContent GLFW 3.4, GLM 1.0.1, GLAD master,
   ImGui v1.90.4, FreeType VER-2-13-3, stb master. Подключаются `WIN32`/libs:
   `freetype`, `glfw`, `glm::glm`, `opengl32`, `comdlg32`, `gdi32`, `shell32`,
@@ -1384,7 +1408,7 @@ daemon threads). `log_message` подавлен. `send_json(data,status)`. `do_G
   `jewelflow.rc`, `resources/jewelflow.ico` → build; `target_sources(JewelPlayer
   PRIVATE jewelflow.rc)`. `resources/jewelflow.rc.in` содержит `GLFW_ICON ICON`,
   `IDI_APP_ICON ICON`, `VS_VERSION_INFO`: ProductName/FileDescription `JewelFlow
-  Player`, CompanyName `JewelFlow`, FileVersion/ProductVersion `1.4.2.0`,
+  Player`, CompanyName `JewelFlow`, FileVersion/ProductVersion `1.4.3.0`,
   OriginalFilename `JewelPlayer.exe`. Иконка приложения — последняя версия
   `JewelFlow-Soft.ico` (светло-серый rounded square с J/play), пользователь просил
   заменить ею `JewelFlow-Matte`/первую розовую; файлы `resources/jewelflow.ico` и
@@ -1440,7 +1464,7 @@ git diff --check
   запуске распакует runtime в `%LOCALAPPDATA%/JewelFlow/runtime/<id>`).
 - Проверка версии/иконки: `Get-Item cmake-build-release\JewelPlayer.exe |
   Select-Object -ExpandProperty VersionInfo` (ProductName/FileDescription JewelFlow
-  Player, CompanyName JewelFlow, версия 1.4.2.0), `ExtractAssociatedIcon`/PowerShell
+  Player, CompanyName JewelFlow, версия 1.4.3.0), `ExtractAssociatedIcon`/PowerShell
   для проверки иконки. SMTC-идентификация проверялась через WinRT
   `GlobalSystemMediaTransportControlsSessionManager` (`SourceAppUserModelId =
   JewelFlow.Player`), `Get-StartApps` и ярлык меню «Пуск».
@@ -1499,8 +1523,8 @@ git diff --check
   модалок в inline-настройки.
 - **Кнопка авторизации в топбаре**: сначала показывала статус Яндекс/сервиса;
   владелец попросил убрать общий индикатор из топбара и перенести управление
-  аккаунтами в настройки отдельными пунктами. `DrawYandexAuthButton` осталась
-  неиспользуемой legacy-функцией; глобалы `g_showYmAuthModal`/`g_authModalVk` и
+  аккаунтами в настройки отдельными пунктами. Неиспользуемая legacy-функция
+  `DrawYandexAuthButton` удалена; глобалы `g_showYmAuthModal`/`g_authModalVk` и
   сам auth modal удалены. Не возвращать кнопку в топбар без запроса.
 - **Тултипы**: сначала стандартный `ImGui::SetTooltip` у курсора; затем
   фиксированное место около элемента (центр кнопки, gap 12, edge 8), свой фон,
@@ -1649,20 +1673,19 @@ git diff --check
 
 ## 13. Текущее состояние разработки
 
-### Статус git и сборки (на 2026-12-20)
+### Статус git и сборки (на 2026-12-21)
 
-- Ветка/remote: `main`, релиз `v1.4.2`; рабочее дерево после релизного коммита чистое.
-- Релиз `v1.4.2` включил кнопки-стрелки у краёв и тумблер их отключения, ползунок
-  библиотеки на линии полки и прокрутку к концу списка при запуске; `v1.4.1`
-  остался на `0b9b23e`, `v1.4.0` — на `16ddf3b`.
-- Release-сборка `JewelPlayer.exe` + `jewelflow_tests` собрана заново, встроенный
-  `ym_bridge.exe` пересобран PyInstaller с `--collect-all playwright`.
-- Release-сборка после последних inline-изменений успешно собиралась,
-  `ctest` 1/1 passed; `git diff --check` — только предупреждения CRLF для
-  `src/Metadata.cpp`/`src/main.cpp`. После последних правок в `src/main.cpp`
-  (inline-аккаунты) приложение не запущено; `JewelPlayer.exe` обновлён.
-- `release/` и `cmake-build-release/` содержат артефакты сборки; `dist/ym_bridge.exe`
-  пересобран с VK/Playwright; `jewelflow-runtime.bin` встроен в exe.
+- Ветка/remote: `main`, релиз `v1.4.3`; рабочее дерево после релизного коммита чистое.
+- Релиз `v1.4.3` включил стабилизацию v1.4.2: равномерную рулетку, shuffle bag с
+  историей, истинный crossfade 700 мс с предзагрузкой, оценку караоке LRCLIB,
+  эпицентр цветовой волны по видимой полке, единую навигацию и очистку legacy.
+- `v1.4.2` остался на `7ab3557`; `v1.4.1` — на `0b9b23e`, `v1.4.0` — на `16ddf3b`.
+- Чистая Release-сборка `JewelPlayer.exe` + `jewelflow_tests` прошла; `ctest` 1/1,
+  Python unittest 24 OK (1 skipped), упакованное приложение запускается и корректно
+  закрывается, `git diff --check` без ошибок. Аудиальное наложение crossfade вживую
+  не прослушивалось (проверены тайминги/логика и запуск).
+- `release/` и `cmake-build-release/` содержат артефакты сборки; `jewelflow-runtime.bin`
+  встроен в exe.
 
 ### Что реализовано и проверено
 
@@ -1701,8 +1724,8 @@ git diff --check
 - HLS VK: fMP4/нестандартные варианты не поддержаны; без ffmpeg HLS-remux
   недоступен; реальные тестовые VK-треки были MP3.
 - Inline-секция «Аккаунты» при 800p требует прокрутки (добавлены инпуты/кнопки);
-  в светлой теме визуально не проверялась. `DrawYandexAuthButton` остаётся
-  неиспользуемым legacy-кодом; можно удалить при рефакторинге, не ломая ссылки.
+  в светлой теме визуально не проверялась. `DrawYandexAuthButton` и пустая
+  `DrawMatteFinish` удалены при стабилизации.
 - Новая fallback-обложка «диск в коробке» и её финальный вариант без теней/рамок
   визуально проверялись ограниченно (тестовый трек подтягивал сетевую обложку);
   нужен чистый offline-тест/кэш.

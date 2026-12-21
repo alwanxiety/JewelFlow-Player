@@ -80,13 +80,13 @@ extern RouletteState g_roulette;
 extern CoverTextureCache g_coverTextures;
 extern std::deque<std::wstring> g_pendingLoadQueue;
 extern int g_selectedTrack;
-extern PendingPlayback g_pendingPlayback;
 
 bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused = false, bool useCrossfade = true, float seekSeconds = 0.0f, bool stopOnFailure = false);
 void stopPlayback(AudioEngine& audio, bool keepDuration = false);
 void togglePlayback(AudioEngine& audio, int fallbackTrack);
-int getNextTrackIndex(const std::vector<int>& activeList, bool allowWrap);
-int getPrevTrackIndex(const std::vector<int>& activeList);
+bool navigateNextTrack(AudioEngine& audio);
+bool navigatePrevTrack(AudioEngine& audio);
+void syncPlaybackNavigationState();
 void startRandomRoulette(const std::vector<int>& visibleIndices, AudioEngine& audio);
 void triggerAutoLyricsForTrack(int trackIdx, const AudioEngine& audio);
 void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndices);
@@ -477,20 +477,13 @@ void drawPlayerDock(const DockUIContext& ctx) {
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
             if (IconButton("##ShuffleBtn", IconType::Shuffle, ImVec2(secBtnSz, secBtnSz), g_isShuffle, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
                 g_isShuffle = !g_isShuffle;
+                syncPlaybackNavigationState();
             }
             bx += secBtnSz + btnGap;
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
             if (IconButton("##PrevBtn", IconType::Prev, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
-                if (g_pendingPlayback.path.empty() && audio.getPlaybackPosition() > 3.0f) {
-                    audio.seekTo(0.0f);
-                } else {
-                    const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
-                    int prevIdx = getPrevTrackIndex(listToUse);
-                    if (prevIdx >= 0 && requestTrackPlayback(prevIdx, audio)) {
-                        focusTrackOnShelf(prevIdx, g_visibleIndices);
-                    }
-                }
+                navigatePrevTrack(audio);
             }
             bx += secBtnSz + btnGap;
 
@@ -503,11 +496,7 @@ void drawPlayerDock(const DockUIContext& ctx) {
 
             ImGui::SetCursorPos(ImVec2(bx, row1CenterY - secBtnSz * 0.5f));
             if (IconButton("##NextBtn", IconType::Next, ImVec2(secBtnSz, secBtnSz), false, getUICol(bx + secBtnSz * 0.5f, row1CenterY), hudAlpha, false, 0.0f, dockLight, true)) {
-                const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
-                int nextIdx = getNextTrackIndex(listToUse, true);
-                if (nextIdx >= 0 && requestTrackPlayback(nextIdx, audio)) {
-                    focusTrackOnShelf(nextIdx, g_visibleIndices);
-                }
+                navigateNextTrack(audio);
             }
             bx += secBtnSz + btnGap;
 
@@ -518,6 +507,7 @@ void drawPlayerDock(const DockUIContext& ctx) {
                 if (lm == LoopMode::All) audio.setLoopMode(LoopMode::Track);
                 else if (lm == LoopMode::Track) audio.setLoopMode(LoopMode::None);
                 else audio.setLoopMode(LoopMode::All);
+                syncPlaybackNavigationState();
                 lastActiveTime = now;
             }
             if (lm == LoopMode::Track) {

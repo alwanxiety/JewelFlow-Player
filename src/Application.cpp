@@ -75,7 +75,7 @@
 namespace fs = std::filesystem;
 
 #ifndef JEWELFLOW_VERSION
-#define JEWELFLOW_VERSION "1.3.0"
+#error "JEWELFLOW_VERSION must be defined from CMake PROJECT_VERSION"
 #endif
 
 bool g_focusSearchInput = false;
@@ -1054,6 +1054,7 @@ int runApplication() {
         g_searchDirty = true;
         savePlaylistToDisk();
         rebuildVisibleIndicesIfNeeded();
+        notifyPlaybackLibraryChanged();
         if (removingActiveTrack && previousTrack >= 0) {
             if (previousTrack > index) --previousTrack;
             if (previousTrack >= 0 && previousTrack < static_cast<int>(g_playlist.size()) &&
@@ -1109,12 +1110,15 @@ int runApplication() {
             processEditorJobs(audio);
 
             // 2. Очередь загрузки треков в фоне
-            if (pollLibraryLoader(audio, now)) lastActiveTime = now;
+            if (pollLibraryLoader(audio, now)) {
+                lastActiveTime = now;
+                notifyPlaybackLibraryChanged();
+            }
 
             // 2.5. Приём завершённых онлайн-скачиваний из Яндекс Музыки
             processDownloads(audio, pendingDownloadAnalyses);
 
-            rebuildVisibleIndicesIfNeeded();
+            if (rebuildVisibleIndicesIfNeeded()) notifyPlaybackNavigationChanged();
 
             // 3. Обработка команд SMTC (Play, Pause, Next, Prev, Stop)
             processMediaActions(audio, now, lastActiveTime);
@@ -1122,7 +1126,8 @@ int runApplication() {
             audio.update();
 
             // 4. Автоматическое переключение на следующий трек при завершении
-            checkTrackEndAndAdvance(audio, now, lastActiveTime);
+            updateCrossfadePreload(audio, now, lastActiveTime);
+            checkTrackEndAndAdvance(audio, now, lastActiveTime, &discFlightProgress);
 
             // 5. Синхронизация статуса воспроизведения с SMTC и миниатюрой
             syncSmtcPlaybackState(audio);
@@ -1167,7 +1172,10 @@ int runApplication() {
         }
 
         const bool libraryChanged = pollLibraryLoader(audio, now);
-        if (libraryChanged) lastActiveTime = now;
+        if (libraryChanged) {
+            lastActiveTime = now;
+            notifyPlaybackLibraryChanged();
+        }
 
         // Приём завершённых фоновых загрузок обложек из сети (ленивая загрузка в VRAM)
         for (const auto& item : g_coverFetcher.pollCompleted()) {
@@ -1223,6 +1231,7 @@ int runApplication() {
         if (removalPhase == RemovalPhase::Idle) renderer.updateParallax(normMouseX, normMouseY, dt, parallaxActive);
 
         const bool visibleTracksChanged = rebuildVisibleIndicesIfNeeded();
+        if (visibleTracksChanged) notifyPlaybackNavigationChanged();
         if (startupScrollPending) {
             if (!g_visibleIndices.empty()) {
                 const float startupMaxScroll = (std::max)(0.0f,
@@ -1780,7 +1789,8 @@ int runApplication() {
             discFlightProgress = 0.0f;
         }
 
-        checkTrackEndAndAdvance(audio, now, lastActiveTime);
+        updateCrossfadePreload(audio, now, lastActiveTime);
+        checkTrackEndAndAdvance(audio, now, lastActiveTime, &discFlightProgress);
 
         int accentSourceIdx = g_roulette.active ? g_roulette.currentTrack : g_activePlayingTrack;
         glm::vec3 targetAccent = (accentSourceIdx >= 0 && accentSourceIdx < static_cast<int>(g_playlist.size()))
@@ -1889,7 +1899,8 @@ int runApplication() {
 
             // Воспроизведение / Пауза: Space
             if (ImGui::IsKeyPressed(ImGuiKey_Space)) {
-                togglePlayback(audio, g_visibleIndices.empty() ? -1 : g_visibleIndices.front());
+                const auto* navList = getNavigationList();
+                togglePlayback(audio, (navList && !navList->empty()) ? navList->front() : -1);
                 lastActiveTime = now;
             }
 
@@ -1897,11 +1908,7 @@ int runApplication() {
             if ((ctrl && ImGui::IsKeyPressed(ImGuiKey_RightArrow)) ||
                 ImGui::IsKeyPressed(ImGuiKey_N) ||
                 (!ctrl && ImGui::IsKeyPressed(ImGuiKey_Period))) {
-                const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
-                int nextIdx = getNextTrackIndex(listToUse, true);
-                if (nextIdx >= 0 && requestTrackPlayback(nextIdx, audio)) {
-                    focusTrackOnShelf(nextIdx, g_visibleIndices);
-                }
+                navigateNextTrack(audio);
                 lastActiveTime = now;
             }
 
@@ -1909,15 +1916,7 @@ int runApplication() {
             if ((ctrl && ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) ||
                 ImGui::IsKeyPressed(ImGuiKey_P) ||
                 (!ctrl && ImGui::IsKeyPressed(ImGuiKey_Comma))) {
-                if (g_pendingPlayback.path.empty() && audio.getPlaybackPosition() > 3.0f) {
-                    audio.seekTo(0.0f);
-                } else {
-                    const auto& listToUse = g_visibleIndices.empty() ? std::vector<int>{displayTrackIdx} : g_visibleIndices;
-                    int prevIdx = getPrevTrackIndex(listToUse);
-                    if (prevIdx >= 0 && requestTrackPlayback(prevIdx, audio)) {
-                        focusTrackOnShelf(prevIdx, g_visibleIndices);
-                    }
-                }
+                navigatePrevTrack(audio);
                 lastActiveTime = now;
             }
 
@@ -1950,6 +1949,7 @@ int runApplication() {
             // Случайный порядок (Shuffle): S
             if (ImGui::IsKeyPressed(ImGuiKey_S)) {
                 g_isShuffle = !g_isShuffle;
+                syncPlaybackNavigationState();
                 saveSettingsToDisk(audio);
                 lastActiveTime = now;
             }
@@ -1960,6 +1960,7 @@ int runApplication() {
                 if (lm == LoopMode::All) audio.setLoopMode(LoopMode::Track);
                 else if (lm == LoopMode::Track) audio.setLoopMode(LoopMode::None);
                 else audio.setLoopMode(LoopMode::All);
+                syncPlaybackNavigationState();
                 saveSettingsToDisk(audio);
                 lastActiveTime = now;
             }
@@ -2272,6 +2273,7 @@ int runApplication() {
                 g_sortShelfByArtist = !g_sortShelfByArtist;
                 g_searchDirty = true;
                 rebuildVisibleIndicesIfNeeded();
+                notifyPlaybackNavigationChanged();
                 if (g_contextMenuTrack >= 0) focusTrackOnShelf(g_contextMenuTrack, g_visibleIndices);
                 saveSettingsToDisk(audio);
             }
@@ -2301,7 +2303,7 @@ int runApplication() {
 
         drawHotkeysDialog(themeEase, currentThemeAccent);
 
-        // ------------------ МОДАЛЬНОЕ ОКНО АВТОРИЗАЦИИ ЯНДЕКС МУЗЫКИ ------------------
+        // ------------------ МОДАЛЬНЫЕ ДИАЛОГИ РЕДАКТОРА ТРЕКА ------------------
         const ImVec4 dialogInk = ImLerp(ImVec4(0.95f, 0.96f, 0.99f, 1),
                                        ImVec4(0.14f, 0.17f, 0.22f, 1), themeEase);
         const ImVec4 dialogMuted = ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1),

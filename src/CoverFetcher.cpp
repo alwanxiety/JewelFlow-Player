@@ -6,6 +6,7 @@
 #include "CoverFetcher.hpp"
 #include "Metadata.hpp"
 #include "LyricsFetcher.hpp"
+#include "TextUtils.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -17,13 +18,9 @@
 #include <iostream>
 
 namespace fs = std::filesystem;
+using TextUtils::urlEncodeUtf8;
+using TextUtils::trimCopy;
 
-static std::string trimCopy(const std::string& s) {
-    auto first = s.find_first_not_of(" \t\r\n\0");
-    if (first == std::string::npos) return "";
-    auto last = s.find_last_not_of(" \t\r\n\0");
-    return s.substr(first, last - first + 1);
-}
 
 static std::string cleanTrackQuery(const std::string& text) {
     std::string q = text;
@@ -43,22 +40,6 @@ static std::string cleanTrackQuery(const std::string& text) {
     return trimCopy(q);
 }
 
-static std::string urlEncodeUtf8(const std::string& value) {
-    std::ostringstream escaped;
-    escaped.fill('0');
-    escaped << std::hex;
-
-    for (unsigned char c : value) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            escaped << c;
-        } else if (c == ' ') {
-            escaped << "%20";
-        } else {
-            escaped << '%' << std::uppercase << std::setw(2) << int(c) << std::nouppercase;
-        }
-    }
-    return escaped.str();
-}
 
 static std::string httpGetUtf8(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent) {
     std::string result;
