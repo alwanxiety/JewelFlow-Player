@@ -166,7 +166,10 @@ class VKService:
     def __init__(self, data_dir: Optional[Path] = None, diag: Optional[Diagnostics] = None) -> None:
         self.data_dir = Path(data_dir) if data_dir else DATA_DIR
         self.cache_dir = self.data_dir / "cache"
-        self.covers_dir = self.data_dir / "covers"
+        env_music = os.environ.get("JEWELFLOW_MUSIC_VK", "").strip()
+        self.music_dir = Path(env_music) if env_music else self.cache_dir
+        env_covers = os.environ.get("JEWELFLOW_COVERS_DIR", "").strip()
+        self.covers_dir = Path(env_covers) if env_covers else (self.data_dir / "covers")
         self.diag = diag or Diagnostics()
         self.auth = AuthManager(self.data_dir)
         self.client = VKClient(self.auth, self.diag)
@@ -653,20 +656,20 @@ class VKService:
             _raise_if_cancelled(cancel)
             audio = self.client.resolve_audio(track)
             _raise_if_cancelled(cancel)
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.music_dir.mkdir(parents=True, exist_ok=True)
             ext = _extension_for(audio.url, audio.format)
             token = uuid.uuid4().hex
             if audio.format == "hls":
-                final = self.cache_dir / f"vk_{raw_id}.m4a"
-                ts_tmp = self.cache_dir / f"vk_{raw_id}.{token}.ts"
-                tmp = self.cache_dir / f"vk_{raw_id}.{token}.tmp.m4a"
+                final = self.music_dir / f"vk_{raw_id}.m4a"
+                ts_tmp = self.music_dir / f"vk_{raw_id}.{token}.ts"
+                tmp = self.music_dir / f"vk_{raw_id}.{token}.tmp.m4a"
                 temp_paths.extend([tmp, ts_tmp])
                 with self._job_lock:
                     self._active_temps.update(temp_paths)
                 self._download_hls(track, audio.url, raw_id, cancel, ts_tmp=ts_tmp, tmp=tmp, final=final)
             else:
-                final = self.cache_dir / f"vk_{raw_id}{ext}"
-                tmp = self.cache_dir / f"vk_{raw_id}.{token}.tmp{ext}"
+                final = self.music_dir / f"vk_{raw_id}{ext}"
+                tmp = self.music_dir / f"vk_{raw_id}.{token}.tmp{ext}"
                 temp_paths.append(tmp)
                 with self._job_lock:
                     self._active_temps.update(temp_paths)
@@ -766,9 +769,9 @@ class VKService:
     def _download_direct(self, track: Track, url: str, raw_id: str, ext: str, cancel: threading.Event,
                          tmp: Optional[Path] = None, final: Optional[Path] = None):
         if tmp is None:
-            tmp = self.cache_dir / f"vk_{raw_id}.{uuid.uuid4().hex}.tmp{ext}"
+            tmp = self.music_dir / f"vk_{raw_id}.{uuid.uuid4().hex}.tmp{ext}"
         if final is None:
-            final = self.cache_dir / f"vk_{raw_id}{ext}"
+            final = self.music_dir / f"vk_{raw_id}{ext}"
         headers = {"User-Agent": UA_DESKTOP, "Accept": "*/*"}
         response = self._request_media(url, headers, cancel)
         try:
@@ -859,11 +862,11 @@ class VKService:
 
         token = uuid.uuid4().hex
         if ts_tmp is None:
-            ts_tmp = self.cache_dir / f"vk_{raw_id}.{token}.ts"
+            ts_tmp = self.music_dir / f"vk_{raw_id}.{token}.ts"
         if tmp is None:
-            tmp = self.cache_dir / f"vk_{raw_id}.{token}.tmp.m4a"
+            tmp = self.music_dir / f"vk_{raw_id}.{token}.tmp.m4a"
         if final is None:
-            final = self.cache_dir / f"vk_{raw_id}.m4a"
+            final = self.music_dir / f"vk_{raw_id}.m4a"
         key_url = ""
         key_data: Optional[bytes] = None
         key_iv = b""

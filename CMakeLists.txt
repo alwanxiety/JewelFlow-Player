@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.4.3 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.4.4 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -87,6 +87,8 @@ add_executable(JewelPlayer WIN32
         src/ui/PlayerUI.cpp
         src/LibraryController.cpp
         src/PlaybackController.cpp
+        src/StoragePaths.cpp
+        src/StorageMigration.cpp
         src/Application.cpp
         src/main.cpp
         ${stb_SOURCE_DIR}/stb_vorbis.c
@@ -102,6 +104,7 @@ add_executable(JewelPlayer WIN32
 
 # Копируем ym_bridge.py для гарантированной доступности при запуске из IDE и папки сборки
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ym_bridge.py ${CMAKE_CURRENT_BINARY_DIR}/ym_bridge.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/jewel_paths.py ${CMAKE_CURRENT_BINARY_DIR}/jewel_paths.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_connection.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_connection.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_downloader.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_downloader.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/soundcloud_zapret.py ${CMAKE_CURRENT_BINARY_DIR}/soundcloud_zapret.py COPYONLY)
@@ -197,6 +200,8 @@ if(JEWELFLOW_BUILD_TESTS)
             src/Metadata.cpp
             src/CoverFetcher.cpp
             src/LibraryLoader.cpp
+            src/StoragePaths.cpp
+            src/StorageMigration.cpp
             ${glad_SOURCE_DIR}/src/glad.c
     )
     target_include_directories(jewelflow_tests PRIVATE
@@ -205,6 +210,7 @@ if(JEWELFLOW_BUILD_TESTS)
             ${glad_SOURCE_DIR}/include
     )
     target_link_libraries(jewelflow_tests PRIVATE opengl32 gdi32 user32 winhttp crypt32 ole32 windowscodecs winsqlite3 glm::glm)
+    target_compile_definitions(jewelflow_tests PRIVATE JEWELFLOW_VERSION="${PROJECT_VERSION}")
     if(MSVC)
         target_compile_options(jewelflow_tests PRIVATE /utf-8 /W3)
     endif()

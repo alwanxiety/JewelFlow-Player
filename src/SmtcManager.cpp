@@ -5,6 +5,9 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <systemmediatransportcontrolsinterop.h>
 #include <shobjidl.h>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <filesystem>
 #include <system_error>
 #include <iostream>
@@ -142,6 +145,59 @@ struct SmtcManager::Impl {
     std::wstring lastCover;
     std::wstring lastAppliedCover;
 
+    std::mutex coverMutex;
+    std::condition_variable coverCv;
+    std::thread coverWorker;
+    bool coverShutdown = false;
+    std::wstring coverRequestPath;
+    std::wstring coverRequestKey;
+    uint64_t coverLatestSerial = 0;
+    uint64_t coverProcessedSerial = 0;
+    uint64_t coverReadySerial = 0;
+    std::wstring coverReadyKey;
+    StorageFile coverReadyFile{ nullptr };
+    bool coverReady = false;
+
+    void ensureCoverWorker() {
+        if (coverWorker.joinable()) return;
+        coverWorker = std::thread([this]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            for (;;) {
+                std::wstring path;
+                uint64_t serial = 0;
+                {
+                    std::unique_lock lock(coverMutex);
+                    coverCv.wait(lock, [this]() {
+                        return coverShutdown || coverLatestSerial != coverProcessedSerial;
+                    });
+                    if (coverShutdown) break;
+                    path = coverRequestPath;
+                    serial = coverLatestSerial;
+                    coverProcessedSerial = serial;
+                }
+                StorageFile file{ nullptr };
+                if (!path.empty()) {
+                    std::error_code ec;
+                    if (std::filesystem::exists(path, ec)) {
+                        try {
+                            file = StorageFile::GetFileFromPathAsync(path).get();
+                        } catch (...) {
+                            file = nullptr;
+                        }
+                    }
+                }
+                std::lock_guard lock(coverMutex);
+                if (!coverShutdown && serial == coverLatestSerial) {
+                    coverReadyFile = file;
+                    coverReadyKey = coverRequestKey;
+                    coverReadySerial = serial;
+                    coverReady = true;
+                }
+            }
+            CoUninitialize();
+        });
+    }
+
     void addThumbButtons() {
         if (!taskbarList || !hwnd || thumbButtonsAdded) return;
 
@@ -187,6 +243,7 @@ SmtcManager::~SmtcManager() {
 bool SmtcManager::init(HWND hwnd) {
     if (!hwnd || !m_impl) return false;
     m_impl->hwnd = hwnd;
+    m_impl->ensureCoverWorker();
     m_impl->taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarButtonCreated");
 
     m_impl->iconPrev = createMediaIcon(MediaIconType::Prev);
@@ -236,6 +293,12 @@ bool SmtcManager::init(HWND hwnd) {
 
 void SmtcManager::shutdown() {
     if (!m_impl) return;
+    {
+        std::lock_guard lock(m_impl->coverMutex);
+        m_impl->coverShutdown = true;
+    }
+    m_impl->coverCv.notify_all();
+    if (m_impl->coverWorker.joinable()) m_impl->coverWorker.join();
 
     if (m_impl->smtc) {
         try {
@@ -269,48 +332,72 @@ void SmtcManager::updateTrack(const std::string& title,
     m_impl->lastArtist = artist;
     m_impl->lastAlbum = album;
     m_impl->lastCover = coverPath;
-
     if (!m_impl->smtc) return;
+    m_impl->ensureCoverWorker();
 
     try {
         auto updater = m_impl->smtc.DisplayUpdater();
         updater.Type(MediaPlaybackType::Music);
         auto music = updater.MusicProperties();
-
-        music.Title(winrt::to_hstring(title.empty() ? "JewelPlayer" : title));
+        music.Title(winrt::to_hstring(title.empty() ? "JewelFlow" : title));
         music.Artist(winrt::to_hstring(artist.empty() ? "Неизвестный исполнитель" : artist));
-        if (!album.empty()) {
-            music.AlbumTitle(winrt::to_hstring(album));
-        }
+        // Всегда задаём альбом, в том числе пустой, чтобы Windows не оставляла
+        // название альбома предыдущей композиции.
+        music.AlbumTitle(winrt::to_hstring(album));
 
-        // Блокирующий GetFileFromPathAsync().get() выполняем только при реальной
-        // смене обложки, а не при каждом обновлении метаданных.
         std::wstring coverKey;
         if (!coverPath.empty()) {
             std::error_code ec;
             const auto writeTime = std::filesystem::last_write_time(coverPath, ec);
             coverKey = coverPath;
-            if (!ec) {
-                coverKey += L"|" + std::to_wstring(writeTime.time_since_epoch().count());
-            }
+            if (!ec) coverKey += L"|" + std::to_wstring(writeTime.time_since_epoch().count());
         }
 
         if (coverKey != m_impl->lastAppliedCover) {
             m_impl->lastAppliedCover = coverKey;
-            if (!coverPath.empty() && std::filesystem::exists(coverPath)) {
-                try {
-                    auto file = StorageFile::GetFileFromPathAsync(coverPath).get();
-                    updater.Thumbnail(RandomAccessStreamReference::CreateFromFile(file));
-                } catch (...) {
-                    updater.Thumbnail(nullptr);
-                }
-            } else {
-                updater.Thumbnail(nullptr);
+            // Не держим старую обложку и не блокируем UI: сбрасываем превью и
+            // ставим загрузку файла в единственный фоновый поток.
+            try { updater.Thumbnail(nullptr); } catch (...) {}
+            if (!coverKey.empty()) {
+                std::lock_guard lock(m_impl->coverMutex);
+                ++m_impl->coverLatestSerial;
+                m_impl->coverRequestPath = coverPath;
+                m_impl->coverRequestKey = coverKey;
+                m_impl->coverReady = false;
+                m_impl->coverCv.notify_one();
             }
         }
-
         updater.Update();
     } catch (...) {}
+}
+
+void SmtcManager::poll() {
+    if (!m_impl || !m_impl->smtc) return;
+    StorageFile file{ nullptr };
+    std::wstring key;
+    bool hasReady = false;
+    {
+        std::lock_guard lock(m_impl->coverMutex);
+        if (m_impl->coverReady && m_impl->coverReadyKey == m_impl->lastAppliedCover) {
+            file = m_impl->coverReadyFile;
+            key = m_impl->coverReadyKey;
+            m_impl->coverReady = false;
+            hasReady = true;
+        }
+    }
+    if (!hasReady || file == nullptr) return;
+    try {
+        auto updater = m_impl->smtc.DisplayUpdater();
+        updater.Type(MediaPlaybackType::Music);
+        updater.Thumbnail(RandomAccessStreamReference::CreateFromFile(file));
+        updater.Update();
+    } catch (...) {
+        try {
+            auto updater = m_impl->smtc.DisplayUpdater();
+            updater.Thumbnail(nullptr);
+            updater.Update();
+        } catch (...) {}
+    }
 }
 
 void SmtcManager::updatePlaybackState(bool isPlaying) {

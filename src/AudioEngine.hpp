@@ -55,6 +55,7 @@ public:
     void seekBySeconds(float deltaSeconds);
     void setVolume(float volume);
     void toggleMute();
+    void setMuted(bool muted);
 
     PlaybackState getState() const { return m_state; }
     bool isPlaying() const { return m_state == PlaybackState::Playing; }

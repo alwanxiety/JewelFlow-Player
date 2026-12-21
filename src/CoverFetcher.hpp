@@ -20,6 +20,7 @@ struct CoverResult {
 
 class CoverFetcher {
 public:
+    static std::string cleanTrackQueryForTest(const std::string& text);
     CoverFetcher();
     ~CoverFetcher();
 
@@ -54,8 +55,10 @@ private:
 
     void workerLoop();
     bool fetchCoverOnline(const RequestItem& req, const std::filesystem::path& cachePath, bool& fileUpdated);
-    bool searchItunes(const std::string& query, std::string& outArtworkUrl);
-    bool searchDeezer(const std::string& query, std::string& outArtworkUrl);
+    bool searchItunes(const std::string& query, const std::string& expectedTitle,
+                      const std::string& expectedArtist, std::string& outArtworkUrl);
+    bool searchDeezer(const std::string& query, const std::string& expectedTitle,
+                      const std::string& expectedArtist, std::string& outArtworkUrl);
     bool downloadBinaryFromUrl(const std::string& url, std::vector<uint8_t>& outData);
 
     std::atomic<bool> m_running{false};

@@ -1,3 +1,6 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "Animation.hpp"
 #include "LyricsFetcher.hpp"
 #include "CoverFetcher.hpp"
@@ -10,6 +13,10 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include "StoragePaths.hpp"
+#include "StorageMigration.hpp"
+#include "LrcUtils.hpp"
+#include <winsqlite/winsqlite3.h>
 
 #include <chrono>
 #include <fstream>
@@ -54,6 +61,29 @@ static std::string taggedMp4(const std::string& picture, const std::string& albu
 }
 
 int main(int argc, char** argv) {
+    // ??? ????? ?????????? ????????????? ????????? ??????? ??????,
+    // ????? ?? ??????????? ???????? ??????????/???? ????????????.
+    wchar_t testTempPath[MAX_PATH]{};
+    wchar_t testTempRoot[MAX_PATH]{};
+    std::wstring testDataDir;
+    if (GetTempPathW(MAX_PATH, testTempPath) > 0) {
+        std::wstring unique = std::wstring(testTempPath) + L"jf_core_test_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(static_cast<long long>(GetTickCount64()));
+        testDataDir = unique;
+        std::filesystem::create_directories(testDataDir);
+        SetEnvironmentVariableW(L"JEWELFLOW_DATA_DIR", testDataDir.c_str());
+        SetEnvironmentVariableW(L"JEWELFLOW_ISOLATED", L"1");
+    }
+    struct TestDataCleanup {
+        std::wstring dir;
+        ~TestDataCleanup() {
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        }
+    } testDataCleanup{testDataDir};
     // Режим диагностики: разобрать реальный аудиофайл и напечатать метаданные.
     // Позволяет проверить ID3/FLAC/OGG/WAV-парсеры без запуска GUI.
     if (argc > 1) {
@@ -738,6 +768,277 @@ int main(int argc, char** argv) {
         const Score sLiveForeverLive = scoreCandidate(liveForeverMeta, {"Live Forever (Live)", "Oasis", "", 276.0f, true, false});
         CHECK(sLiveForeverLive.candidateVersion != 0);
         CHECK(sLiveForeverLive.total < sLiveForever.total);
+    }
+
+    {
+        // LRC: BOM, offset semantics, mixed plain/translation lines, timestamp rounding.
+        const std::string bomText = "\xEF\xBB\xBF[00:01.00] First line\n[00:02.50] Second line\n";
+        const auto bomParsed = LyricsFetcher::parseRawLyrics(bomText, "TEST");
+        CHECK(bomParsed.status == LyricsStatus::FoundSynced);
+        CHECK(bomParsed.lines.size() == 2);
+        CHECK(bomParsed.lines[0].text == "First line");
+        CHECK(bomParsed.lines[1].text == "Second line");
+
+        const std::string offsetText =
+            "[offset:500]\n[00:01.00] A\n[00:02.00][00:03.00] B\n";
+        const auto offsetParsed = LyricsFetcher::parseRawLyrics(offsetText, "TEST");
+        CHECK(offsetParsed.lines.size() == 3);
+        CHECK(std::abs(offsetParsed.lines[0].timeSec - 1.5f) < 0.001f);
+        CHECK(std::abs(offsetParsed.lines[1].timeSec - 2.5f) < 0.001f);
+        CHECK(std::abs(offsetParsed.lines[2].timeSec - 3.5f) < 0.001f);
+
+        const std::string negativeOffsetText =
+            "[offset:-500]\n[00:02.00] A\n[00:00.10] B\n";
+        const auto negParsed = LyricsFetcher::parseRawLyrics(negativeOffsetText, "TEST");
+        CHECK(std::abs(negParsed.lines[0].timeSec - 0.0f) < 0.001f);
+        CHECK(std::abs(negParsed.lines[1].timeSec - 1.5f) < 0.001f);
+
+        const std::string mixedText =
+            "[00:01.00] Original\nПеревод строки\n[00:02.00] Вторая\n";
+        const auto mixed = LyricsFetcher::parseRawLyrics(mixedText, "TEST");
+        CHECK(mixed.status == LyricsStatus::FoundSynced);
+        CHECK(mixed.lines.size() == 2);
+        CHECK(mixed.untimedLines.size() == 1);
+        CHECK(mixed.untimedLines[0] == "Перевод строки");
+
+        const auto instrumental = LyricsFetcher::parseRawLyrics("[00:01.00]\n", "TEST");
+        CHECK(instrumental.lines.size() == 1 && !instrumental.lines[0].text.empty());
+        CHECK(instrumental.lines[0].text.find("♪") != std::string::npos);
+
+        CHECK(LrcUtils::formatTimestamp(0.0) == "[00:00.00]");
+        CHECK(LrcUtils::formatTimestamp(9.999) == "[00:10.00]");
+        CHECK(LrcUtils::formatTimestamp(10.0) == "[00:10.00]");
+        CHECK(LrcUtils::formatTimestamp(59.999) == "[01:00.00]");
+        CHECK(LrcUtils::formatTimestamp(60.0) == "[01:00.00]");
+        CHECK(LrcUtils::formatTimestamp(119.999) == "[02:00.00]");
+        CHECK(LrcUtils::formatTimestamp(3599.999) == "[60:00.00]");
+        // Round trip: timestamp formatting must not change parsed timing.
+        const std::string roundTrip = LrcUtils::formatTimestamp(59.999) + "Line\n";
+        const auto rtParsed = LyricsFetcher::parseRawLyrics(roundTrip, "TEST");
+        CHECK(rtParsed.lines.size() == 1 && std::abs(rtParsed.lines[0].timeSec - 60.0f) < 0.001f);
+    }
+
+    {
+        // Cover query cleaning must preserve meaningful titles and strip only service suffixes.
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Love (Without You)") == "Love (Without You)");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("House (Without Walls)") == "House (Without Walls)");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("New Edition") == "New Edition");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Deluxe") == "Deluxe");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Version 2") == "Version 2");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("[Intro]") == "[Intro]");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Song (feat. Guest)") == "Song");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Song [Official Video]") == "Song");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Song - Official Audio") == "Song");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("Песня (feat. Гость)") == "Песня");
+        CHECK(CoverFetcher::cleanTrackQueryForTest("   ").empty());
+    }
+
+    {
+        // Storage/migration subsystem: isolated temp root + temp exeDir only.
+        namespace fs2 = std::filesystem;
+        static int s_migrationTestCounter = 0;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs2::path base = fs2::temp_directory_path() /
+            (L"jf_stage2_test_" + std::to_wstring(++s_migrationTestCounter) + L"_" +
+             std::to_wstring(static_cast<long long>(stamp)));
+        const fs2::path root = base / L"root";
+        const fs2::path exe = base / L"exe";
+        fs2::create_directories(exe);
+        fs2::create_directories(root / L"runtime" / L"oldrt1" / L"yandex_cache");
+        fs2::create_directories(root / L"runtime" / L"oldrt2" / L"yandex_cache");
+        fs2::create_directories(root / L"VK" / L"cache");
+        fs2::create_directories(exe / L"lyrics_cache");
+        fs2::create_directories(exe / L"covers_cache");
+
+        const fs2::path ymOld = root / L"runtime" / L"oldrt1" / L"yandex_cache" / L"ym_101.mp3";
+        const fs2::path scOld = root / L"runtime" / L"oldrt2" / L"yandex_cache" / L"sc_202.mp3";
+        const fs2::path vkOld = root / L"VK" / L"cache" / L"vk_303.mp3";
+        const fs2::path dupOld = root / L"runtime" / L"oldrt2" / L"yandex_cache" / L"ym_101.mp3";
+        const fs2::path unicodeOld = root / L"runtime" / L"oldrt1" / L"yandex_cache" / L"ym_Песня 5.mp3";
+        const fs2::path localPath = base / L"local user track.mp3";
+        auto writeBytes = [](const fs2::path& p, const std::string& data) {
+            fs2::create_directories(p.parent_path());
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        };
+        auto readBytes = [](const fs2::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        };
+        writeBytes(ymOld, "YANDEX-AUDIO-101");
+        writeBytes(scOld, "SOUNDCLOUD-AUDIO-202");
+        writeBytes(vkOld, "VK-AUDIO-303");
+        writeBytes(dupOld, "YANDEX-AUDIO-101-DIFFERENT-FILE");
+        writeBytes(unicodeOld, "UNICODE-AUDIO");
+        writeBytes(localPath, "LOCAL-USER-FILE");
+        writeBytes(exe / L"covers_cache" / L"embedded_abc.jpg", "COVER-BYTES");
+
+        auto toUtf8 = [](const std::wstring& w) { return StoragePaths::wideToUtf8(w); };
+        const std::string playlistText =
+            toUtf8(ymOld.wstring()) + "\n" +
+            toUtf8(scOld.wstring()) + "\n" +
+            toUtf8(vkOld.wstring()) + "\n" +
+            toUtf8(unicodeOld.wstring()) + "\n" +
+            toUtf8(localPath.wstring()) + "\n" +
+            toUtf8(ymOld.wstring()) + "\n";
+        writeBytes(exe / L"playlist.txt", playlistText);
+        writeBytes(exe / L"settings.cfg",
+            "volume=0.75\nmusicNormalization=1\nlastTrackPath=" + toUtf8(ymOld.wstring()) +
+            "\nmute=1\n");
+        const std::string oldHash = LyricsFetcher::computePathHash(ymOld.wstring());
+        writeBytes(exe / L"lyrics_cache" / (std::wstring(oldHash.begin(), oldHash.end()) + L".lrc"),
+            "[by:JewelFlow]\n[manual:1]\n[00:01.00] Manual lyric\n");
+        writeBytes(exe / L"normalization-cache-v2.txt",
+            "15\t123\t0.8\t" + toUtf8(ymOld.wstring()) + "\n");
+
+        // Legacy SQLite index with full WAL support and old path key.
+        {
+            const std::string dbUtf8 = toUtf8((exe / L"library-index.sqlite").wstring());
+            sqlite3* db = nullptr;
+            sqlite3_open_v2(dbUtf8.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+            sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
+            sqlite3_exec(db,
+                "CREATE TABLE tracks_v1(path TEXT PRIMARY KEY, modified INTEGER, size INTEGER, title TEXT, artist TEXT, album TEXT, format TEXT, lyrics TEXT, cover TEXT) WITHOUT ROWID;",
+                nullptr, nullptr, nullptr);
+            const std::string sql = "INSERT INTO tracks_v1 VALUES('" + toUtf8(ymOld.wstring()) +
+                "',1,15,'Title','Artist','','MP3','','');";
+            sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+            sqlite3_close(db);
+        }
+
+        StorageMigration::Options dry;
+        dry.dataRootOverride = root.wstring();
+        dry.exeDirOverride = exe.wstring();
+        dry.dryRun = true;
+        const auto dryReport = StorageMigration::run(dry);
+        CHECK(dryReport.dryRun);
+        CHECK(dryReport.success);
+        CHECK(dryReport.filesPlanned >= 5);
+        CHECK(dryReport.conflicts >= 1);
+        CHECK(!fs2::exists(root / L"Music"));
+
+        StorageMigration::Options noSpace;
+        noSpace.dataRootOverride = root.wstring();
+        noSpace.exeDirOverride = exe.wstring();
+        noSpace.freeSpaceProvider = [](const std::wstring&) -> uint64_t { return 10; };
+        const auto noSpaceReport = StorageMigration::run(noSpace);
+        CHECK(noSpaceReport.insufficientSpace);
+        CHECK(!noSpaceReport.success);
+        CHECK(!fs2::exists(root / L"Music" / L"Yandex" / L"ym_101.mp3"));
+
+        StorageMigration::Options interrupted;
+        interrupted.dataRootOverride = root.wstring();
+        interrupted.exeDirOverride = exe.wstring();
+        interrupted.abortAfterCopies = 1;
+        const auto intReport = StorageMigration::run(interrupted);
+        CHECK(intReport.interrupted);
+        CHECK(!intReport.success);
+        CHECK(!fs2::exists(root / L"Config" / L"playlist.txt"));
+
+        StorageMigration::Options real;
+        real.dataRootOverride = root.wstring();
+        real.exeDirOverride = exe.wstring();
+        const auto report = StorageMigration::run(real);
+        CHECK(report.success);
+        CHECK(report.filesCopied >= 5);
+        CHECK(report.errors == 0);
+
+        const fs2::path newYm = root / L"Music" / L"Yandex" / L"ym_101.mp3";
+        const fs2::path newSc = root / L"Music" / L"SoundCloud" / L"sc_202.mp3";
+        const fs2::path newVk = root / L"Music" / L"VK" / L"vk_303.mp3";
+        CHECK(fs2::exists(newYm) && readBytes(newYm) == "YANDEX-AUDIO-101");
+        CHECK(fs2::exists(newSc) && readBytes(newSc) == "SOUNDCLOUD-AUDIO-202");
+        CHECK(fs2::exists(newVk) && readBytes(newVk) == "VK-AUDIO-303");
+        CHECK(fs2::exists(ymOld) && readBytes(ymOld) == "YANDEX-AUDIO-101");
+        CHECK(fs2::exists(scOld) && readBytes(scOld) == "SOUNDCLOUD-AUDIO-202");
+        CHECK(fs2::exists(vkOld) && readBytes(vkOld) == "VK-AUDIO-303");
+        CHECK(fs2::exists(localPath) && readBytes(localPath) == "LOCAL-USER-FILE");
+        CHECK(fs2::exists(root / L"Music" / L"Yandex" / L"ym_101__2.mp3"));
+        CHECK(readBytes(root / L"Music" / L"Yandex" / L"ym_101__2.mp3") == "YANDEX-AUDIO-101-DIFFERENT-FILE");
+        CHECK(fs2::exists(root / L"Music" / L"Yandex" / L"ym_Песня 5.mp3"));
+        CHECK(fs2::exists(root / L"Cache" / L"Covers" / L"embedded_abc.jpg"));
+
+        const std::string newPlaylist = readBytes(root / L"Config" / L"playlist.txt");
+        CHECK(newPlaylist.find(toUtf8(newYm.wstring())) != std::string::npos);
+        CHECK(newPlaylist.find(toUtf8(newSc.wstring())) != std::string::npos);
+        CHECK(newPlaylist.find(toUtf8(newVk.wstring())) != std::string::npos);
+        CHECK(newPlaylist.find(toUtf8(localPath.wstring())) != std::string::npos);
+        CHECK(newPlaylist.find(toUtf8(ymOld.wstring())) == std::string::npos);
+        // Порядок и количество строк библиотеки сохранены (включая дубликат записи).
+        size_t lineCount = 0;
+        for (char c : newPlaylist) if (c == '\n') ++lineCount;
+        CHECK(lineCount == 6);
+
+        const std::string newSettings = readBytes(root / L"Config" / L"settings.cfg");
+        CHECK(newSettings.find("lastTrackPath=" + toUtf8(newYm.wstring())) != std::string::npos);
+        CHECK(newSettings.find("volume=0.75") != std::string::npos);
+        CHECK(newSettings.find("mute=1") != std::string::npos);
+
+        const std::string newLyricsHash = LyricsFetcher::computePathHash(newYm.wstring());
+        const fs2::path newLrc = root / L"Cache" / L"Lyrics" / (std::wstring(newLyricsHash.begin(), newLyricsHash.end()) + L".lrc");
+        CHECK(fs2::exists(newLrc));
+        CHECK(readBytes(newLrc).find("Manual lyric") != std::string::npos);
+        CHECK(exe / L"lyrics_cache" / (std::wstring(oldHash.begin(), oldHash.end()) + L".lrc") != newLrc);
+        CHECK(fs2::exists(exe / L"lyrics_cache" / (std::wstring(oldHash.begin(), oldHash.end()) + L".lrc")));
+
+        const std::string norm = readBytes(root / L"Cache" / L"Normalization" / L"normalization-cache-v2.txt");
+        CHECK(norm.find(toUtf8(newYm.wstring())) != std::string::npos);
+
+        {
+            const std::string dbUtf8 = toUtf8((root / L"Database" / L"library-index.sqlite").wstring());
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open_v2(dbUtf8.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+            sqlite3_stmt* st = nullptr;
+            CHECK(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM tracks_v1 WHERE path=?1", -1, &st, nullptr) == SQLITE_OK);
+            const std::string newYmU8 = toUtf8(newYm.wstring());
+            sqlite3_bind_text(st, 1, newYmU8.c_str(), -1, SQLITE_TRANSIENT);
+            CHECK(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1);
+            sqlite3_finalize(st);
+            sqlite3_close(db);
+        }
+
+        // Повторный запуск: без новых копий и дубликатов, старые файлы целы.
+        size_t filesInMusic = 0;
+        for (const auto& entry : fs2::recursive_directory_iterator(root / L"Music")) {
+            if (entry.is_regular_file()) ++filesInMusic;
+        }
+        const auto second = StorageMigration::run(real);
+        CHECK(second.success);
+        CHECK(second.filesCopied == 0);
+        size_t filesInMusicAfter = 0;
+        for (const auto& entry : fs2::recursive_directory_iterator(root / L"Music")) {
+            if (entry.is_regular_file()) ++filesInMusicAfter;
+        }
+        CHECK(filesInMusic == filesInMusicAfter);
+        CHECK(readBytes(newYm) == "YANDEX-AUDIO-101");
+
+        // Новый старый runtime после успешной миграции: переносится только новый файл.
+        fs2::create_directories(root / L"runtime" / L"newrt3" / L"yandex_cache");
+        const fs2::path ymNewRuntime = root / L"runtime" / L"newrt3" / L"yandex_cache" / L"ym_404.mp3";
+        writeBytes(ymNewRuntime, "YANDEX-AUDIO-404");
+        const auto third = StorageMigration::run(real);
+        CHECK(third.success);
+        CHECK(third.filesCopied == 1);
+        CHECK(readBytes(root / L"Music" / L"Yandex" / L"ym_404.mp3") == "YANDEX-AUDIO-404");
+        CHECK(fs2::exists(ymNewRuntime));
+
+        // Явная ошибка исходника не маскируется и не удаляет исходные данные.
+        fs2::create_directories(root / L"runtime" / L"badrt" / L"yandex_cache");
+        const fs2::path ymBad = root / L"runtime" / L"badrt" / L"yandex_cache" / L"ym_505.mp3";
+        writeBytes(ymBad, "BAD-SOURCE");
+        StorageMigration::Options failOpt = real;
+        failOpt.failSourcePath = ymBad.wstring();
+        const auto failReport = StorageMigration::run(failOpt);
+        CHECK(!failReport.success);
+        CHECK(failReport.errors > 0);
+        CHECK(fs2::exists(ymBad));
+        CHECK(!fs2::exists(root / L"Music" / L"Yandex" / L"ym_505.mp3"));
+
+        // Cleanup isolated temp only.
+        std::error_code cleanupEc;
+        fs2::remove_all(base, cleanupEc);
     }
 
     if (g_failures == 0) {

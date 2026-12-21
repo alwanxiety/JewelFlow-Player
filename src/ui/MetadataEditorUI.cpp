@@ -67,6 +67,7 @@
 
 
 #include "MetadataEditorUI.hpp"
+#include "LrcUtils.hpp"
 
 namespace fs = std::filesystem;
 
@@ -232,14 +233,10 @@ std::string serializeLyricsLrc(const LyricsResult& result) {
     std::ostringstream out;
     out << "[re:JewelFlow]\n";
     for (const auto& line : result.lines) {
-        const float time = (std::max)(0.0f, line.timeSec);
-        const int mins = static_cast<int>(time) / 60;
-        const float sec = time - static_cast<float>(mins * 60);
-        std::ostringstream secStream;
-        secStream << std::fixed << std::setprecision(2) << sec;
-        std::string secText = secStream.str();
-        if (sec < 10.0f) secText = "0" + secText;
-        out << "[" << (mins < 10 ? "0" : "") << mins << ":" << secText << "]" << line.text << "\n";
+        out << LrcUtils::formatTimestamp(line.timeSec) << line.text << "\n";
+    }
+    for (const auto& line : result.untimedLines) {
+        out << line << "\n";
     }
     return out.str();
 }

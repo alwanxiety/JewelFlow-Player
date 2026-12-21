@@ -28,6 +28,8 @@ public:
 
     void updatePlaybackState(bool isPlaying);
 
+    void poll();
+
     void postAction(MediaAction action);
     bool hasPendingAction();
     MediaAction pollAction();

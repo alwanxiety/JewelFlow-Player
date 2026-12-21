@@ -11,6 +11,7 @@
 #include "YandexMusicManager.hpp"
 #include "EmbeddedRuntime.hpp"
 #include "Metadata.hpp"
+#include "StoragePaths.hpp"
 #include "TextUtils.hpp"
 
 #include <iostream>
@@ -62,7 +63,7 @@ static int findFreeLocalPort() {
 static std::string httpRequestLocalUtf8(int port, const wchar_t* method, const std::wstring& pathAndQuery,
                                         const std::string* body, int timeoutMs, const std::wstring& bridgeKey) {
     std::string result;
-    HINTERNET hSession = WinHttpOpen(L"JewelPlayer/1.0",
+    HINTERNET hSession = WinHttpOpen(L"JewelFlow/1.0",
                                      WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
@@ -372,6 +373,7 @@ static std::string fileSha256Hex(const fs::path& path) {
 struct YandexMusicManager::Impl {
     fs::path exeDir;
     fs::path dataDir;
+    fs::path runtimeDir;
     std::atomic<bool> isBridgeRunning{false};
     std::atomic<bool> isAuthenticated{false};
     std::string userName;
@@ -490,7 +492,8 @@ struct YandexMusicManager::Impl {
         std::wstring dirArg = dataDir.wstring();
         std::string helperHash = embeddedRuntimeFileHash("SoundCloudNetworkHelper.exe");
         if (helperHash.empty()) {
-            helperHash = fileSha256Hex(dataDir / "SoundCloudNetworkHelper.exe");
+            const fs::path helperPath = (runtimeDir.empty() ? exeDir : runtimeDir) / "SoundCloudNetworkHelper.exe";
+            helperHash = fileSha256Hex(helperPath);
         }
         std::wstring helperArg;
         if (helperHash.size() == 64) {
@@ -499,8 +502,7 @@ struct YandexMusicManager::Impl {
 
         // 1. Приоритет №1: Автономный скомпилированный бинарник ym_bridge.exe
         // (содержит всё окружение и библиотеки yandex-music, не требует установленного Python у пользователя)
-        const auto runtime = prepareEmbeddedRuntime();
-        fs::path bridgeExe = (runtime.empty() ? exeDir : runtime) / "ym_bridge.exe";
+        fs::path bridgeExe = (runtimeDir.empty() ? exeDir : runtimeDir) / "ym_bridge.exe";
         if (!fs::exists(bridgeExe)) {
             bridgeExe = fs::current_path() / "ym_bridge.exe";
         }
@@ -603,14 +605,14 @@ void YandexMusicManager::init(const fs::path& exeDir) {
     if (!m_impl) return;
     m_impl->exeDir = exeDir;
 
-    // Данные моста (ключ, кэши) должны лежать в записываемом каталоге.
-    // В release это распакованный runtime в %LOCALAPPDATA%, в dev — рядом с exe.
-    m_impl->dataDir = prepareEmbeddedRuntime();
-    if (m_impl->dataDir.empty()) m_impl->dataDir = exeDir;
+    // Runtime содержит только исполняемые компоненты; данные/кэши/музыка
+    // находятся в стабильном каталоге StoragePaths (независимо от runtime_id).
+    m_impl->runtimeDir = prepareEmbeddedRuntime();
+    m_impl->dataDir = fs::path(StoragePaths::layout().dataRoot);
 
     // 0. Общий секрет для локального HTTP-моста (создаётся до его запуска).
     // Без валидного ключа мост не запускаем: fail-closed.
-    m_impl->bridgeKey = loadOrCreateBridgeKey(m_impl->dataDir);
+    m_impl->bridgeKey = loadOrCreateBridgeKey(fs::path(StoragePaths::layout().configRoot));
     if (m_impl->bridgeKey.size() < 32) {
         OutputDebugStringW(L"JewelFlow: cannot create bridge key; music bridge disabled\n");
         return;

@@ -37,6 +37,7 @@ struct LyricsResult {
     std::string sourceBadge; // Например: "KARAOKE • LRCLIB", "GENIUS LYRICS", "ID3 TAG"
     std::string plainText;
     std::vector<LyricLine> lines;
+    std::vector<std::string> untimedLines; // Строки без таймкодов из смешанного LRC.
     bool durationSearched = false; // Был ли уже выполнен поиск с известной длительностью
     bool manual = false;           // Текст задан вручную — авто-поиск не должен его перезаписывать
     std::string geniusSongId;

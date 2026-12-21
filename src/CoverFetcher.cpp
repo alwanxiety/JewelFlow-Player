@@ -7,9 +7,11 @@
 #include "Metadata.hpp"
 #include "LyricsFetcher.hpp"
 #include "TextUtils.hpp"
+#include "StoragePaths.hpp"
 
 #include <filesystem>
 #include <fstream>
+#include <vector>
 #include <sstream>
 #include <regex>
 #include <algorithm>
@@ -23,21 +25,45 @@ using TextUtils::trimCopy;
 
 
 static std::string cleanTrackQuery(const std::string& text) {
-    std::string q = text;
+    std::string q = trimCopy(text);
+    if (q.empty()) return {};
     try {
         static const std::regex reUrls(R"(https?://\S+|www\.\S+)", std::regex::icase);
-        static const std::regex reBrackets(R"(\[[^\]]*\])");
-        static const std::regex reFeatParen(R"(\((feat|ft|prod|with)\.?[^\)]*\))", std::regex::icase);
-        static const std::regex reFeatWord(R"(\b(feat|ft|prod)\b.*)", std::regex::icase);
-        static const std::regex reRemaster(R"(\b(remaster(ed)?|anniversary|deluxe|bonus|version|edition)\b.*)", std::regex::icase);
-
-        q = std::regex_replace(q, reUrls, "");
-        q = std::regex_replace(q, reBrackets, "");
-        q = std::regex_replace(q, reFeatParen, "");
-        q = std::regex_replace(q, reFeatWord, "");
-        q = std::regex_replace(q, reRemaster, "");
+        static const std::regex reBracketService(
+            R"([\(\[]\s*(?:feat\.?|ft\.?|featuring|prod\.?|produced by|official\s*(?:video|audio|lyrics?|music video)|lyric\s*video|visualizer|audio|mv)\b[^\)\]]*[\)\]])",
+            std::regex::icase);
+        static const std::regex reFeatSuffix(
+            R"(\s+(?:feat\.?|ft\.?|featuring|prod\.?|produced by)\s+.*$)",
+            std::regex::icase);
+        static const std::regex reRemasterParen(
+            R"([\(\[]\s*remaster(?:ed)?\s*[^\)\]]*[\)\]])",
+            std::regex::icase);
+        static const std::regex reDashService(
+            R"(\s+-\s+(?:official\s*(?:video|audio|lyrics?|music video)|lyric\s*video|visualizer|audio|mv)\s*$)",
+            std::regex::icase);
+        q = std::regex_replace(q, reUrls, " ");
+        q = std::regex_replace(q, reBracketService, " ");
+        q = std::regex_replace(q, reRemasterParen, " ");
+        q = std::regex_replace(q, reFeatSuffix, "");
+        q = std::regex_replace(q, reDashService, "");
     } catch (...) {}
-    return trimCopy(q);
+    // Collapse whitespace and trim, сохраняя Unicode/кириллицу без искажений.
+    std::string out;
+    out.reserve(q.size());
+    bool space = false;
+    for (unsigned char c : q) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!out.empty()) space = true;
+        } else {
+            if (space) { out.push_back(' '); space = false; }
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return trimCopy(out);
+}
+
+std::string CoverFetcher::cleanTrackQueryForTest(const std::string& text) {
+    return cleanTrackQuery(text);
 }
 
 
@@ -240,14 +266,7 @@ CoverFetcher::~CoverFetcher() {
 }
 
 fs::path CoverFetcher::getCoverCacheDir() {
-    wchar_t exePath[MAX_PATH] = {0};
-    fs::path baseDir;
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        baseDir = fs::path(exePath).parent_path();
-    } else {
-        baseDir = fs::current_path();
-    }
-    fs::path dir = baseDir / "covers_cache";
+    fs::path dir = fs::path(StoragePaths::layout().cacheCovers);
     std::error_code ec;
     fs::create_directories(dir, ec);
     return dir;
@@ -392,8 +411,143 @@ void CoverFetcher::workerLoop() {
     }
 }
 
+
+namespace {
+
+std::string foldCoverText(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    bool space = false;
+    for (unsigned char c : text) {
+        unsigned char v = c;
+        if (v >= 'A' && v <= 'Z') v = static_cast<unsigned char>(v + 32);
+        if (v < 128 && std::isalnum(v) == 0) {
+            if (!out.empty()) space = true;
+            continue;
+        }
+        if (space) { out.push_back(' '); space = false; }
+        out.push_back(static_cast<char>(v));
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::vector<std::string> coverTokens(const std::string& text) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : foldCoverText(text)) {
+        if (c == ' ') {
+            if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else cur.push_back(c);
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+bool coverTextMatches(const std::string& expected, const std::string& candidate, bool required) {
+    const std::string e = foldCoverText(expected);
+    const std::string c = foldCoverText(candidate);
+    if (e.empty()) return !required;
+    if (c.empty()) return false;
+    if (e == c || c.find(e) != std::string::npos || e.find(c) != std::string::npos) return true;
+    const auto et = coverTokens(expected);
+    const auto ct = coverTokens(candidate);
+    if (et.empty() || ct.empty()) return false;
+    size_t inter = 0;
+    for (const auto& a : et) {
+        if (std::find(ct.begin(), ct.end(), a) != ct.end()) ++inter;
+    }
+    const float jaccard = static_cast<float>(inter) /
+        static_cast<float>(et.size() + ct.size() - inter);
+    return jaccard >= 0.5f;
+}
+
+bool coverCandidateMatches(const std::string& expectedTitle, const std::string& expectedArtist,
+                           const std::string& candTitle, const std::string& candArtist) {
+    if (!coverTextMatches(expectedTitle, candTitle, true)) return false;
+    if (!expectedArtist.empty() && !candArtist.empty() &&
+        !coverTextMatches(expectedArtist, candArtist, true)) return false;
+    return true;
+}
+
+std::string coverJsonString(const std::string& object, const std::string& field) {
+    const std::string pattern = "\"" + field + "\"";
+    size_t pos = object.find(pattern);
+    if (pos == std::string::npos) return {};
+    const size_t colon = object.find(':', pos + pattern.size());
+    if (colon == std::string::npos) return {};
+    size_t v = colon + 1;
+    while (v < object.size() && (object[v] == ' ' || object[v] == '\t' || object[v] == '\r' || object[v] == '\n')) ++v;
+    if (v >= object.size() || object[v] != '"') return {};
+    ++v;
+    std::string out;
+    while (v < object.size()) {
+        char c = object[v++];
+        if (c == '"') break;
+        if (c == '\\' && v < object.size()) {
+            char e = object[v++];
+            if (e == 'n') out.push_back('\n');
+            else if (e == 't') out.push_back('\t');
+            else out.push_back(e);
+        } else out.push_back(c);
+    }
+    return out;
+}
+
+// Вызывает callback для каждого JSON-объекта, содержащего markerField.
+template <typename Fn>
+void forEachJsonObjectWithField(const std::string& json, const std::string& markerField, Fn&& fn) {
+    const std::string marker = "\"" + markerField + "\"";
+    size_t search = 0;
+    while (true) {
+        const size_t pos = json.find(marker, search);
+        if (pos == std::string::npos) break;
+        search = pos + marker.size();
+        // Ищем начало объемлющего объекта.
+        int depth = 0;
+        size_t begin = std::string::npos;
+        for (size_t i = pos; i-- > 0;) {
+            if (json[i] == '}') ++depth;
+            else if (json[i] == '{') {
+                if (depth == 0) { begin = i; break; }
+                --depth;
+            }
+        }
+        if (begin == std::string::npos) continue;
+        depth = 0;
+        bool inStr = false;
+        size_t end = std::string::npos;
+        for (size_t i = begin; i < json.size(); ++i) {
+            char c = json[i];
+            if (c == '"' && (i == 0 || json[i - 1] != '\\')) inStr = !inStr;
+            if (inStr) continue;
+            if (c == '{') ++depth;
+            else if (c == '}') {
+                --depth;
+                if (depth == 0) { end = i + 1; break; }
+            }
+        }
+        if (end == std::string::npos) continue;
+        fn(json.substr(begin, end - begin));
+    }
+}
+
+std::string deezerArtistName(const std::string& object) {
+    const size_t artistPos = object.find("\"artist\"");
+    if (artistPos == std::string::npos) return {};
+    const size_t brace = object.find('{', artistPos);
+    if (brace == std::string::npos) return {};
+    size_t end = object.find('}', brace + 1);
+    if (end == std::string::npos) end = object.size();
+    return coverJsonString(object.substr(brace, end - brace + 1), "name");
+}
+
+} // namespace
+
 bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cachePath, bool& fileUpdated) {
-    if (!req.forceRefresh) {
+    fileUpdated = false;
+    if (req.artist.empty() && req.title.empty()) return false;
+    {
         std::error_code error;
         const auto size = fs::file_size(cachePath, error);
         if (!error && size > 500 && size < 20 * 1024 * 1024) return true;
@@ -401,84 +555,112 @@ bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cach
 
     std::string cleanArtist = cleanTrackQuery(req.artist);
     std::string cleanTitle = cleanTrackQuery(req.title);
+    if (cleanArtist == "Unknown Artist" || cleanArtist.empty()) cleanArtist.clear();
+    if (cleanTitle.empty()) cleanTitle = cleanArtist;
 
-    if (cleanArtist == "Unknown Artist" || cleanArtist.empty()) {
-        cleanArtist.clear();
-    }
-
-    std::string query = cleanArtist.empty() ? cleanTitle : (cleanArtist + " " + cleanTitle);
-    if (query.empty()) return false;
+    const std::string originalArtist = trimCopy(req.artist);
+    const std::string originalTitle = trimCopy(req.title);
+    std::vector<std::string> queries;
+    auto addQuery = [&](const std::string& artist, const std::string& title) {
+        std::string q = artist.empty() ? title : (artist + " " + title);
+        q = trimCopy(q);
+        if (!q.empty() && std::find(queries.begin(), queries.end(), q) == queries.end()) queries.push_back(q);
+    };
+    addQuery(originalArtist, originalTitle);
+    addQuery(cleanArtist, cleanTitle);
+    if (queries.empty()) return false;
+    const std::string primaryQuery = queries.front();
 
     std::string artworkUrl;
-
     const auto cacheImage = [&] {
+        if (artworkUrl.empty()) return false;
         std::vector<uint8_t> data;
         if (!downloadBinaryFromUrl(artworkUrl, data) || data.empty()) return false;
-        std::ofstream out(cachePath, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.close();
-        fileUpdated = static_cast<bool>(out);
-        return fileUpdated;
+        std::error_code ec;
+        fs::create_directories(cachePath.parent_path(), ec);
+        const fs::path temp = cachePath.wstring() + L".tmp_" + std::to_wstring(GetCurrentProcessId());
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            out.flush();
+            if (!out.good()) { std::error_code re; fs::remove(temp, re); return false; }
+        }
+        if (!MoveFileExW(temp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            std::error_code re; fs::remove(temp, re);
+            return false;
+        }
+        fileUpdated = true;
+        return true;
     };
     const auto findGeniusCover = [&] {
-        const auto json = LyricsFetcher::fetchGeniusSearchJson(query);
-        const auto title = cleanTrackQuery(extractJsonString(json, "title"));
-        const auto fold = [](const std::string& text) {
-            return MetadataParser::toLowerWide(MetadataParser::utf8ToWide(text));
-        };
-        if (title.empty() || fold(title) != fold(cleanTitle)) return false;
+        const auto json = LyricsFetcher::fetchGeniusSearchJson(primaryQuery);
+        const auto title = extractJsonString(json, "title");
+        if (title.empty()) return false;
+        if (!coverCandidateMatches(req.title, req.artist, title, "")) return false;
         artworkUrl = extractJsonString(json, "song_art_image_url");
         return artworkUrl.starts_with("https://images.genius.com/") && cacheImage();
     };
     if (req.forceRefresh && findGeniusCover()) return true;
-    return (searchItunes(query, artworkUrl) && cacheImage()) ||
-           (searchDeezer(query, artworkUrl) && cacheImage()) ||
-           (!req.forceRefresh && findGeniusCover());
+    for (const auto& query : queries) {
+        if (searchItunes(query, req.title, req.artist, artworkUrl) && cacheImage()) return true;
+        if (searchDeezer(query, req.title, req.artist, artworkUrl) && cacheImage()) return true;
+    }
+    return !req.forceRefresh && findGeniusCover();
 }
 
-bool CoverFetcher::searchItunes(const std::string& query, std::string& outArtworkUrl) {
+bool CoverFetcher::searchItunes(const std::string& query, const std::string& expectedTitle,
+                                 const std::string& expectedArtist, std::string& outArtworkUrl) {
+    if (trimCopy(query).empty()) return false;
     std::wstring host = L"itunes.apple.com";
-    std::wstring path = L"/search?term=" + MetadataParser::utf8ToWide(urlEncodeUtf8(query)) + L"&entity=song&limit=1";
+    std::wstring path = L"/search?term=" + MetadataParser::utf8ToWide(urlEncodeUtf8(query)) + L"&entity=song&limit=8";
     std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-
     std::string json = httpGetUtf8(host, path, ua);
     if (json.empty()) return false;
 
-    std::string art = extractJsonString(json, "artworkUrl100");
-    if (art.empty()) {
-        art = extractJsonString(json, "artworkUrl60");
-    }
-    if (art.empty()) return false;
-
-    // Преобразуем превью 100x100 в полноразмерную студийную обложку 1000x1000
-    auto pos = art.find("100x100bb");
-    if (pos != std::string::npos) {
-        art.replace(pos, 9, "1000x1000bb");
-    } else {
-        pos = art.find("60x60bb");
-        if (pos != std::string::npos) {
-            art.replace(pos, 7, "1000x1000bb");
+    std::string found;
+    forEachJsonObjectWithField(json, "trackName", [&](const std::string& obj) {
+        if (!found.empty()) return;
+        const std::string title = coverJsonString(obj, "trackName");
+        const std::string artist = coverJsonString(obj, "artistName");
+        if (!coverCandidateMatches(expectedTitle, expectedArtist, title, artist)) return;
+        std::string art = coverJsonString(obj, "artworkUrl100");
+        if (art.empty()) art = coverJsonString(obj, "artworkUrl60");
+        if (art.empty()) return;
+        auto pos = art.find("100x100bb");
+        if (pos != std::string::npos) art.replace(pos, 9, "1000x1000bb");
+        else {
+            pos = art.find("60x60bb");
+            if (pos != std::string::npos) art.replace(pos, 7, "1000x1000bb");
         }
-    }
-
-    outArtworkUrl = art;
+        found = art;
+    });
+    if (found.empty()) return false;
+    outArtworkUrl = found;
     return true;
 }
 
-bool CoverFetcher::searchDeezer(const std::string& query, std::string& outArtworkUrl) {
+bool CoverFetcher::searchDeezer(const std::string& query, const std::string& expectedTitle,
+                                 const std::string& expectedArtist, std::string& outArtworkUrl) {
+    if (trimCopy(query).empty()) return false;
     std::wstring host = L"api.deezer.com";
-    std::wstring path = L"/search?q=" + MetadataParser::utf8ToWide(urlEncodeUtf8(query)) + L"&limit=1";
+    std::wstring path = L"/search?q=" + MetadataParser::utf8ToWide(urlEncodeUtf8(query)) + L"&limit=8";
     std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-
     std::string json = httpGetUtf8(host, path, ua);
     if (json.empty()) return false;
 
-    std::string art = extractJsonString(json, "cover_xl");
-    if (art.empty()) art = extractJsonString(json, "cover_big");
-    if (art.empty()) art = extractJsonString(json, "cover_medium");
-    if (art.empty()) return false;
-
-    outArtworkUrl = art;
+    std::string found;
+    forEachJsonObjectWithField(json, "title", [&](const std::string& obj) {
+        if (!found.empty()) return;
+        const std::string title = coverJsonString(obj, "title");
+        const std::string artist = deezerArtistName(obj);
+        if (!coverCandidateMatches(expectedTitle, expectedArtist, title, artist)) return;
+        std::string art = coverJsonString(obj, "cover_xl");
+        if (art.empty()) art = coverJsonString(obj, "cover_big");
+        if (art.empty()) art = coverJsonString(obj, "cover_medium");
+        if (!art.empty()) found = art;
+    });
+    if (found.empty()) return false;
+    outArtworkUrl = found;
     return true;
 }
 

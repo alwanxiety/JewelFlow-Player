@@ -29,15 +29,19 @@ if getattr(sys, 'frozen', False):
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-DATA_DIR = os.getcwd() if "--portable-data" in sys.argv[1:] else BASE_DIR
-CACHE_DIR = os.path.join(DATA_DIR, "yandex_cache")
-COVERS_DIR = os.path.join(DATA_DIR, "covers_cache")
-KEY_FILE = os.path.join(DATA_DIR, "ym_bridge.key")
+import jewel_paths
+
+_PATHS = jewel_paths.ensure_layout()
+DATA_DIR = str(_PATHS["data_root"])
+CACHE_DIR = str(_PATHS["music_yandex"])
+SOUNDCLOUD_DIR = str(_PATHS["music_soundcloud"])
+VK_MUSIC_DIR = str(_PATHS["music_vk"])
+COVERS_DIR = str(_PATHS["cache_covers"])
+KEY_FILE = str(_PATHS["config_root"] / "ym_bridge.key")
 
 
 def _appdata_dir() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    path = os.path.join(base, "JewelFlow")
+    path = str(_PATHS["data_root"])
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -59,6 +63,8 @@ LEGACY_TOKEN_FILES = [
 ]
 
 os.makedirs(CACHE_DIR, exist_ok=True)
+os.makedirs(SOUNDCLOUD_DIR, exist_ok=True)
+os.makedirs(VK_MUSIC_DIR, exist_ok=True)
 os.makedirs(COVERS_DIR, exist_ok=True)
 
 try:
@@ -72,6 +78,8 @@ except ImportError as e:
     sys.exit(1)
 
 os.environ.setdefault("JEWELFLOW_VK_DATA", os.path.join(_appdata_dir(), "VK"))
+os.environ.setdefault("JEWELFLOW_MUSIC_VK", VK_MUSIC_DIR)
+os.environ.setdefault("JEWELFLOW_COVERS_DIR", COVERS_DIR)
 try:
     from vk_music.service import VKService
     from vk_music.diagnostics import AuthRequired as VKAuthRequired
@@ -209,7 +217,7 @@ def download_soundcloud(track_id, progress=lambda value: None):
         elif event.get("status") == "finished":
             progress(95)
 
-    with tempfile.TemporaryDirectory(dir=CACHE_DIR) as temporary:
+    with tempfile.TemporaryDirectory(dir=SOUNDCLOUD_DIR) as temporary:
         def download(proxy, known):
             attempt = tempfile.mkdtemp(dir=temporary)
             with SOUNDCLOUD_CONNECTION.client(
@@ -253,7 +261,7 @@ def download_soundcloud(track_id, progress=lambda value: None):
             with open(cover_path, "rb") as cover:
                 cover_bytes = cover.read()
         _write_tags(source, ext, row["title"], row["artist"], "", cover_bytes)
-        final = os.path.join(CACHE_DIR, track_id + "." + ext)
+        final = os.path.join(SOUNDCLOUD_DIR, track_id + "." + ext)
         os.replace(source, final)
     return {**row, "duration": int(info.get("duration") or row["duration"]),
             "status": "ok", "path": final, "cover_path": cover_path}
@@ -682,9 +690,25 @@ def _cover_mime(cover_bytes: bytes) -> str:
     return "image/jpeg"
 
 
+def _id3_save_version(path: str) -> int:
+    try:
+        with open(path, "rb") as f:
+            header = f.read(5)
+        if len(header) >= 4 and header[:3] == b"ID3":
+            major = header[3]
+            if major == 3:
+                return 3
+            if major == 4:
+                return 4
+    except Exception:
+        pass
+    return 3
+
+
 def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_bytes, lyrics: str = ""):
-    """Обновляет только переданные поля, сохраняя остальные теги файла."""
+    """Обновляет только переданные поля, сохраняя остальные теги и изображения."""
     if ext == "mp3":
+        save_version = _id3_save_version(path)
         try:
             tags = ID3(path)
         except ID3NoHeaderError:
@@ -699,12 +723,17 @@ def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_
             tags.delall("TALB")
             tags.add(TALB(encoding=3, text=album))
         if cover_bytes:
-            tags.delall("APIC")
-            tags.add(APIC(encoding=3, mime=_cover_mime(cover_bytes), type=3, desc='Cover', data=cover_bytes))
+            preserved_apic = [f for f in tags.getall("APIC") if getattr(f, "type", 3) != 3]
+            new_apic = APIC(encoding=3, mime=_cover_mime(cover_bytes), type=3, desc='Cover', data=cover_bytes)
+            tags.setall("APIC", preserved_apic + [new_apic])
         if lyrics:
-            tags.delall("USLT")
-            tags.add(USLT(encoding=3, lang='eng', desc='', text=lyrics))
-        tags.save(path, v2_version=3)
+            preserved_uslt = [
+                f for f in tags.getall("USLT")
+                if not (getattr(f, "lang", "").lower() == "eng" and getattr(f, "desc", "") == "")
+            ]
+            new_uslt = USLT(encoding=3, lang='eng', desc='', text=lyrics)
+            tags.setall("USLT", preserved_uslt + [new_uslt])
+        tags.save(path, v2_version=save_version)
         return
 
     if ext == "flac":
@@ -717,7 +746,10 @@ def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_
         if album:
             audio["album"] = album
         if cover_bytes:
+            preserved = [p for p in list(audio.pictures) if getattr(p, "type", 3) != 3]
             audio.clear_pictures()
+            for pic in preserved:
+                audio.add_picture(pic)
             pic = Picture()
             pic.type = 3
             pic.mime = _cover_mime(cover_bytes)
@@ -740,12 +772,23 @@ def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_
         if album:
             audio["album"] = album
         if cover_bytes:
-            pic = Picture()
-            pic.type = 3
-            pic.mime = _cover_mime(cover_bytes)
-            pic.desc = "Cover"
-            pic.data = cover_bytes
-            audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+            preserved = []
+            for encoded in audio.get("metadata_block_picture", []):
+                try:
+                    pic = Picture(base64.b64decode(encoded))
+                    if getattr(pic, "type", 3) != 3:
+                        preserved.append(pic)
+                except Exception:
+                    pass
+            new_pic = Picture()
+            new_pic.type = 3
+            new_pic.mime = _cover_mime(cover_bytes)
+            new_pic.desc = "Cover"
+            new_pic.data = cover_bytes
+            preserved.append(new_pic)
+            audio["metadata_block_picture"] = [
+                base64.b64encode(pic.write()).decode("ascii") for pic in preserved
+            ]
         if lyrics:
             audio["lyrics"] = lyrics
         audio.save()
@@ -762,14 +805,22 @@ def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_
             audio["\xa9alb"] = [album]
         if cover_bytes:
             fmt = MP4Cover.FORMAT_PNG if _cover_mime(cover_bytes) == "image/png" else MP4Cover.FORMAT_JPEG
-            audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
+            new_cover = MP4Cover(cover_bytes, imageformat=fmt)
+            existing = list(audio.get("covr", []))
+            if len(existing) > 1:
+                audio["covr"] = [new_cover] + existing[1:]
+            else:
+                audio["covr"] = [new_cover]
         if lyrics:
-            audio["\xa9lyr"] = [lyrics]
+            existing_lyr = list(audio.get("\xa9lyr", []))
+            if len(existing_lyr) > 1:
+                audio["\xa9lyr"] = [lyrics] + existing_lyr[1:]
+            else:
+                audio["\xa9lyr"] = [lyrics]
         audio.save()
         return
 
     raise RuntimeError(f"Unsupported codec extension: {ext}")
-
 
 def tag_local_file(audio_path: str, cover_path: str, lyrics: str, title="", artist="") -> dict:
     """Атомарно вшивает обложку/текст в локальный файл через временную копию."""
@@ -791,10 +842,24 @@ def tag_local_file(audio_path: str, cover_path: str, lyrics: str, title="", arti
     if not (cover_bytes or lyrics or title or artist):
         raise RuntimeError("Нечего вшивать: нет ни обложки, ни текста")
 
-    tmp_path = audio_path + ".jewel_tmp." + ext
+    tmp_path = audio_path + ".jewel_tmp." + str(os.getpid()) + "." + str(threading.get_ident()) + "." + ext
     try:
         shutil.copyfile(audio_path, tmp_path)
         _write_tags(tmp_path, ext, title, artist, "", cover_bytes, lyrics)
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise RuntimeError("Запись тегов не создала корректный файл")
+        # Проверяем именно контейнер/теги формата (аудиопоток не декодируем).
+        if ext == "mp3":
+            ID3(tmp_path)
+        elif ext == "flac":
+            from mutagen.flac import FLAC
+            FLAC(tmp_path)
+        elif ext == "ogg":
+            from mutagen.oggvorbis import OggVorbis
+            OggVorbis(tmp_path)
+        elif ext == "m4a":
+            from mutagen.mp4 import MP4
+            MP4(tmp_path)
         os.replace(tmp_path, audio_path)
     finally:
         try:

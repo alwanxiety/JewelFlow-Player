@@ -71,6 +71,8 @@
 #include "ui/PlayerUI.hpp"
 #include "LibraryController.hpp"
 #include "PlaybackController.hpp"
+#include "StoragePaths.hpp"
+#include "StorageMigration.hpp"
 
 namespace fs = std::filesystem;
 
@@ -381,7 +383,7 @@ static void applyWindows11FrameStyle(HWND hwnd) {
 
 
 static fs::path getSavedSettingsPath() {
-    return getExeDir() / L"settings.cfg";
+    return fs::path(StoragePaths::layout().settingsFile);
 }
 
 static std::string g_notice;
@@ -394,8 +396,7 @@ void showNotice(std::string message) {
 
 
 void saveSettingsToDisk(const AudioEngine& audio) {
-    std::ofstream out(getSavedSettingsPath(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return;
+    std::ostringstream out;
     out << "volume=" << audio.getVolume() << "\n";
     out << "shuffle=" << (g_isShuffle ? 1 : 0) << "\n";
     out << "loop=" << static_cast<int>(audio.getLoopMode()) << "\n";
@@ -415,11 +416,32 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     out << "volumeNormalization=" << (audio.isVolumeNormalizationEnabled() ? 1 : 0) << "\n";
     out << "miniKaraoke=" << (g_miniLyricsEnabled ? 1 : 0) << "\n";
     out << "edgeArrows=" << (g_edgeArrowsEnabled ? 1 : 0) << "\n";
+    out << "mute=" << (audio.isMuted() ? 1 : 0) << "\n";
+    const fs::path target = getSavedSettingsPath();
+    std::error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+    const fs::path temp = target.wstring() + L".tmp_" + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) return;
+        const std::string data = out.str();
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        file.flush();
+        if (!file.good()) return;
+    }
+    if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+    }
 }
 
 static void loadSettingsFromDisk(AudioEngine& audio) {
     std::ifstream in(getSavedSettingsPath(), std::ios::binary);
+    if (!in.is_open() && !StoragePaths::isIsolatedMode()) {
+        in.open((getExeDir() / L"settings.cfg"), std::ios::binary);
+    }
     if (!in.is_open()) return;
+    bool hasMute = false;
+    bool loadedMuted = false;
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -463,9 +485,14 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
                 g_miniLyricsEnabled = (std::stoi(val) != 0);
             } else if (key == "edgeArrows") {
                 g_edgeArrowsEnabled = (std::stoi(val) != 0);
+            } else if (key == "mute") {
+                loadedMuted = (std::stoi(val) != 0);
+                hasMute = true;
             }
         } catch (...) {}
     }
+    // Mute ????????? ????? ?????? volume, ????? setVolume ?? ??????? ???.
+    if (hasMute) audio.setMuted(loadedMuted);
 }
 
 // Запускает фоновый автопоиск текста для трека (LRCLIB Synced -> LRCLIB Plain -> Genius)
@@ -735,11 +762,72 @@ static void registerJewelFlowAppIdentity() {
 
 int runApplication() {
     AppLog("=== JewelFlow Starting ===");
-    SetCurrentProcessExplicitAppUserModelID(L"JewelFlow.Player");
+    StoragePaths::initializeFromProcess();
+    const bool isolatedMode = StoragePaths::isIsolatedMode();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     timeBeginPeriod(1);
-    registerJewelFlowAppIdentity();
-    ensureJewelFlowStartMenuShortcut();
+
+    if (StoragePaths::isDryRunRequested()) {
+        StorageMigration::Options dryOptions;
+        dryOptions.dryRun = true;
+        const auto report = StorageMigration::run(dryOptions);
+        std::ostringstream text;
+        text << "JewelFlow migration dry-run\n"
+             << "success=" << (report.success ? 1 : 0) << "\n"
+             << "files_planned=" << report.filesPlanned << "\n"
+             << "bytes_planned=" << report.bytesPlanned << "\n"
+             << "conflicts=" << report.conflicts << "\n"
+             << "skipped=" << report.filesSkipped << "\n";
+        for (const auto& msg : report.messages) text << StoragePaths::wideToUtf8(msg) << "\n";
+        for (const auto& pair : report.mappings) {
+            text << StoragePaths::wideToUtf8(pair.first) << " -> "
+                 << StoragePaths::wideToUtf8(pair.second) << "\n";
+        }
+        HANDLE outHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (outHandle && outHandle != INVALID_HANDLE_VALUE) {
+            const std::string data = text.str();
+            DWORD written = 0;
+            WriteFile(outHandle, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+        }
+        wchar_t tempDir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+            const fs::path reportPath = fs::path(tempDir) / L"jewelflow-migration-dry-run.txt";
+            std::ofstream rf(reportPath, std::ios::binary | std::ios::trunc);
+            rf << text.str();
+        }
+        g_lyricsFetcher.shutdown();
+        SmtcManager::instance().shutdown();
+        YandexMusicManager::instance().shutdown();
+        timeEndPeriod(1);
+        CoUninitialize();
+        // ??????????????? dry-run ??????????? ?????, ?? ???????? GUI ? ??
+        // ??????? ????? ??????????? ??????? runtime-????????.
+        ExitProcess(report.success ? 0 : 2);
+    }
+
+    StorageMigration::Options migrationOptions;
+    StorageMigration::Report migrationReport;
+    if (!isolatedMode) {
+        std::thread migrationThread([&]() { migrationReport = StorageMigration::run(migrationOptions); });
+        migrationThread.join();
+    }
+    std::string startupNotice;
+    if (!isolatedMode && migrationReport.errors > 0) {
+        startupNotice = "Не удалось перенести часть музыки — старые пути сохранены";
+    } else if (!isolatedMode && migrationReport.insufficientSpace) {
+        startupNotice = "Недостаточно места для переноса музыки — старые пути сохранены";
+    } else if (!isolatedMode && migrationReport.busy) {
+        startupNotice = "Перенос музыки уже выполняется другим экземпляром JewelFlow";
+    } else if (!isolatedMode && migrationReport.filesCopied > 0) {
+        startupNotice = "Музыка перенесена в стабильный каталог: " +
+                        std::to_string(migrationReport.filesCopied) + " файл(ов)";
+    }
+
+    if (!isolatedMode) {
+        SetCurrentProcessExplicitAppUserModelID(L"JewelFlow.Player");
+        registerJewelFlowAppIdentity();
+        ensureJewelFlowStartMenuShortcut();
+    }
 
     // Включаем Per-Monitor V2 DPI awareness ДО инициализации GLFW и создания окна:
     // Это гарантирует, что Windows DWM никогда не будет растягивать и замыливать окно
@@ -772,9 +860,9 @@ int runApplication() {
     }
 
     HWND hwnd = glfwGetWin32Window(window);
-    applyJewelFlowWindowIdentity(hwnd);
+    if (!isolatedMode) applyJewelFlowWindowIdentity(hwnd);
     applyWindows11FrameStyle(hwnd);
-    SmtcManager::instance().init(hwnd);
+    if (!isolatedMode) SmtcManager::instance().init(hwnd);
     YandexMusicManager::instance().init(getExeDir());
     g_lyricsFetcher.setDownloadedLyricsProvider([](const std::wstring& path) {
         return YandexMusicManager::instance().fetchDownloadedLyrics(path);
@@ -802,6 +890,7 @@ int runApplication() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glfwSwapBuffers(window);
     glfwShowWindow(window);
+    if (!startupNotice.empty()) showNotice(startupNotice);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1130,6 +1219,7 @@ int runApplication() {
             checkTrackEndAndAdvance(audio, now, lastActiveTime, &discFlightProgress);
 
             // 5. Синхронизация статуса воспроизведения с SMTC и миниатюрой
+            SmtcManager::instance().poll();
             syncSmtcPlaybackState(audio);
 
             continue;
@@ -2569,6 +2659,7 @@ int runApplication() {
             ImGui::PopStyleVar(4);
         }
 
+        SmtcManager::instance().poll();
         syncSmtcPlaybackState(audio);
 
         FrameRate frameRate = FrameRate::Paused;

@@ -1,4 +1,5 @@
 #include "EmbeddedRuntime.hpp"
+#include "StoragePaths.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <mutex>
 
 namespace {
 bool matches(const std::filesystem::path& path, const char* data, size_t length) {
@@ -81,6 +83,16 @@ std::string sha256Hex(const char* data, size_t length) {
 }
 
 std::filesystem::path prepareEmbeddedRuntime() {
+    static std::mutex cacheMutex;
+    static std::filesystem::path cachedRuntime;
+    {
+        std::lock_guard lock(cacheMutex);
+        if (!cachedRuntime.empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_directory(cachedRuntime, ec)) return cachedRuntime;
+            cachedRuntime.clear();
+        }
+    }
     HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(501), MAKEINTRESOURCEW(10));
     if (!resource) return {};
     auto bytes = static_cast<const char*>(LockResource(LoadResource(nullptr, resource)));
@@ -88,13 +100,9 @@ std::filesystem::path prepareEmbeddedRuntime() {
     constexpr size_t idSize = 24;
     if (!bytes || size <= idSize) return {};
 
-    PWSTR local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return {};
-    std::filesystem::path localPath(local);
-    CoTaskMemFree(local);
     const std::string id(bytes, idSize);
     if (id.find_first_not_of("0123456789abcdef") != std::string::npos) return {};
-    const auto runtime = localPath / "JewelFlow" / "runtime" / id;
+    const auto runtime = std::filesystem::path(StoragePaths::layout().runtimeRoot) / id;
 
     try {
         size_t offset = idSize;
@@ -110,7 +118,11 @@ std::filesystem::path prepareEmbeddedRuntime() {
             if (!validRelativeName(name) || !extract(runtime / name, bytes + offset, dataSize)) return {};
             offset += dataSize;
         }
-        if (offset == size) return runtime;
+        if (offset == size) {
+            std::lock_guard lock(cacheMutex);
+            cachedRuntime = runtime;
+            return runtime;
+        }
     } catch (const std::filesystem::filesystem_error&) {
     }
     return {};

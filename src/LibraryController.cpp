@@ -71,6 +71,7 @@
 #include "ui/PlayerUI.hpp"
 
 #include "LibraryController.hpp"
+#include "StoragePaths.hpp"
 
 namespace fs = std::filesystem;
 
@@ -121,7 +122,7 @@ fs::path getExeDir() {
 }
 
 static fs::path getSavedPlaylistPath() {
-    return getExeDir() / L"playlist.txt";
+    return fs::path(StoragePaths::layout().playlistFile);
 }
 
 void savePlaylistToDisk() {
@@ -401,6 +402,9 @@ void addPathOrDirectory(const fs::path& p) {
 
 void queuePlaylistFromDisk() {
     std::ifstream in(getSavedPlaylistPath(), std::ios::binary);
+    if (!in.is_open() && !StoragePaths::isIsolatedMode()) {
+        in.open(getExeDir() / L"playlist.txt", std::ios::binary);
+    }
     if (!in.is_open()) return;
     std::string line;
     int index = 0;

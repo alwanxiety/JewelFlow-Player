@@ -6,6 +6,8 @@
 #include "LyricsFetcher.hpp"
 #include "LyricsMatch.hpp"
 #include "TextUtils.hpp"
+#include "StoragePaths.hpp"
+#include "LrcUtils.hpp"
 #include "Metadata.hpp"
 
 #include <filesystem>
@@ -64,7 +66,7 @@ struct LyricsHttpClient {
         if (session) return session;
         session = WinHttpOpen(
             L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 JewelBoxPlayer/2.0",
+            L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 JewelFlow/2.0",
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS, 0);
@@ -543,84 +545,98 @@ static bool isLyricsMetadataLine(std::string_view line) {
 // Парсит LRC-строки вида [mm:ss.xx] для режима караоке или разбивает обычный текст по строкам
 LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std::string& sourceName) {
     LyricsResult res;
-    std::string cleaned = trimCopy(rawText);
-    if (cleaned.empty()) {
-        res.status = LyricsStatus::NotFound;
-        return res;
-    }
-
-    std::istringstream ss(cleaned);
+    res.sourceBadge = sourceName;
+    std::string cleaned = LrcUtils::stripUtf8Bom(rawText);
+    cleaned = trimCopy(cleaned);
+    std::istringstream iss(cleaned);
     std::string line;
     std::vector<LyricLine> syncedLines;
-    std::vector<LyricLine> plainLines;
-    std::string plainText;
+    std::vector<std::string> plainLines;
+    std::vector<std::string> untimedLines;
+    long long offsetMs = 0;
 
-    while (std::getline(ss, line)) {
+    while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-
-        // Проверяем наличие таймкода [mm:ss.xx] или [mm:ss] в начале строки
         size_t pos = 0;
         std::vector<float> timestamps;
+        bool metadataLine = false;
         while (pos < line.size() && line[pos] == '[') {
-            size_t closeBracket = line.find(']', pos + 1);
-            if (closeBracket == std::string::npos || closeBracket - pos > 12) break;
-
-            std::string tag = line.substr(pos + 1, closeBracket - pos - 1);
-            size_t colon = tag.find(':');
-            if (colon != std::string::npos) {
-                bool validDigits = true;
-                for (size_t k = 0; k < colon; ++k) {
-                    if (!std::isdigit(static_cast<unsigned char>(tag[k]))) validDigits = false;
+            const size_t close = line.find(']', pos + 1);
+            if (close == std::string::npos) break;
+            const std::string tag = trimCopy(line.substr(pos + 1, close - pos - 1));
+            std::string lower = tag;
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.rfind("offset:", 0) == 0) {
+                try {
+                    offsetMs = std::stoll(trimCopy(tag.substr(7)));
+                } catch (...) {}
+                metadataLine = true;
+            } else {
+                const size_t colon = tag.find(':');
+                bool isTimestamp = false;
+                if (colon != std::string::npos && colon > 0) {
+                    isTimestamp = true;
+                    for (size_t k = 0; k < colon; ++k) {
+                        if (tag[k] < '0' || tag[k] > '9') { isTimestamp = false; break; }
+                    }
+                    if (isTimestamp && colon + 1 >= tag.size()) isTimestamp = false;
+                    if (isTimestamp) {
+                        for (size_t k = colon + 1; k < tag.size(); ++k) {
+                            const char c = tag[k];
+                            if ((c < '0' || c > '9') && c != '.' && c != ':' && c != ',') {
+                                isTimestamp = false;
+                                break;
+                            }
+                        }
+                    }
                 }
-                if (validDigits && colon > 0) {
+                if (isTimestamp) {
                     try {
-                        int mins = std::stoi(tag.substr(0, colon));
-                        std::string secPart = tag.substr(colon + 1);
-                        std::replace(secPart.begin(), secPart.end(), ':', '.');
-                        float secs = std::stof(secPart);
-                        timestamps.push_back(static_cast<float>(mins) * 60.0f + secs);
-                        pos = closeBracket + 1;
-                        continue;
+                        const int mins = std::stoi(tag.substr(0, colon));
+                        std::string secStr = tag.substr(colon + 1);
+                        for (char& c : secStr) if (c == ':' || c == ',') c = '.';
+                        const float secs = std::stof(secStr);
+                        timestamps.push_back(static_cast<float>(mins * 60) + secs);
                     } catch (...) {}
+                } else if (isLyricsMetadataLine(tag)) {
+                    metadataLine = true;
                 }
             }
-            break;
+            pos = close + 1;
         }
 
+        std::string text = trimCopy(line.substr(pos));
         if (!timestamps.empty()) {
-            std::string lyricText = trimCopy(line.substr(pos));
-            if (lyricText.empty()) {
-                lyricText = "♪   ♪   ♪";
-            }
-            for (float ts : timestamps) {
-                syncedLines.push_back({ts, lyricText});
-            }
-        } else {
-            const std::string text = trimCopy(line);
-            if (isLyricsMetadataLine(text)) continue;
-            plainText += line;
-            plainText += '\n';
-            plainLines.push_back({-1.0f, text});
+            if (text.empty()) text = "♪   ♪   ♪";
+            for (float ts : timestamps) syncedLines.push_back({ts, text});
+        } else if (!metadataLine && !isLyricsMetadataLine(line)) {
+            plainLines.push_back(line);
+            if (!trimCopy(line).empty()) untimedLines.push_back(line);
         }
     }
 
     if (!syncedLines.empty()) {
-        std::sort(syncedLines.begin(), syncedLines.end(), [](const LyricLine& a, const LyricLine& b) {
-            return a.timeSec < b.timeSec;
-        });
+        const float offsetSeconds = static_cast<float>(offsetMs) / 1000.0f;
+        for (auto& l : syncedLines) {
+            l.timeSec = (std::max)(0.0f, l.timeSec + offsetSeconds);
+        }
+        std::stable_sort(syncedLines.begin(), syncedLines.end(),
+                         [](const LyricLine& a, const LyricLine& b) { return a.timeSec < b.timeSec; });
         res.status = LyricsStatus::FoundSynced;
-        res.sourceBadge = "KARAOKE • " + sourceName;
-        res.lines = std::move(syncedLines);
-        std::ostringstream oss;
-        for (const auto& l : res.lines) oss << l.text << "\n";
-        res.plainText = oss.str();
+        res.lines = syncedLines;
+        for (size_t i = 0; i < syncedLines.size(); ++i) {
+            if (i) res.plainText += "\n";
+            res.plainText += syncedLines[i].text;
+        }
+        res.untimedLines = untimedLines;
     } else {
-        res.plainText = trimCopy(plainText);
-        res.status = res.plainText.empty() ? LyricsStatus::NotFound : LyricsStatus::FoundPlain;
-        res.sourceBadge = "TEXT • " + sourceName;
-        res.lines = std::move(plainLines);
+        res.status = LyricsStatus::FoundPlain;
+        for (size_t i = 0; i < plainLines.size(); ++i) {
+            res.lines.push_back({-1.0f, plainLines[i]});
+            if (i) res.plainText += "\n";
+            res.plainText += plainLines[i];
+        }
     }
-
     return res;
 }
 
@@ -1154,25 +1170,11 @@ void LyricsFetcher::setManualLyrics(const std::wstring& widePath, const LyricsRe
 }
 
 std::string LyricsFetcher::computePathHash(const std::wstring& path) {
-    uint64_t hash = 14695981039346656037ULL;
-    for (wchar_t wc : path) {
-        hash ^= static_cast<uint64_t>(wc);
-        hash *= 1099511628211ULL;
-    }
-    std::ostringstream ss;
-    ss << std::hex << std::setfill('0') << std::setw(16) << hash;
-    return ss.str();
+    return StoragePaths::pathCacheHash(path);
 }
 
 fs::path LyricsFetcher::getLyricsCacheDir() {
-    wchar_t exePath[MAX_PATH] = {0};
-    fs::path baseDir;
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        baseDir = fs::path(exePath).parent_path();
-    } else {
-        baseDir = fs::current_path();
-    }
-    fs::path cacheDir = baseDir / L"lyrics_cache";
+    fs::path cacheDir = fs::path(StoragePaths::layout().cacheLyrics);
     std::error_code ec;
     fs::create_directories(cacheDir, ec);
     return cacheDir;
@@ -1254,34 +1256,29 @@ static void loadAnnotationsSidecar(const fs::path& lrcPath, LyricsResult& result
 }
 
 bool LyricsFetcher::saveToDiskCache(const std::wstring& widePath, const LyricsResult& result) {
-    if (widePath.empty() || (result.status != LyricsStatus::FoundSynced && result.status != LyricsStatus::FoundPlain)) {
-        return false;
-    }
     try {
-        fs::path cachePath = getLyricsCacheDir() / (computePathHash(widePath) + ".lrc");
+        const fs::path cacheDir = getLyricsCacheDir();
+        std::error_code ec;
+        fs::create_directories(cacheDir, ec);
+        fs::path cachePath = cacheDir / (computePathHash(widePath) + ".lrc");
         std::ofstream out(cachePath, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;
-
-        out << "[by:JewelBoxPlayer]\n";
-        out << "[source:" << (result.sourceBadge.empty() ? "CACHE" : result.sourceBadge) << "]\n";
+        out << "[by:JewelFlow]\n";
+        out << "[source:" << result.sourceBadge << "]\n";
         if (result.manual) out << "[manual:1]\n";
-
-        if (result.status == LyricsStatus::FoundSynced && !result.lines.empty()) {
-            for (const auto& l : result.lines) {
-                if (l.timeSec >= 0.0f) {
-                    int m = static_cast<int>(l.timeSec) / 60;
-                    float s = l.timeSec - static_cast<float>(m * 60);
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "[%02d:%05.2f]", m, s);
-                    out << buf << " " << l.text << "\n";
-                } else {
-                    out << l.text << "\n";
-                }
+        if (result.status == LyricsStatus::FoundSynced) {
+            for (const auto& line : result.lines) {
+                out << LrcUtils::formatTimestamp(line.timeSec) << line.text << "\n";
+            }
+            for (const auto& line : result.untimedLines) {
+                out << line << "\n";
             }
         } else {
             out << "[type:plain]\n";
-            out << result.plainText << "\n";
+            out << result.plainText;
         }
+        out.flush();
+        if (!out.good()) return false;
         out.close();
         saveAnnotationsSidecar(cachePath, result);
         return true;

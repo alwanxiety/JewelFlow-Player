@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "Logger.hpp"
 #include "LibraryLoader.hpp"
+#include "StoragePaths.hpp"
 
 #include <algorithm>
 #include <cwctype>
@@ -95,10 +96,7 @@ private:
     void open() {
         if (m_opened) return;
         m_opened = true;
-        wchar_t exe[MAX_PATH]{};
-        const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        if (length == 0 || length >= MAX_PATH) return;
-        const auto path = fs::path(exe).parent_path() / L"library-index.sqlite";
+        const auto path = fs::path(StoragePaths::layout().databaseFile);
         if (sqlite3_open16(path.c_str(), &m_db) != SQLITE_OK) return;
         sqlite3_busy_timeout(m_db, 50);
         sqlite3_exec(m_db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512;", nullptr, nullptr, nullptr);

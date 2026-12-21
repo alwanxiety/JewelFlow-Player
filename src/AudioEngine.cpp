@@ -9,6 +9,7 @@
 #include "Metadata.hpp"
 #include "Logger.hpp"
 #include "Normalization.hpp"
+#include "StoragePaths.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -399,11 +400,7 @@ static std::wstring normalizationCacheKey(const std::wstring& widePath) {
 }
 
 static std::filesystem::path normalizationCachePath() {
-    wchar_t exePath[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        return std::filesystem::path(exePath).parent_path() / L"normalization-cache-v2.txt";
-    }
-    return std::filesystem::current_path() / L"normalization-cache-v2.txt";
+    return std::filesystem::path(StoragePaths::layout().normalizationCacheFile);
 }
 
 static void loadNormalizationCacheLocked() {
@@ -1051,6 +1048,12 @@ void AudioEngine::toggleMute() {
     m_isMuted = !m_isMuted;
     applyVolumeToSounds();
 }
+
+void AudioEngine::setMuted(bool muted) {
+    if (m_isMuted == muted) return;
+    toggleMute();
+}
+
 
 bool AudioEngine::isEnded() const {
     if (!m_sound || !m_isLoaded) return false;
