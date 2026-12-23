@@ -230,8 +230,9 @@ void showItemTooltip(const char* text) {
         const ImVec2 winPos = ImGui::GetWindowPos();
         const ImVec2 tooltipMax(winPos.x + tooltipSize.x, winPos.y + tooltipSize.y);
         const float light = g_lightTheme ? 1.0f : 0.0f;
-        ImVec4 surface = CalmGlassSurface(light, 1.0f, true);
-        surface.w = 0.88f * alpha;
+        ImVec4 surface = ImLerp(ImVec4(0.075f, 0.085f, 0.115f, 0.42f),
+                                ImVec4(0.94f, 0.945f, 0.955f, 0.46f), light);
+        surface.w *= alpha;
         const ImVec4 border = CalmGlassBorder(light, 1.0f);
         constexpr float rounding = 10.0f;
         const ImGuiIO& io = ImGui::GetIO();

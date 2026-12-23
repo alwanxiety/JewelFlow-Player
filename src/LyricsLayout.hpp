@@ -85,6 +85,20 @@ public:
         return {std::max(0, rowAfter(top) - 1), rowAfter(bottom)};
     }
 
+    void drawLeft(ImDrawList* draw, int index, ImFont* normalFont,
+                  float x, float y, ImU32 color) const {
+        const Row& row = m_rows[index];
+        ImFont* font = row.activeFont ? row.activeFont : normalFont;
+        const char* text = m_lyrics->lines[index].text.data();
+        const float size = font->FontSize;
+        for (size_t i = row.firstSpan; i < row.endSpan; ++i) {
+            const Span& span = m_spans[i];
+            draw->AddText(font, size, ImVec2(std::round(x), std::round(y)),
+                          color, text + span.first, text + span.last);
+            y += size * kLineSpacing;
+        }
+    }
+
     void drawCentered(ImDrawList* draw, int index, ImFont* normalFont,
                       float centerX, float y, ImU32 color) const {
         const Row& row = m_rows[index];

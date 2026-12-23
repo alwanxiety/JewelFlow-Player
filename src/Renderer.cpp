@@ -147,7 +147,7 @@ void main() {
 // 4: Front Bottom Badge
 // 5: Back Cover Inlay (Задняя сторона бокса для отображения текста песни и караоке!)
 // 6: Floor Reflection
-static const char* kCaseFS = R"(
+static const char* kCaseFS = R"JFS(
 #version 330 core
 out vec4 FragColor;
 
@@ -232,14 +232,9 @@ vec3 shelfReflection(int slot, vec2 uv, float lod) {
 }
 
 vec3 frontSpineEdge(vec3 accent, vec2 uvDx, vec2 uvDy) {
-    vec2 uv = vec2(0.002, vUV.y);
-    // Both faces follow the same vertical edge, even though their U scales differ.
-    vec2 dx = vec2(0.0, uvDx.y);
-    vec2 dy = vec2(0.0, uvDy.y);
-    vec3 artwork = vCaseInstance < 0
-        ? textureGrad(uTex, uv, dx, dy).rgb
-        : shelfCover(uShelfSlots[vCaseInstance], uv, dx, dy);
-    return mix(artwork, accent, 0.16) * 0.91;
+    // Приглушённый акцентный пластик вместо выборки обложки: без полос и «просвечивания».
+    vec3 plastic = vec3(0.11, 0.125, 0.16);
+    return mix(plastic, accent, 0.26) * 0.94;
 }
 
 float caseBand(float distance, float start, float end, float pixelWidth) {
@@ -261,6 +256,25 @@ vec3 acrylicFrame(vec3 insertColor, vec2 uv, float facing, float hingeSide) {
     vec3 result = mix(insertColor, clearPlastic, rail * hingeSide);
     result *= 1.0 - innerWall * 0.16 * hingeSide;
     return result;
+}
+
+)JFS"
+R"JFS(
+vec3 lyricBackdrop(vec2 uv, vec3 accent) {
+    // Приближение 64x64 размытой обложки из окна текста для 3D-оборота бокса.
+    vec3 blur = textureLod(uTex, uv, 3.6).rgb * 0.36;
+    blur += textureLod(uTex, uv + vec2(0.045, 0.0), 3.2).rgb * 0.16;
+    blur += textureLod(uTex, uv - vec2(0.045, 0.0), 3.2).rgb * 0.16;
+    blur += textureLod(uTex, uv + vec2(0.0, 0.045), 3.2).rgb * 0.16;
+    blur += textureLod(uTex, uv - vec2(0.0, 0.045), 3.2).rgb * 0.16;
+    float avgLuma = dot(textureLod(uTex, vec2(0.5), 6.0).rgb, vec3(0.299, 0.587, 0.114));
+    float darken = 0.38 + 0.11 * (1.0 - clamp(avgLuma, 0.0, 1.0));
+    float luma = dot(blur, vec3(0.299, 0.587, 0.114));
+    blur = mix(vec3(luma), blur, 1.22) + accent * 0.012;
+    blur *= darken;
+    float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    blur *= 0.80 + 0.20 * smoothstep(0.0, 0.12, edge);
+    return blur;
 }
 
 void main() {
@@ -342,7 +356,7 @@ void main() {
     float lighting = 0.80 + 0.22 * diff1 + 0.08 * diff2;
 
     if (type == 1) {
-        vec3 baseSpine = vec3(0.11, 0.125, 0.16);
+        vec3 baseSpine = mix(vec3(0.11, 0.125, 0.16), caseAccent * 0.70, 0.10);
 
         float capWidth = max(0.007, abs(uvDx.y) + abs(uvDy.y));
         float endDistance = min(vUV.y, 1.0 - vUV.y);
@@ -377,6 +391,13 @@ void main() {
         finalCol += vec3(0.075, 0.084, 0.098) * hingeBody * caseBand(hingeY, 0.028, 0.033, fwidth(vUV.y));
         if (vUV.x > 0.91) {
             finalCol = mix(finalCol, frontSpineEdge(caseAccent, uvDx, uvDy), smoothstep(0.91, 1.0, vUV.x));
+        }
+        // Согласуем затемнение нижней трети с полупрозрачной плашкой на лицевой стороне.
+        if (vUV.y < 0.33) {
+            float t = clamp(vUV.y / 0.33, 0.0, 1.0);
+            float shade = (1.0 - t) * (242.0 / 255.0);
+            vec3 badgeDark = vec3(10.0, 12.0, 18.0) / 255.0;
+            finalCol = mix(finalCol, badgeDark, clamp(shade * 0.80, 0.0, 1.0));
         }
         FragColor = vec4(finalCol, uOpacity);
     }
@@ -439,6 +460,14 @@ void main() {
 
         vec3 finalCol = inlayCol * (0.92 + 0.12 * diff1) * (1.0 - rim);
         finalCol = acrylicFrame(finalCol, vUV, clamp(dot(N, V), 0.0, 1.0), smoothstep(0.0, 0.027, 1.0 - vUV.x));
+        // При осмотре задняя грань уже несёт тёмную размытую подложку, пока бокс разворачивается.
+        const float inlayInset = 0.015;
+        vec2 backdropUV = clamp((vUV - vec2(inlayInset)) / (1.0 - 2.0 * inlayInset), 0.0, 1.0);
+        vec3 backdrop = lyricBackdrop(backdropUV, caseAccent);
+        float inlayDist = min(min(vUV.x - inlayInset, 1.0 - inlayInset - vUV.x),
+                              min(vUV.y - inlayInset, 1.0 - inlayInset - vUV.y));
+        float aa = max(fwidth(vUV.x), fwidth(vUV.y));
+        finalCol = mix(finalCol, backdrop, smoothstep(-aa, aa, inlayDist));
         FragColor = vec4(finalCol, uOpacity);
     }
     else if (type == 3) {
@@ -454,7 +483,7 @@ void main() {
         FragColor = vec4(trayCol, uOpacity);
     }
 }
-)";
+)JFS";
 
 static constexpr int kShadowBatchSize = 32;
 // OpenGL 3.3 guarantees 16 fragment samplers; one is reserved for standalone objects.
@@ -1071,12 +1100,11 @@ glm::vec4 Renderer::getBoxScreenRect(int slotIndex, float hoverWeight, float she
     return glm::vec4(minX, minY, maxX, maxY);
 }
 
-glm::vec4 Renderer::getInspectBoxScreenRect() const {
-    const glm::mat4 clipFromBox = m_proj * m_view * m_inspectModel;
+static glm::vec4 projectInspectBoxRect(const glm::mat4& clipFromBox, int width, int height) {
     const auto project = [&](float x, float y) {
         const glm::vec4 clip = clipFromBox * glm::vec4(x, y, -kBoxD * 0.5f, 1.0f);
-        return glm::vec2((1.0f + clip.x / clip.w) * (m_width * 0.5f),
-                         (1.0f - clip.y / clip.w) * (m_height * 0.5f));
+        return glm::vec2((1.0f + clip.x / clip.w) * (width * 0.5f),
+                         (1.0f - clip.y / clip.w) * (height * 0.5f));
     };
     const float padX = kBoxW * 0.025f;
     const float halfH = kBoxH * 0.475f;
@@ -1090,6 +1118,19 @@ glm::vec4 Renderer::getInspectBoxScreenRect() const {
     const auto [bottomMinX, bottomMaxX] = std::minmax(bottomLeft.x, bottomRight.x);
     return glm::vec4(std::max(topMinX, bottomMinX), std::max(topLeft.y, topRight.y),
                      std::min(topMaxX, bottomMaxX), std::min(bottomLeft.y, bottomRight.y));
+}
+
+glm::vec4 Renderer::getInspectBoxScreenRect() const {
+    return projectInspectBoxRect(m_proj * m_view * m_inspectModel, m_width, m_height);
+}
+
+glm::vec4 Renderer::getFinalInspectBoxScreenRect() const {
+    glm::mat4 finalModel(1.0f);
+    finalModel = glm::translate(finalModel, kInspectCenter);
+    finalModel = glm::rotate(finalModel, glm::radians(180.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    finalModel = glm::scale(finalModel, glm::vec3(kInspectTargetScale));
+    finalModel = glm::translate(finalModel, glm::vec3(-kBoxW * 0.5f, 0.0f, 0.0f));
+    return projectInspectBoxRect(m_proj * m_view * finalModel, m_width, m_height);
 }
 
 glm::vec3 Renderer::getCurrentAccent() const {

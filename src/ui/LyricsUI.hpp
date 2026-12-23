@@ -20,6 +20,7 @@ extern bool g_annotationCardAnyVerified;
 extern bool g_inspectShowFront;
 extern float g_inspectProgress;
 extern float g_inspectFrontFlip;
+extern float g_lyricsWindowProgress;
 extern double g_lastScrollTime;
 
 extern ImFont* g_fontLyricsRegular;

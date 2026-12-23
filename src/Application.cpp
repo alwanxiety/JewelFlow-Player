@@ -1335,8 +1335,12 @@ int runApplication() {
 
         // Плавная анимация 3D-разворота бокса (Lyrics / Караоке на задней стороне)
         float targetInspect = (g_lyricsInspectMode && !g_playlist.empty()) ? 1.0f : 0.0f;
+        // Даём окну текста полностью погаснуть, пока бокс ещё развёрнут.
+        if (targetInspect == 0.0f && g_lyricsWindowProgress > 0.001f) {
+            targetInspect = 1.0f;
+        }
         if (g_inspectProgress != targetInspect) {
-            const float duration = targetInspect == 1.0f ? 0.38f : 0.32f;
+            const float duration = targetInspect == 1.0f ? 0.34f : 0.29f;
             g_inspectProgress = Animation::advance(g_inspectProgress, targetInspect, dt / duration);
             lastActiveTime = now;
         }
@@ -1970,7 +1974,6 @@ int runApplication() {
         if (ImGui::IsKeyPressed(ImGuiKey_F3, false)) {
             g_showDebugOverlay = !g_showDebugOverlay;
             saveSettingsToDisk(audio);
-            lastActiveTime = now;
         }
 
         int displayTrackIdx = (g_activePlayingTrack >= 0 && g_activePlayingTrack < static_cast<int>(g_playlist.size()))
