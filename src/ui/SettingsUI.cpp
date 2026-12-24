@@ -720,14 +720,10 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                                              thumbAccent.g * 0.12f + 0.36f,
                                              thumbAccent.b * 0.12f + 0.36f,
                                              0.18f * s_settingsThumbOpacity * contentAlpha);
-                    if (g_screenBlur.smallTex[0] != 0) {
-                        const ImVec2 uvMin(thumbMin.x / viewport.x, 1.0f - thumbMin.y / viewport.y);
-                        const ImVec2 uvMax(thumbMax.x / viewport.x, 1.0f - thumbMax.y / viewport.y);
-                        const float blurAlpha = s_settingsThumbOpacity * contentAlpha;
-                        dl->AddImageRounded((ImTextureID)(intptr_t)g_screenBlur.smallTex[0],
-                            thumbMin, thumbMax, uvMin, uvMax,
-                            ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, blurAlpha)), rounding);
-                    }
+                    const float glassAlpha = s_settingsThumbOpacity * contentAlpha;
+                    const ImVec4 glassBase = GlassOverlaySurface(settingsLight, setAcc);
+                    dl->AddRectFilled(thumbMin, thumbMax,
+                        ImGui::GetColorU32(ImVec4(glassBase.x, glassBase.y, glassBase.z, glassAlpha)), rounding);
                     dl->AddRectFilled(thumbMin, thumbMax, ImGui::GetColorU32(thumbTint), rounding);
                     dl->AddRect(thumbMin, thumbMax, ImGui::GetColorU32(thumbBorder), rounding, 0, 1.0f);
                     ImGui::End();

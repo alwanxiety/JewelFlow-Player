@@ -1056,6 +1056,10 @@ void miniFitText(const std::string& text, ImFont* const* candidates, int candida
 
 } // namespace
 
+size_t lyricsBackdropTextureBytes() {
+    return g_lyricsBackdropTex ? (64u * 64u * 4u) : 0u;
+}
+
 void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     const int w = ctx.w;
     const int h = ctx.h;
@@ -1086,6 +1090,9 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     constexpr float sideFadeInDuration = sideBlendDuration * 0.30f;
     constexpr float sideFadeOutDuration = sideBlendDuration * 0.30f;
 
+    auto markAnimationActive = [&]() {
+        if (ctx.animationActive) *ctx.animationActive = true;
+    };
     if (!g_miniLyricsEnabled) {
         state.visibility = 0.0f;
         state.activeLine = -1;
@@ -1147,7 +1154,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     if (state.visibility != targetVisibility) {
         const float duration = targetVisible ? fadeInDuration : fadeOutDuration;
         state.visibility = Animation::advance(state.visibility, targetVisibility, dt / duration);
-        ctx.lastActiveTime = now;
+        markAnimationActive();
     }
     if (state.visibility <= 0.001f) {
         state.sideBlend = 0.0f;
@@ -1157,7 +1164,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
 
     const float rawP = static_cast<float>((now - state.lineAnimStart) / lineDuration);
     const float animP = std::clamp(rawP, 0.0f, 1.0f);
-    if (rawP < 1.0f && state.prevLine >= 0) ctx.lastActiveTime = now;
+    if (rawP < 1.0f && state.prevLine >= 0) markAnimationActive();
     if (animP >= 1.0f) state.prevLine = -1;
     const float e = Animation::smoothStep(animP);
     const float vis = Animation::smoothStep(state.visibility);
@@ -1559,7 +1566,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         }
     }    if (sideTarget && sideScrollInit) {
         const float scrollP = std::clamp(static_cast<float>((now - sideScrollStart) / 0.32), 0.0f, 1.0f);
-        if (scrollP < 1.0f) ctx.lastActiveTime = now;
+        if (scrollP < 1.0f) markAnimationActive();
         const float scrollEase = Animation::smootherStep(scrollP);
         sideAnimatedTop = ImLerp(sideScrollFromTop, sideScrollToTop, scrollEase);
         sideAnimatedBlockTop = ImLerp(sideScrollFromBlockTop, sideScrollToBlockTop, scrollEase);
@@ -1568,7 +1575,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     const float targetSideBlend = sideTarget ? 1.0f : 0.0f;
     if (state.sideBlend != targetSideBlend) {
         state.sideBlend = Animation::advance(state.sideBlend, targetSideBlend, dt / sideBlendDuration);
-        ctx.lastActiveTime = now;
+        markAnimationActive();
     }
 
     float hideDuration = sideFadeOutDuration;
@@ -1597,11 +1604,11 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
     if (sideTarget) {
         state.sideVisibility = MiniLyricsTransition::advanceVisibility(
             state.sideVisibility, true, dt, sideFadeInDuration, sideFadeOutDuration);
-        if (state.sideVisibility > 0.0f && state.sideVisibility < 1.0f) ctx.lastActiveTime = now;
+        if (state.sideVisibility > 0.0f && state.sideVisibility < 1.0f) markAnimationActive();
     } else {
         state.sideVisibility = MiniLyricsTransition::advanceVisibility(
             state.sideVisibility, false, dt, sideFadeInDuration, hideDuration);
-        if (state.sideVisibility > 0.0f) ctx.lastActiveTime = now;
+        if (state.sideVisibility > 0.0f) markAnimationActive();
     }
     if (!sideTarget && state.sideBlend <= 0.001f) {
         sideWindowValid = false;
@@ -1737,7 +1744,7 @@ void drawMiniLyricsUI(const MiniLyricsUIContext& ctx) {
         float emphasisEase = 1.0f;
         if (sideEmphasisPrevLine >= 0) {
             const float emphasisP = std::clamp(static_cast<float>((now - sideEmphasisStart) / 0.30), 0.0f, 1.0f);
-            if (emphasisP < 1.0f) ctx.lastActiveTime = now;
+            if (emphasisP < 1.0f) markAnimationActive();
             emphasisEase = Animation::smootherStep(emphasisP);
             if (emphasisP >= 1.0f) sideEmphasisPrevLine = -1;
         }

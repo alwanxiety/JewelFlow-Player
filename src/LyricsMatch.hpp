@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "Metadata.hpp"
+
 namespace LyricsMatch {
 
 struct TrackMeta {
@@ -38,9 +40,24 @@ struct Score {
 namespace detail {
 
 inline std::string lowerAscii(std::string s) {
-    for (char& ch : s) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (c < 128) ch = static_cast<char>(std::tolower(c));
+    bool asciiOnly = true;
+    for (unsigned char c : s) {
+        if (c >= 128) {
+            asciiOnly = false;
+            break;
+        }
+    }
+    if (asciiOnly) {
+        for (char& ch : s) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if (c < 128) ch = static_cast<char>(std::tolower(c));
+        }
+        return s;
+    }
+    const std::wstring wide = MetadataParser::utf8ToWide(s);
+    if (!wide.empty()) {
+        const std::string lowered = MetadataParser::wideToUtf8(MetadataParser::toLowerWide(wide));
+        if (!lowered.empty()) return lowered;
     }
     return s;
 }

@@ -14,7 +14,8 @@
 namespace fs = std::filesystem;
 
 constexpr size_t kScanBatchSize = 64;
-constexpr size_t kMaxParsedTracks = 64;
+constexpr size_t kMaxScannedPathsQueued = 2048;
+constexpr size_t kMaxParsedTracks = 512;
 
 namespace {
 
@@ -172,7 +173,7 @@ std::vector<LibraryLoader::ParsedTrack> LibraryLoader::takeParsedTracks(size_t l
 bool LibraryLoader::publishPaths(std::vector<std::wstring>& paths, std::stop_token stop) {
     if (paths.empty()) return true;
     std::unique_lock lock(m_mutex);
-    if (!m_ready.wait(lock, stop, [&] { return m_scannedPaths.size() + paths.size() <= 2 * kScanBatchSize; })) return false;
+    if (!m_ready.wait(lock, stop, [&] { return m_scannedPaths.size() + paths.size() <= kMaxScannedPathsQueued; })) return false;
     m_scannedPaths.insert(m_scannedPaths.end(), std::make_move_iterator(paths.begin()),
                           std::make_move_iterator(paths.end()));
     paths.clear();

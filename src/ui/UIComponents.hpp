@@ -3,6 +3,7 @@
 #include "ApplicationState.hpp"
 
 #include <glad/glad.h>
+#include "../RenderProfiler.hpp"
 #include <imgui.h>
 #include <glm/glm.hpp>
 
@@ -114,6 +115,7 @@ struct ScreenBlur {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
         glBlitFramebuffer(0, 0, rw, rh, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (g_activeRenderProfiler) g_activeRenderProfiler->blit();
     }
 
     void disableBlitClipping() {

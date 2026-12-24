@@ -8,7 +8,10 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <iostream>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 
 struct Vertex {
     glm::vec3 pos;
@@ -25,6 +28,30 @@ static constexpr float kCos45 = 0.70710678f;
 
 static constexpr glm::vec3 kInspectCenter{0.0f, 0.07f, 1.05f};
 static constexpr float kInspectTargetScale = 0.95f;
+
+// Experimental MSAA optimizations, independent A/B switches.
+static constexpr bool kUseMsaaInvalidateFramebuffer = true;
+static constexpr bool kUseMsaaDepth24NoStencil = true;
+
+static InvalidateFramebufferProc loadInvalidateFramebufferProc() {
+    if (!kUseMsaaInvalidateFramebuffer) return nullptr;
+    bool supported = false;
+    if (GLVersion.major > 4 || (GLVersion.major == 4 && GLVersion.minor >= 3)) {
+        supported = true;
+    } else if (GLVersion.major >= 3) {
+        GLint extensionCount = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &extensionCount);
+        for (GLint i = 0; i < extensionCount; ++i) {
+            const char* extension = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+            if (extension && std::strcmp(extension, "GL_ARB_invalidate_subdata") == 0) {
+                supported = true;
+                break;
+            }
+        }
+    }
+    if (!supported) return nullptr;
+    return reinterpret_cast<InvalidateFramebufferProc>(glfwGetProcAddress("glInvalidateFramebuffer"));
+}
 
 static const char* kBgVS = R"(
 #version 330 core
@@ -485,6 +512,157 @@ void main() {
 }
 )JFS";
 
+// Opaque shelf pass: no discard and no alpha/reflection/back-face branches.
+static const char* kCaseOpaqueFS = R"JFS(
+#version 330 core
+out vec4 FragColor;
+
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUV;
+flat in int vFaceType;
+flat in int vCaseInstance;
+
+uniform mat4 uShelfModels[32];
+uniform vec4 uShelfStyles[32];
+uniform int uShelfSlots[32];
+uniform sampler2D uShelfTextures[15];
+uniform vec3 uCamPos;
+uniform vec3 uBaseColor;
+uniform float uOpacity;
+
+vec3 shelfCover(int slot, vec2 uv, vec2 dx, vec2 dy) {
+    switch (slot) {
+        case 0: return textureGrad(uShelfTextures[0], uv, dx, dy).rgb;
+        case 1: return textureGrad(uShelfTextures[1], uv, dx, dy).rgb;
+        case 2: return textureGrad(uShelfTextures[2], uv, dx, dy).rgb;
+        case 3: return textureGrad(uShelfTextures[3], uv, dx, dy).rgb;
+        case 4: return textureGrad(uShelfTextures[4], uv, dx, dy).rgb;
+        case 5: return textureGrad(uShelfTextures[5], uv, dx, dy).rgb;
+        case 6: return textureGrad(uShelfTextures[6], uv, dx, dy).rgb;
+        case 7: return textureGrad(uShelfTextures[7], uv, dx, dy).rgb;
+        case 8: return textureGrad(uShelfTextures[8], uv, dx, dy).rgb;
+        case 9: return textureGrad(uShelfTextures[9], uv, dx, dy).rgb;
+        case 10: return textureGrad(uShelfTextures[10], uv, dx, dy).rgb;
+        case 11: return textureGrad(uShelfTextures[11], uv, dx, dy).rgb;
+        case 12: return textureGrad(uShelfTextures[12], uv, dx, dy).rgb;
+        case 13: return textureGrad(uShelfTextures[13], uv, dx, dy).rgb;
+        default: return textureGrad(uShelfTextures[14], uv, dx, dy).rgb;
+    }
+}
+
+vec3 frontSpineEdge(vec3 accent, vec2 uvDx, vec2 uvDy) {
+    vec3 plastic = vec3(0.11, 0.125, 0.16);
+    return mix(plastic, accent, 0.26) * 0.94;
+}
+
+float caseBand(float distance, float start, float end, float pixelWidth) {
+    float halfPixel = max(pixelWidth * 0.5, 0.0001);
+    return smoothstep(start - halfPixel, start + halfPixel, distance)
+         - smoothstep(end - halfPixel, end + halfPixel, distance);
+}
+
+vec3 acrylicFrame(vec3 insertColor, vec2 uv, float facing, float hingeSide) {
+    vec2 inset = min(uv, 1.0 - uv);
+    vec2 corner = max(vec2(0.018) - inset, vec2(0.0));
+    float edge = min(inset.x, inset.y) - max(length(corner) - max(corner.x, corner.y), 0.0);
+    float pixelWidth = fwidth(edge);
+    float rail = caseBand(edge, -0.006, 0.022, pixelWidth);
+    float innerWall = caseBand(edge, 0.016, 0.026, pixelWidth);
+    float glancing = 1.0 - facing;
+    vec3 clearPlastic = mix(insertColor, vec3(0.24, 0.27, 0.32), 0.24 + glancing * 0.12);
+    vec3 result = mix(insertColor, clearPlastic, rail * hingeSide);
+    result *= 1.0 - innerWall * 0.16 * hingeSide;
+    return result;
+}
+
+void main() {
+    vec3 caseAccent = uShelfStyles[vCaseInstance].rgb;
+    float caseHighlight = uShelfStyles[vCaseInstance].a;
+    int type = vFaceType;
+
+    vec2 uvDx = dFdx(vUV);
+    vec2 uvDy = dFdy(vUV);
+    mat4 caseModel = uShelfModels[vCaseInstance];
+
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(uCamPos - vWorldPos);
+
+    const vec3 L1 = vec3(0.336355, 0.624660, 0.704745);
+    const vec3 L2 = vec3(-0.720003, 0.332309, 0.609234);
+    float diff1 = max(dot(N, L1), 0.0);
+    float diff2 = max(dot(N, L2), 0.0);
+    float lighting = 0.80 + 0.22 * diff1 + 0.08 * diff2;
+
+    if (type == 1) {
+        vec3 baseSpine = mix(vec3(0.11, 0.125, 0.16), caseAccent * 0.70, 0.10);
+
+        float capWidth = max(0.007, abs(uvDx.y) + abs(uvDy.y));
+        float endDistance = min(vUV.y, 1.0 - vUV.y);
+        float capMask = 1.0 - smoothstep(0.0615 - capWidth * 0.5, 0.0615 + capWidth * 0.5, endDistance);
+
+        vec3 col = mix(baseSpine, caseAccent * 0.92, clamp(capMask * 0.75, 0.0, 1.0));
+
+        float edgeBevel = (1.0 - smoothstep(0.025, 0.033, vUV.x)) * 0.14;
+
+        vec3 effN = N;
+        float effLighting = lighting;
+        if (vUV.x > 0.86) {
+            vec3 frontNorm = normalize(caseModel[2].xyz);
+            float seamDist = 1.0 - vUV.x;
+            float t = clamp(seamDist / 0.14, 0.0, 1.0);
+            float smoothT = t * t * (3.0 - 2.0 * t);
+            effN = normalize(mix(frontNorm, N, 0.50 + 0.50 * smoothT));
+            float effDiff1 = max(dot(effN, L1), 0.0);
+            float effDiff2 = max(dot(effN, L2), 0.0);
+            effLighting = 0.80 + 0.22 * effDiff1 + 0.08 * effDiff2;
+        }
+
+        vec3 finalCol = col * effLighting * (1.0 - edgeBevel) + caseAccent * (caseHighlight * 0.32);
+        float hingeY = min(vUV.y, 1.0 - vUV.y);
+        float hinge = caseBand(hingeY, 0.026, 0.052, fwidth(vUV.y));
+        float hingeBody = smoothstep(0.10, 0.20, vUV.x) * (1.0 - smoothstep(0.68, 0.84, vUV.x));
+        finalCol *= 1.0 - 0.18 * hinge * hingeBody;
+        finalCol += vec3(0.075, 0.084, 0.098) * hingeBody * caseBand(hingeY, 0.028, 0.033, fwidth(vUV.y));
+        if (vUV.x > 0.91) {
+            finalCol = mix(finalCol, frontSpineEdge(caseAccent, uvDx, uvDy), smoothstep(0.91, 1.0, vUV.x));
+        }
+        if (vUV.y < 0.33) {
+            float t = clamp(vUV.y / 0.33, 0.0, 1.0);
+            float shade = (1.0 - t) * (242.0 / 255.0);
+            vec3 badgeDark = vec3(10.0, 12.0, 18.0) / 255.0;
+            finalCol = mix(finalCol, badgeDark, clamp(shade * 0.80, 0.0, 1.0));
+        }
+        FragColor = vec4(finalCol, uOpacity);
+    }
+    else if (type == 2) {
+        vec3 col = shelfCover(uShelfSlots[vCaseInstance], vUV, uvDx, uvDy);
+
+        vec3 effN = N;
+        if (vUV.x < 0.012) {
+            vec3 spineNorm = normalize(-caseModel[0].xyz);
+            float t = vUV.x / 0.012;
+            float smoothT = t * t * (3.0 - 2.0 * t);
+            effN = normalize(mix(spineNorm, N, 0.50 + 0.50 * smoothT));
+        }
+
+        float effDiff1 = max(dot(effN, L1), 0.0);
+
+        vec3 finalCol = col * (0.92 + 0.16 * effDiff1) + caseAccent * (caseHighlight * 0.22);
+        float hingeFade = smoothstep(0.0054, 0.027, vUV.x);
+        finalCol = acrylicFrame(finalCol, vUV, clamp(dot(effN, V), 0.0, 1.0), hingeFade);
+        if (vUV.x < 0.0054) {
+            finalCol = mix(frontSpineEdge(caseAccent, uvDx, uvDy), finalCol, smoothstep(0.0, 0.0054, vUV.x));
+        }
+        FragColor = vec4(finalCol, uOpacity);
+    }
+    else {
+        vec3 trayCol = uBaseColor * lighting + caseAccent * (caseHighlight * 0.20);
+        FragColor = vec4(trayCol, uOpacity);
+    }
+}
+)JFS";
+
 static constexpr int kShadowBatchSize = 32;
 // OpenGL 3.3 guarantees 16 fragment samplers; one is reserved for standalone objects.
 static constexpr int kShelfTextureSlots = 15;
@@ -663,6 +841,7 @@ Renderer::~Renderer() {
 void Renderer::shutdown() {
     if (m_bgShader) { glDeleteProgram(m_bgShader); m_bgShader = 0; }
     if (m_caseShader) { glDeleteProgram(m_caseShader); m_caseShader = 0; }
+    if (m_caseOpaqueShader) { glDeleteProgram(m_caseOpaqueShader); m_caseOpaqueShader = 0; }
     if (m_shadowShader) { glDeleteProgram(m_shadowShader); m_shadowShader = 0; }
     if (m_fxaaShader) { glDeleteProgram(m_fxaaShader); m_fxaaShader = 0; }
 
@@ -744,19 +923,39 @@ void Renderer::resize(int width, int height) {
     m_samples = (maxSamples >= 2) ? 2 : 1;
 
     if (m_aaMode == AAMode::MSAA && m_samples > 1) {
+        const int requestedSamples = m_samples;
+        m_msaaDepthAttachment = GL_DEPTH_STENCIL_ATTACHMENT;
         glGenFramebuffers(1, &m_msaaFBO);
         glBindFramebuffer(GL_FRAMEBUFFER, m_msaaFBO);
 
         glGenRenderbuffers(1, &m_msaaColorRB);
         glBindRenderbuffer(GL_RENDERBUFFER, m_msaaColorRB);
-        glRenderbufferStorageMultisample(GL_RENDERBUFFER, m_samples, GL_RGBA8, m_width, m_height);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, requestedSamples, GL_RGBA8, m_width, m_height);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, m_msaaColorRB);
 
         glGenRenderbuffers(1, &m_msaaDepthRB);
         glBindRenderbuffer(GL_RENDERBUFFER, m_msaaDepthRB);
-        glRenderbufferStorageMultisample(GL_RENDERBUFFER, m_samples, GL_DEPTH24_STENCIL8, m_width, m_height);
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &m_samples);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_msaaDepthRB);
+        if (kUseMsaaDepth24NoStencil) {
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, requestedSamples, GL_DEPTH_COMPONENT24, m_width, m_height);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &m_samples);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, m_msaaDepthRB);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                m_msaaDepthAttachment = GL_DEPTH_ATTACHMENT;
+            } else {
+                glDeleteRenderbuffers(1, &m_msaaDepthRB);
+                m_msaaDepthRB = 0;
+                glGenRenderbuffers(1, &m_msaaDepthRB);
+                glBindRenderbuffer(GL_RENDERBUFFER, m_msaaDepthRB);
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, requestedSamples, GL_DEPTH24_STENCIL8, m_width, m_height);
+                glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &m_samples);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_msaaDepthRB);
+                m_msaaDepthAttachment = GL_DEPTH_STENCIL_ATTACHMENT;
+            }
+        } else {
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, requestedSamples, GL_DEPTH24_STENCIL8, m_width, m_height);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &m_samples);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_msaaDepthRB);
+        }
 
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
             glDeleteFramebuffers(1, &m_msaaFBO);
@@ -765,6 +964,7 @@ void Renderer::resize(int width, int height) {
             m_msaaFBO = 0;
             m_msaaColorRB = 0;
             m_msaaDepthRB = 0;
+            m_msaaDepthAttachment = GL_DEPTH_STENCIL_ATTACHMENT;
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
@@ -861,6 +1061,22 @@ void Renderer::compileShaders() {
     glUseProgram(m_caseShader);
     glUniform1iv(glGetUniformLocation(m_caseShader, "uShelfTextures"), kShelfTextureSlots, textureUnits.data());
     glUseProgram(0);
+
+    GLuint fsCaseOpaque = compile(GL_FRAGMENT_SHADER, kCaseOpaqueFS);
+    m_caseOpaqueShader = linkProgram(vs, fsCaseOpaque, "case_opaque");
+    m_caseOpaqueLocProj        = glGetUniformLocation(m_caseOpaqueShader, "uProj");
+    m_caseOpaqueLocView        = glGetUniformLocation(m_caseOpaqueShader, "uView");
+    m_caseOpaqueLocCamPos      = glGetUniformLocation(m_caseOpaqueShader, "uCamPos");
+    m_caseOpaqueLocBaseColor   = glGetUniformLocation(m_caseOpaqueShader, "uBaseColor");
+    m_caseOpaqueLocOpacity     = glGetUniformLocation(m_caseOpaqueShader, "uOpacity");
+    m_caseOpaqueLocShelfBatch  = glGetUniformLocation(m_caseOpaqueShader, "uShelfBatch");
+    m_caseOpaqueLocShelfModels = glGetUniformLocation(m_caseOpaqueShader, "uShelfModels");
+    m_caseOpaqueLocShelfStyles = glGetUniformLocation(m_caseOpaqueShader, "uShelfStyles");
+    m_caseOpaqueLocShelfSlots  = glGetUniformLocation(m_caseOpaqueShader, "uShelfSlots");
+    glUseProgram(m_caseOpaqueShader);
+    glUniform1iv(glGetUniformLocation(m_caseOpaqueShader, "uShelfTextures"), kShelfTextureSlots, textureUnits.data());
+    glUseProgram(0);
+    glDeleteShader(fsCaseOpaque);
 
     GLuint vsShadow = compile(GL_VERTEX_SHADER, kShadowVS);
     GLuint fsShadow = compile(GL_FRAGMENT_SHADER, kShadowFS);
@@ -1038,6 +1254,7 @@ void Renderer::buildGeometry() {
 
 void Renderer::init() {
     glEnable(GL_MULTISAMPLE);
+    m_invalidateFramebuffer = loadInvalidateFramebufferProc();
     compileShaders();
     buildGeometry();
     resize(1380, 800);
@@ -1585,8 +1802,6 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
 
     // Keep shelf order across batch boundaries, including the two alpha passes.
     if (!m_visibleCases.empty()) {
-        glUniform1f(m_caseLocOpacity, shelfDimOpacity);
-        glUniform3f(m_caseLocBaseColor, 0.15f, 0.17f, 0.22f);
         std::array<glm::mat4, kShadowBatchSize> models;
         std::array<glm::vec4, kShadowBatchSize> styles;
         std::array<GLint, kShadowBatchSize> slots;
@@ -1605,10 +1820,17 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
                 if (profiler) profiler->bind();
                 boundTextures[slot] = textures[slot];
             }
-            glUniform1i(m_caseLocShelfBatch, GL_TRUE);
-            glUniformMatrix4fv(m_caseLocShelfModels, count, GL_FALSE, glm::value_ptr(models.front()));
-            glUniform4fv(m_caseLocShelfStyles, count, glm::value_ptr(styles.front()));
-            glUniform1iv(m_caseLocShelfSlots, count, slots.data());
+            if (pass < 0) {
+                glUniform1i(m_caseOpaqueLocShelfBatch, GL_TRUE);
+                glUniformMatrix4fv(m_caseOpaqueLocShelfModels, count, GL_FALSE, glm::value_ptr(models.front()));
+                glUniform4fv(m_caseOpaqueLocShelfStyles, count, glm::value_ptr(styles.front()));
+                glUniform1iv(m_caseOpaqueLocShelfSlots, count, slots.data());
+            } else {
+                glUniform1i(m_caseLocShelfBatch, GL_TRUE);
+                glUniformMatrix4fv(m_caseLocShelfModels, count, GL_FALSE, glm::value_ptr(models.front()));
+                glUniform4fv(m_caseLocShelfStyles, count, glm::value_ptr(styles.front()));
+                glUniform1iv(m_caseLocShelfSlots, count, slots.data());
+            }
             if (pass == 4) {
                 glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, count);
             } else {
@@ -1621,7 +1843,23 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
 
         const auto drawShelfPass = [&](int pass, GLuint vao, RenderStage stage) {
             RenderProfiler::Scope timing(profiler, stage);
-            glUniform1i(m_caseLocType, pass);
+            if (pass < 0) {
+                glUseProgram(m_caseOpaqueShader);
+                glUniformMatrix4fv(m_caseOpaqueLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+                glUniformMatrix4fv(m_caseOpaqueLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+                glUniform3fv(m_caseOpaqueLocCamPos, 1, glm::value_ptr(m_camPos));
+                glUniform1f(m_caseOpaqueLocOpacity, shelfDimOpacity);
+                glUniform3f(m_caseOpaqueLocBaseColor, 0.15f, 0.17f, 0.22f);
+            } else {
+                glUseProgram(m_caseShader);
+                glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+                glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+                glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
+                glUniform1i(m_caseLocTex, 0);
+                glUniform1f(m_caseLocOpacity, shelfDimOpacity);
+                glUniform3f(m_caseLocBaseColor, 0.15f, 0.17f, 0.22f);
+                glUniform1i(m_caseLocType, pass);
+            }
             glBindVertexArray(vao);
             for (size_t i = 0; i < m_visibleCases.size(); ++i) {
                 // Neighboring cases overlap right over left. Submit the nearer faces
@@ -1662,6 +1900,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glDepthMask(GL_FALSE);
         if (drawShelfReflections) drawShelfPass(6, m_reflVAO, RenderStage::Reflections);
         drawShelfPass(4, m_badgeVAO, RenderStage::Badges);
+        glUseProgram(m_caseShader);
         glUniform1i(m_caseLocShelfBatch, GL_FALSE);
         glActiveTexture(GL_TEXTURE0);
         glDepthMask(GL_TRUE);
@@ -1854,6 +2093,10 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glBlitFramebuffer(0, 0, m_width, m_height, 0, 0, m_width, m_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         if (profiler) profiler->blit();
+        if (kUseMsaaInvalidateFramebuffer && m_invalidateFramebuffer != nullptr) {
+            const GLenum attachments[2] = { GL_COLOR_ATTACHMENT0, m_msaaDepthAttachment };
+            m_invalidateFramebuffer(GL_READ_FRAMEBUFFER, 2, attachments);
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     } else if (m_sceneFBO) {
         glDisable(GL_SCISSOR_TEST);

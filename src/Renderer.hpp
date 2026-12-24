@@ -13,6 +13,8 @@ enum class AAMode {
     Off = 2   // Без сглаживания
 };
 
+using InvalidateFramebufferProc = void (APIENTRY *)(GLenum, GLsizei, const GLenum*);
+
 class Renderer {
 public:
     Renderer();
@@ -112,6 +114,7 @@ private:
 
     GLuint m_bgShader = 0;
     GLuint m_caseShader = 0;
+    GLuint m_caseOpaqueShader = 0;
     GLuint m_shadowShader = 0;
     GLuint m_fxaaShader = 0;
 
@@ -155,6 +158,16 @@ private:
     GLint m_caseLocShelfStyles = -1;
     GLint m_caseLocShelfSlots = -1;
 
+    GLint m_caseOpaqueLocProj = -1;
+    GLint m_caseOpaqueLocView = -1;
+    GLint m_caseOpaqueLocCamPos = -1;
+    GLint m_caseOpaqueLocBaseColor = -1;
+    GLint m_caseOpaqueLocOpacity = -1;
+    GLint m_caseOpaqueLocShelfBatch = -1;
+    GLint m_caseOpaqueLocShelfModels = -1;
+    GLint m_caseOpaqueLocShelfStyles = -1;
+    GLint m_caseOpaqueLocShelfSlots = -1;
+
     GLint m_fxaaLocTex = -1;
     GLint m_fxaaLocRcpFrame = -1;
 
@@ -181,6 +194,8 @@ private:
     GLuint m_msaaFBO = 0;
     GLuint m_msaaColorRB = 0;
     GLuint m_msaaDepthRB = 0;
+    GLenum m_msaaDepthAttachment = GL_DEPTH_STENCIL_ATTACHMENT;
+    InvalidateFramebufferProc m_invalidateFramebuffer = nullptr;
     int m_samples = 2;
 
     void buildGeometry();

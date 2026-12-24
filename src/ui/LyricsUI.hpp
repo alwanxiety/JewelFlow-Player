@@ -65,6 +65,7 @@ struct MiniLyricsUIContext {
     float lastShelfHover;
     double now;
     double& lastActiveTime;
+    bool* animationActive = nullptr;
     float dt;
     int w;
     int h;
@@ -76,3 +77,4 @@ struct MiniLyricsUIContext {
 };
 
 void drawMiniLyricsUI(const MiniLyricsUIContext& ctx);
+size_t lyricsBackdropTextureBytes();

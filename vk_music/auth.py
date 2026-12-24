@@ -108,6 +108,7 @@ class AuthManager:
         self.profile_dir = self.data_dir / "browser_profile"
         self._cookies: Optional[list[dict[str, Any]]] = None
         self._account_id: Optional[int] = None
+        self._lock = threading.RLock()
 
     # --- защищённое хранилище ---
     def load_session(self) -> Optional[dict[str, Any]]:
@@ -167,12 +168,132 @@ class AuthManager:
         return {"cookies": cookies, "account_id": account_id, "saved_at": data.get("saved_at")}
 
     def cookies(self) -> list[dict[str, Any]]:
-        if self._cookies is None:
-            self.load_session()
-        return self._cookies or []
+        with self._lock:
+            if self._cookies is None:
+                self.load_session()
+            return self._cookies or []
 
     def has_session(self) -> bool:
         return bool(self.cookies())
+
+    def update_from_response(self, response_cookies: Any) -> bool:
+        """Сохраняет обновлённые VK cookie из Set-Cookie, чтобы сессия не истекала."""
+        incoming: list[dict[str, Any]] = []
+        try:
+            for c in response_cookies:
+                if isinstance(c, dict):
+                    incoming.append(c)
+                    continue
+                if not hasattr(c, "name") or not hasattr(c, "value"):
+                    continue
+                expires = getattr(c, "expires", None)
+                rest = getattr(c, "_rest", {}) or {}
+                incoming.append({
+                    "name": str(getattr(c, "name", "")),
+                    "value": str(getattr(c, "value", "")),
+                    "domain": str(getattr(c, "domain", "") or ""),
+                    "path": str(getattr(c, "path", "/") or "/"),
+                    "expires": float(expires) if expires is not None else -1.0,
+                    "secure": bool(getattr(c, "secure", False)),
+                    "httpOnly": bool(rest.get("HttpOnly", False)),
+                })
+        except TypeError:
+            return False
+        normalized = filter_cookies(incoming)
+        if not normalized:
+            return False
+        with self._lock:
+            current = [dict(c) for c in self.cookies()]
+            def key(c: dict[str, Any]) -> tuple[str, str, str]:
+                return (
+                    str(c.get("name", "")),
+                    str(c.get("domain", "")).lstrip(".").lower(),
+                    str(c.get("path", "/") or "/"),
+                )
+            merged = {key(c): c for c in current}
+            changed = False
+            now = time.time()
+            for c in normalized:
+                k = key(c)
+                exp = float(c.get("expires", -1) or -1)
+                if c.get("value", "") == "" or (exp > 0 and exp <= now):
+                    if k in merged:
+                        del merged[k]
+                        changed = True
+                    continue
+                old = merged.get(k)
+                if old is None or old.get("value") != c.get("value") or float(old.get("expires", -1) or -1) != exp:
+                    merged[k] = c
+                    changed = True
+            if not changed:
+                return False
+            self.save_session(list(merged.values()), self._account_id)
+            return True
+
+    def refresh_from_browser(
+        self,
+        authenticate_callback: Callable[[list[dict[str, Any]]], Optional[int]],
+        timeout: int = 12,
+    ) -> Optional[int]:
+        """Пробует тихо обновить cookie из сохранённого профиля браузера без ввода пароля."""
+        if not self.profile_dir.exists():
+            return None
+        try:
+            from playwright.sync_api import Error as PWError
+            from playwright.sync_api import sync_playwright
+        except Exception:
+            return None
+        context = None
+        try:
+            with sync_playwright() as p:
+                for channel in ("msedge", "chrome"):
+                    try:
+                        context = p.chromium.launch_persistent_context(
+                            str(self.profile_dir),
+                            channel=channel,
+                            headless=True,
+                        )
+                        break
+                    except PWError:
+                        context = None
+                if context is None:
+                    return None
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    try:
+                        page.goto("https://vk.ru/", wait_until="domcontentloaded", timeout=10000)
+                    except PWError:
+                        pass
+                    deadline = time.time() + timeout
+                    rejected = 0
+                    while time.time() < deadline:
+                        try:
+                            if not context.pages:
+                                return None
+                            cookies = filter_cookies(context.cookies())
+                        except PWError:
+                            return None
+                        names = {c["name"].lower() for c in cookies}
+                        if any(any(hint in n for hint in _AUTH_COOKIE_HINTS) for n in names):
+                            account = authenticate_callback(cookies)
+                            if account:
+                                self.save_session(cookies, account)
+                                return account
+                            rejected += 1
+                            if rejected >= 3:
+                                return None
+                        try:
+                            page.wait_for_timeout(300)
+                        except PWError:
+                            time.sleep(0.3)
+                    return None
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+        except Exception:
+            return None
 
     def clear_session(self) -> None:
         self._cookies = None

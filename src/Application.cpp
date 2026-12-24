@@ -59,6 +59,7 @@
 #include "CoverTextureCache.hpp"
 #include "Renderer.hpp"
 #include "RenderProfiler.hpp"
+#include "ImGuiGLCounters.hpp"
 #include "SmtcManager.hpp"
 #include "YandexMusicManager.hpp"
 #include "Logger.hpp"
@@ -75,6 +76,7 @@
 #include "StorageMigration.hpp"
 
 namespace fs = std::filesystem;
+
 
 #ifndef JEWELFLOW_VERSION
 #error "JEWELFLOW_VERSION must be defined from CMake PROJECT_VERSION"
@@ -229,6 +231,18 @@ static inline uint64_t fileTimeToUint64(const FILETIME& ft) {
     u.LowPart = ft.dwLowDateTime;
     u.HighPart = ft.dwHighDateTime;
     return u.QuadPart;
+}
+
+static size_t mipChainBytes(int width, int height, int bytesPerPixel) {
+    size_t total = 0;
+    for (;;) {
+        total += static_cast<size_t>(width) * static_cast<size_t>(height) *
+                 static_cast<size_t>(bytesPerPixel);
+        if (width == 1 && height == 1) break;
+        width = std::max(1, width / 2);
+        height = std::max(1, height / 2);
+    }
+    return total;
 }
 
 // ------------------ НАДЁЖНЫЙ БУФЕР ОБМЕНА WINDOWS (UTF-8, ВСЕ РАСКЛАДКИ) ------------------
@@ -500,6 +514,97 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
 
 static bool g_windowNeedsRedraw = false;
 
+namespace {
+struct OcclusionRectList {
+    RECT rects[64];
+    int count = 0;
+};
+
+struct OcclusionSearch {
+    HWND target = nullptr;
+    RECT targetRect{};
+    OcclusionRectList uncovered;
+    bool reachedTarget = false;
+    bool fullyCovered = false;
+    bool overflow = false;
+};
+
+bool windowVisibleFrameRect(HWND hwnd, RECT& out) {
+    RECT rect{};
+    if (!GetWindowRect(hwnd, &rect)) return false;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) {
+        // Use the visible DWM frame bounds instead of invisible resize borders.
+    }
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
+    out = rect;
+    return true;
+}
+
+bool windowIsCloaked(HWND hwnd) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+BOOL CALLBACK occlusionEnumProc(HWND hwnd, LPARAM lp) {
+    OcclusionSearch& search = *reinterpret_cast<OcclusionSearch*>(lp);
+    if (hwnd == search.target) {
+        search.reachedTarget = true;
+        return FALSE;
+    }
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) != 0) return TRUE;
+    if (windowIsCloaked(hwnd)) return TRUE;
+    RECT cover{};
+    if (!windowVisibleFrameRect(hwnd, cover)) return TRUE;
+    RECT intersection{};
+    if (!IntersectRect(&intersection, &cover, &search.targetRect)) return TRUE;
+
+    OcclusionRectList next;
+    for (int i = 0; i < search.uncovered.count; ++i) {
+        const RECT& current = search.uncovered.rects[i];
+        RECT cut{};
+        auto push = [&](const RECT& r) {
+            if (r.right <= r.left || r.bottom <= r.top) return;
+            if (next.count >= 64) {
+                search.overflow = true;
+                return;
+            }
+            next.rects[next.count++] = r;
+        };
+        if (!IntersectRect(&cut, &cover, &current)) {
+            push(current);
+            continue;
+        }
+        push(RECT{current.left, current.top, current.right, cut.top});
+        push(RECT{current.left, cut.bottom, current.right, current.bottom});
+        push(RECT{current.left, cut.top, cut.left, cut.bottom});
+        push(RECT{cut.right, cut.top, current.right, cut.bottom});
+        if (search.overflow) return FALSE;
+    }
+    search.uncovered = next;
+    if (search.uncovered.count == 0) {
+        search.fullyCovered = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+bool isWindowFullyOccluded(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    OcclusionSearch search;
+    search.target = hwnd;
+    if (!windowVisibleFrameRect(hwnd, search.targetRect)) return false;
+    search.uncovered.rects[0] = search.targetRect;
+    search.uncovered.count = 1;
+    EnumWindows(occlusionEnumProc, reinterpret_cast<LPARAM>(&search));
+    if (search.overflow) return false;
+    return search.fullyCovered || (search.reachedTarget && search.uncovered.count == 0);
+}
+} // namespace
+
+static bool g_windowOccluded = false;
+static double g_lastOcclusionCheckTime = 0.0;
+
 static void dropCallback(GLFWwindow*, int count, const char** paths) {
     g_windowNeedsRedraw = true;
     for (int i = 0; i < count; ++i) {
@@ -628,6 +733,8 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
 
         std::snprintf(value, sizeof(value), "%.1f %%", g_telemetryGpuPercent);
         row("GPU", g_telemetryGpuPercent < 2.0f ? good : (g_telemetryGpuPercent < 8.0f ? warn : bad), value);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("???? ????????? ??????? ?????, ??????? GPU-????????? ?????????? (?? ?????????? ??????? ???????? GPU).");
 
         const auto percentileRow = [&](const char* label, const TimingSamples& timing) {
             if (timing.p95 <= 0.0f) return;
@@ -645,6 +752,8 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
         row("Submitted", neutral, value);
         std::snprintf(value, sizeof(value), "%u binds / %u blits", submitted.textureBinds, submitted.blits);
         row("GL transfers", neutral, value);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("???????? ?????? glBindTexture / glBlitFramebuffer ?? ???? (??????? ImGui, ScreenBlur ? 3D-?????).");
         std::snprintf(value, sizeof(value), "%.1f MiB (est.)", g_graphicsCacheMiB);
         row("Render cache", neutral, value);
         row("Editor FBO", neutral, submitted.backdropCached ? "hit" : "-");
@@ -1070,10 +1179,14 @@ int runApplication() {
     int cachedPickIndex = -1;
     double lastMouseX = -1.0, lastMouseY = -1.0;
     double lastActiveTime = glfwGetTime();
+    bool miniLyricsAnimating = false;
     double lastTime = glfwGetTime();
     double lastPresentedFrameStart = 0.0;
     FrameRate previousFrameRate = FrameRate::Paused;
     bool wasMeasuring = false;
+    int profilerLastWidth = -1;
+    int profilerLastHeight = -1;
+    AAMode profilerLastAA = AAMode::MSAA;
     FileDialog fileDialog = FileDialog::None;
     bool startupScrollPending = true;
 
@@ -1185,6 +1298,18 @@ int runApplication() {
 
         bool isMinimized = IsIconic(hwnd) || (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0);
         if (isMinimized) {
+            g_windowOccluded = false;
+            g_lastOcclusionCheckTime = 0.0;
+        } else {
+            const double nowCheck = glfwGetTime();
+            const double checkInterval = g_windowOccluded ? 0.08 : 0.20;
+            if (g_windowNeedsRedraw || g_lastOcclusionCheckTime <= 0.0 ||
+                nowCheck - g_lastOcclusionCheckTime >= checkInterval) {
+                g_windowOccluded = isWindowFullyOccluded(hwnd);
+                g_lastOcclusionCheckTime = nowCheck;
+            }
+        }
+        if (isMinimized || g_windowOccluded) {
             lastPresentedFrameStart = 0.0;
             // Окно свёрнуто: ожидаем события SMTC / клики по кнопкам панели задач или таймаут 80 мс.
             // При клике в шторке Windows вызов PostMessage(hwnd, WM_NULL) мгновенно будит поток (0 мс задержки).
@@ -1200,7 +1325,6 @@ int runApplication() {
 
             // 2. Очередь загрузки треков в фоне
             if (pollLibraryLoader(audio, now)) {
-                lastActiveTime = now;
                 notifyPlaybackLibraryChanged();
             }
 
@@ -1263,7 +1387,6 @@ int runApplication() {
 
         const bool libraryChanged = pollLibraryLoader(audio, now);
         if (libraryChanged) {
-            lastActiveTime = now;
             notifyPlaybackLibraryChanged();
         }
 
@@ -1281,6 +1404,12 @@ int runApplication() {
         io.FontDefault = (g_boldInterfaceFont && g_fontMainBold) ? g_fontMainBold : g_fontMain;
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
+        if (glfwGetWindowAttrib(window, GLFW_HOVERED) != GLFW_TRUE &&
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) != GLFW_PRESS &&
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) != GLFW_PRESS &&
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) != GLFW_PRESS) {
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
         ImGui::NewFrame();
         if (!g_lyricsInspectMode) {
             g_annotationActiveLine = -1;
@@ -1304,8 +1433,12 @@ int runApplication() {
 
         double mouseX = 0.0, mouseY = 0.0;
         glfwGetCursorPos(window, &mouseX, &mouseY);
-        bool mouseMoved = (std::abs(mouseX - lastMouseX) > 0.25 || std::abs(mouseY - lastMouseY) > 0.25);
-        if (mouseMoved || io.MouseDown[0] || io.MouseDown[1] || io.MouseWheel != 0.0f) {
+        const bool windowHovered = glfwGetWindowAttrib(window, GLFW_HOVERED) == GLFW_TRUE;
+        const bool mouseInsideWindow = mouseX >= 0.0 && mouseX <= w && mouseY >= 0.0 && mouseY <= h;
+        const bool pointerHovered = windowHovered && mouseInsideWindow;
+        bool mouseMoved = pointerHovered &&
+            (std::abs(mouseX - lastMouseX) > 0.25 || std::abs(mouseY - lastMouseY) > 0.25);
+        if (mouseMoved || io.MouseDown[0] || io.MouseDown[1] || (io.MouseWheel != 0.0f && pointerHovered)) {
             lastActiveTime = now;
         }
         lastMouseX = mouseX;
@@ -1317,7 +1450,7 @@ int runApplication() {
         // Динамически оживляет акриловые грани и отражения в полу
         float normMouseX = (w > 0) ? static_cast<float>((mouseX - w * 0.5) / (w * 0.5)) : 0.0f;
         float normMouseY = (h > 0) ? static_cast<float>((mouseY - h * 0.5) / (h * 0.5)) : 0.0f;
-        bool parallaxActive = !g_lyricsInspectMode && !isMinimized && (mouseX >= 0 && mouseX <= w && mouseY >= 0 && mouseY <= h);
+        bool parallaxActive = !g_lyricsInspectMode && !isMinimized && pointerHovered;
         if (removalPhase == RemovalPhase::Idle) renderer.updateParallax(normMouseX, normMouseY, dt, parallaxActive);
 
         const bool visibleTracksChanged = rebuildVisibleIndicesIfNeeded();
@@ -1416,8 +1549,8 @@ int runApplication() {
         const float edgeRevealZone = 112.0f * edgeUiScale;
         const float edgeLeftX = edgeMargin;
         const float edgeRightX = static_cast<float>(w) - edgeMargin;
-        const bool edgeLeftWant = edgeArrowsAllowed && mouseX <= edgeRevealZone;
-        const bool edgeRightWant = edgeArrowsAllowed && mouseX >= static_cast<float>(w) - edgeRevealZone;
+        const bool edgeLeftWant = edgeArrowsAllowed && pointerHovered && mouseX <= edgeRevealZone;
+        const bool edgeRightWant = edgeArrowsAllowed && pointerHovered && mouseX >= static_cast<float>(w) - edgeRevealZone;
         const auto edgePointerIn = [&](float cx, float cy, float radius) {
             const float dx = static_cast<float>(mouseX) - cx;
             const float dy = static_cast<float>(mouseY) - cy;
@@ -1492,7 +1625,7 @@ int runApplication() {
         const float sliderAreaRight = sliderLeft + sliderSpanW + 24.0f * edgeUiScale;
         const bool sliderInSpan = mouseX >= sliderLeft && mouseX <= sliderLeft + sliderSpanW &&
             mouseY >= sliderY - sliderHitHalfH && mouseY <= sliderY + sliderHitHalfH;
-        const bool sliderAreaHover = sliderAllowed && !io.WantCaptureMouse &&
+        const bool sliderAreaHover = sliderAllowed && pointerHovered && !io.WantCaptureMouse &&
             mouseX >= sliderAreaLeft && mouseX <= sliderAreaRight &&
             mouseY >= sliderY - sliderHoverHalfH && mouseY <= sliderY + sliderHoverHalfH;
         const float sliderProgress = sliderMaxScroll > 0.001f
@@ -1501,7 +1634,7 @@ int runApplication() {
         const float sliderThumbX = sliderLeft + sliderProgress * sliderTravel;
         const bool sliderOnThumb = mouseX >= sliderThumbX - 8.0f * edgeUiScale &&
             mouseX <= sliderThumbX + sliderThumbBaseW + 8.0f * edgeUiScale;
-        g_sliderHovered = sliderAllowed && !io.WantCaptureMouse && sliderInSpan;
+        g_sliderHovered = sliderAllowed && pointerHovered && !io.WantCaptureMouse && sliderInSpan;
         if (g_sliderHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             g_sliderDragging = true;
             g_sliderGrabOffset = sliderOnThumb
@@ -1552,7 +1685,7 @@ int runApplication() {
                 g_edgeScrollJumpActive = false;
                 g_targetScroll -= io.MouseDelta.x * 0.0045f;
                 lastActiveTime = now;
-            } else if (mouseY > 85 && mouseY < h - 115) {
+            } else if (pointerHovered && mouseY > 85 && mouseY < h - 115) {
                 float edgeZone = 85.0f;
                 if (mouseX < edgeZone && mouseX >= 0) {
                     float factor = (edgeZone - static_cast<float>(mouseX)) / edgeZone;
@@ -1633,7 +1766,7 @@ int runApplication() {
 
         if (g_roulette.active) {
             hoverIndex = g_roulette.currentTrack;
-        } else if (io.WantCaptureMouse || g_edgeArrowHovered || g_edgeArrowClicked ||
+        } else if (!pointerHovered || io.WantCaptureMouse || g_edgeArrowHovered || g_edgeArrowClicked ||
                    g_sliderHovered || g_sliderDragging ||
                    g_visibleIndices.empty() || mouseY < 75.0 || g_inspectProgress > 0.1f) {
             hoverIndex = -1;
@@ -1905,8 +2038,7 @@ int runApplication() {
                                          g_roulette.active ||
                                          g_settingsAnimProgress != targetSettings ||
                                          (g_showTrackEditor && g_editorAnim != (g_editorClosing ? 0.0f : 1.0f)) ||
-                                         (discFlightProgress < 1.0f && g_selectedTrack != -1) ||
-                                         !g_pendingLoadQueue.empty();
+                                         (discFlightProgress < 1.0f && g_selectedTrack != -1);
 
         // ------------------ ЗАМЕР GPU И СБОР ТЕЛЕМЕТРИИ ------------------
         if (g_gpuQueriesInitialized && g_showDebugOverlay) {
@@ -1934,7 +2066,18 @@ int runApplication() {
         }
 
         RenderProfiler* renderProfiler = g_showDebugOverlay ? &g_renderProfiler : nullptr;
-        if (renderProfiler) renderProfiler->beginFrame();
+        if (renderProfiler) {
+            const AAMode currentAA = renderer.getAAMode();
+            if (!wasMeasuring || w != profilerLastWidth || h != profilerLastHeight ||
+                currentAA != profilerLastAA) {
+                g_renderProfiler.resetMeasurements();
+                profilerLastWidth = w;
+                profilerLastHeight = h;
+                profilerLastAA = currentAA;
+            }
+            renderProfiler->beginFrame();
+        }
+        g_activeRenderProfiler = renderProfiler;
         int rouletteHi = g_roulette.active ? g_roulette.currentTrack : -1;
         const bool visibleTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
 
@@ -2124,7 +2267,7 @@ int runApplication() {
         if (!settingsOverScene)
             drawWindowControls(WindowControlsContext{hwnd, w, h, topBarY, topBarH, themeEase, false, renderer});
 
-        if (!io.WantCaptureMouse && mouseY >= 0.0 && mouseY < 72.0) {
+        if (pointerHovered && !io.WantCaptureMouse && mouseY >= 0.0 && mouseY < 72.0) {
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -2144,10 +2287,11 @@ int runApplication() {
         const int lastShelfTrackIdx = g_visibleIndices.empty() ? -1 : g_visibleIndices.back();
         const float lastShelfHover = (lastShelfTrackIdx >= 0 && lastShelfTrackIdx < static_cast<int>(g_hoverWeights.size()))
             ? g_hoverWeights[lastShelfTrackIdx] : 0.0f;
+        miniLyricsAnimating = false;
         drawMiniLyricsUI(MiniLyricsUIContext{g_activePlayingTrack, currentThemeAccent, audio,
             renderer, g_shelfScroll, g_targetScroll, shelfScrollVelocity,
             static_cast<int>(g_visibleIndices.size()), lastShelfHover,
-            now, lastActiveTime, dt, w, h, dockRestY, themeEase, miniLyricsSuppressed,
+            now, lastActiveTime, &miniLyricsAnimating, dt, w, h, dockRestY, themeEase, miniLyricsSuppressed,
             g_sliderHovered || g_sliderDragging, io});
 
         const auto drawEdgeArrow = [&](const EdgeArrowState& st, bool left, float cx, float cy) {
@@ -2233,13 +2377,15 @@ int runApplication() {
                 rounding + (3.0f + 0.8f * glow) * edgeUiScale);
             const ImVec2 thumbMin(center.x - halfW, center.y - halfH);
             const ImVec2 thumbMax(center.x + halfW, center.y + halfH);
-            ImVec4 surface = GlassOverlaySurface(themeEase, currentThemeAccent);
+            const ImVec4 glassBase = GlassOverlaySurface(themeEase, currentThemeAccent);
+            ImVec4 surface = glassBase;
             surface.x = surface.x * 0.76f + accent.x * 0.24f;
             surface.y = surface.y * 0.76f + accent.y * 0.24f;
             surface.z = surface.z * 0.76f + accent.z * 0.24f;
             surface.w = std::min(0.94f, (0.86f + 0.05f * hover + 0.05f * drag) * vis);
-            DrawFrostedBackdropSurface(*dl, thumbMin, thumbMax, rounding, 0,
-                surface, vis, w, h);
+            dl->AddRectFilled(thumbMin, thumbMax,
+                ImGui::GetColorU32(ImVec4(glassBase.x, glassBase.y, glassBase.z, vis)), rounding);
+            dl->AddRectFilled(thumbMin, thumbMax, ImGui::GetColorU32(surface), rounding);
             ImVec4 border = CalmGlassBorder(themeEase, (1.0f + 0.25f * hover) * vis);
             border.x = border.x * 0.55f + accent.x * 0.45f;
             border.y = border.y * 0.55f + accent.y * 0.45f;
@@ -2255,7 +2401,7 @@ int runApplication() {
         }
 
         // ------------------ 5. КЛИКИ ПО БОКСАМ И КОНТЕКСТНОЕ МЕНЮ ПО ПКМ ------------------
-        if (!io.WantCaptureMouse && !g_roulette.active && mouseY >= 72.0) {
+        if (pointerHovered && !io.WantCaptureMouse && !g_roulette.active && mouseY >= 72.0) {
             if (g_lyricsInspectMode) {
                 // Клик мимо центрального бокса в режиме осмотра плавно возвращает бокс на полку
                 if (g_inspectProgress > 0.0f && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && mouseY < h - 110.0) {
@@ -2667,7 +2813,8 @@ int runApplication() {
 
         FrameRate frameRate = FrameRate::Paused;
         const bool caseBobbing = !g_showTrackEditor && renderer.hasVisiblePlayingCase();
-        if (isActivelyAnimating || now - lastActiveTime < 0.75 || fileDialog != FileDialog::None) {
+        if (isActivelyAnimating || now - lastActiveTime < 0.75 || miniLyricsAnimating ||
+            fileDialog != FileDialog::None) {
             frameRate = FrameRate::Active;
         } else if (caseBobbing || g_lyricsInspectMode || g_showSettingsWindow || g_showTrackEditor ||
                    io.WantTextInput || now < g_noticeUntil) {
@@ -2676,6 +2823,7 @@ int runApplication() {
                    yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
             frameRate = FrameRate::Standard;
         }
+        if (renderProfiler) g_renderProfiler.setFrameContext(now, static_cast<int>(frameRate));
         renderDebugOverlay(frameRate, currentThemeAccent, w, h);
         drawSettingsScreen(SettingsUIContext{w, h, io, now, lastActiveTime, themeEase, topBarY, topBarH, leftCtrlW, setPillX, setPillY, renderer, audio, settingsAAExpanded, fileDialog});
         if (settingsOverScene)
@@ -2690,17 +2838,12 @@ int runApplication() {
 
         const auto renderInterface = [&](ImDrawData* data) {
             RenderProfiler::Scope timing(renderProfiler, RenderStage::Interface);
-            if (renderProfiler) {
-                for (const ImDrawList* list : data->CmdLists) {
-                    for (const ImDrawCmd& cmd : list->CmdBuffer) {
-                        if (cmd.UserCallback || cmd.ClipRect.z <= cmd.ClipRect.x ||
-                            cmd.ClipRect.w <= cmd.ClipRect.y) continue;
-                        renderProfiler->draw(cmd.ElemCount / 3);
-                        renderProfiler->bind();
-                    }
-                }
-            }
             ImGui_ImplOpenGL3_RenderDrawData(data);
+            if (renderProfiler) {
+                const auto& stats = ImGuiGLCounters::last;
+                renderProfiler->addSubmitted(stats.drawCalls, stats.triangles,
+                                             stats.textureBinds, stats.textureBindSkips);
+            }
         };
 
         ImDrawData* mainDrawData = ImGui::GetDrawData();
@@ -2767,7 +2910,6 @@ int runApplication() {
                     {
                         RenderProfiler::Scope timing(renderProfiler, RenderStage::Blur);
                         g_screenBlur.capture();
-                        if (renderProfiler) renderProfiler->blit(5);
                     }
                     g_screenBlur.reusable = stableBackdrop && !g_editorClosing;
                     g_screenBlur.activeTrack = g_activePlayingTrack;
@@ -2780,7 +2922,6 @@ int runApplication() {
                 {
                     RenderProfiler::Scope timing(renderProfiler, RenderStage::Blur);
                     g_screenBlur.present();
-                    if (renderProfiler) renderProfiler->blit();
                 }
                 if (foregroundData.CmdListsCount > 0) {
                     renderInterface(&foregroundData);
@@ -2800,12 +2941,22 @@ int runApplication() {
 
         if (renderProfiler) {
             renderProfiler->endFrame();
-            // Includes the R8 badge mip chain; excludes the swapchain and driver overhead.
-            constexpr size_t badgeBytes = 458752;
+            // Framebuffers, ScreenBlur, cover textures/placeholders, R8 badge mip chains,
+            // ImGui font atlas and the 64x64 lyrics backdrop texture.
+            constexpr size_t badgeBytes = static_cast<size_t>(458727); // 1024x336 R8 mip chain
+            constexpr size_t placeholderBytes = static_cast<size_t>(349524); // 256x256 RGBA8 mip chain
+            constexpr int kCoverPlaceholders = 5;
+            const size_t fontBytes = static_cast<size_t>(io.Fonts->TexWidth) *
+                                     static_cast<size_t>(io.Fonts->TexHeight) * 4u;
+            const size_t lyricsBackdropBytes = lyricsBackdropTextureBytes();
             const size_t graphicsBytes = renderer.framebufferBytes() + g_screenBlur.bytes() +
-                                         g_coverTextures.textureBytesInUse() + g_texOrder.size() * badgeBytes;
+                                         g_coverTextures.textureBytesInUse() +
+                                         static_cast<size_t>(kCoverPlaceholders) * placeholderBytes +
+                                         g_texOrder.size() * badgeBytes +
+                                         fontBytes + lyricsBackdropBytes;
             g_graphicsCacheMiB = static_cast<float>(graphicsBytes) / (1024.0f * 1024.0f);
         }
+        g_activeRenderProfiler = nullptr;
         if (gpuQueryActive) {
             glEndQuery(GL_TIME_ELAPSED);
             g_gpuQueryWriteIdx = (g_gpuQueryWriteIdx + 1) % kGpuQueryCount;

@@ -361,5 +361,38 @@ class VKServiceDownloadTests(unittest.TestCase):
         self.assertTrue(MP4(str(final)).info.length > 0)
 
 
+class VKAuthCookiePersistenceTests(unittest.TestCase):
+    def test_response_cookies_update_encrypted_session(self):
+        from requests.cookies import RequestsCookieJar, create_cookie
+        from vk_music.auth import AuthManager
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            data_dir = Path(td)
+            auth = AuthManager(data_dir)
+            far = time.time() + 86400
+            auth.save_session([
+                {"name": "remixsid", "value": "old", "domain": ".vk.ru", "path": "/",
+                 "expires": far, "secure": True, "httpOnly": True}
+            ], 12345)
+            jar = RequestsCookieJar()
+            jar.set_cookie(create_cookie("remixsid", "new", domain=".vk.ru", path="/",
+                                         expires=int(far + 3600), secure=True))
+            jar.set_cookie(create_cookie("remixua", "fresh", domain=".vk.ru", path="/",
+                                         expires=int(far + 7200), secure=True))
+            self.assertTrue(auth.update_from_response(jar))
+            reloaded = AuthManager(data_dir)
+            cookies = {c["name"]: c["value"] for c in reloaded.cookies()}
+            self.assertEqual(cookies["remixsid"], "new")
+            self.assertEqual(cookies["remixua"], "fresh")
+            self.assertEqual(reloaded.load_session()["account_id"], 12345)
+
+            delete_jar = RequestsCookieJar()
+            delete_jar.set_cookie(create_cookie("remixsid", "", domain=".vk.ru", path="/", expires=0))
+            self.assertTrue(reloaded.update_from_response(delete_jar))
+            names = {c["name"] for c in AuthManager(data_dir).cookies()}
+            self.assertNotIn("remixsid", names)
+            self.assertIn("remixua", names)
+
+
 if __name__ == "__main__":
     unittest.main()

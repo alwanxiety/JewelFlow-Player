@@ -216,8 +216,24 @@ class VKService:
                 self.client.account_id = None
                 account = self.client.authenticate()
                 if not account:
-                    self.client.account_id = old
-                    message = "Сессия VK истекла. Выберите файл сессии заново."
+                    def probe_cookies(cookies: list[dict[str, Any]]) -> Optional[int]:
+                        probe = VKClient(self.auth, self.diag)
+                        try:
+                            return probe.authenticate(cookies)
+                        except Exception:
+                            return None
+                        finally:
+                            try:
+                                probe.close()
+                            except Exception:
+                                pass
+                    account = self.auth.refresh_from_browser(probe_cookies)
+                    if account:
+                        self.client.account_id = account
+                        ok = True
+                    else:
+                        self.client.account_id = old
+                        message = "Сессия VK истекла. Выберите файл сессии заново."
                 else:
                     ok = True
             else:

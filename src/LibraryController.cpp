@@ -454,14 +454,20 @@ static bool applyDownloadedMetadata(TrackData& track, const YmCompletedDownload&
 bool rebuildVisibleIndicesIfNeeded();
 
 bool pollLibraryLoader(AudioEngine& audio, double now) {
+    static double lastPollTime = -1.0;
+    const double elapsed = lastPollTime < 0.0 ? (1.0 / 120.0)
+        : std::clamp(now - lastPollTime, 1.0 / 240.0, 0.5);
+    lastPollTime = now;
+    const size_t pathBudget = static_cast<size_t>(std::clamp(elapsed * 7680.0, 16.0, 2048.0));
+    const size_t parsedBudget = static_cast<size_t>(std::clamp(elapsed * 1920.0, 4.0, 512.0));
     bool addedPaths = false;
-    for (const auto& path : g_libraryLoader.takeScannedPaths(64)) {
+    for (const auto& path : g_libraryLoader.takeScannedPaths(pathBudget)) {
         if (enqueueTrackForLoad(path)) addedPaths = true;
     }
     if (addedPaths) g_playlistSaveAt = now + 0.35;
     if (g_playlistSaveAt > 0.0 && now >= g_playlistSaveAt) savePlaylistToDisk();
 
-    auto parsed = g_libraryLoader.takeParsedTracks(16);
+    auto parsed = g_libraryLoader.takeParsedTracks(parsedBudget);
     for (auto& result : parsed) {
         g_pendingLoadQueue.pop_front();
         auto download = g_waitingDownloads.extract(result.path);

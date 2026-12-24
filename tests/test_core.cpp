@@ -771,6 +771,57 @@ int main(int argc, char** argv) {
     }
 
     {
+        // Cyrillic case-insensitive matching and media search casing.
+        using namespace LyricsMatch;
+        const std::string amnesiaUpper = "\xD0\x90\xD0\xBC\xD0\xBD\xD0\xB5\xD0\xB7\xD0\xB8\xD1\x8F";
+        const std::string amnesiaLower = "\xD0\xB0\xD0\xBC\xD0\xBD\xD0\xB5\xD0\xB7\xD0\xB8\xD1\x8F";
+        const std::string lspUpper = "\xD0\x9B\xD0\xA1\xD0\x9F";
+        const std::string lspLower = "\xD0\xBB\xD1\x81\xD0\xBF";
+        const std::string yolkaUpper = "\xD0\x81\xD0\xBB\xD0\xBA\xD0\xB0";
+        const std::string yolkaLower = "\xD1\x91\xD0\xBB\xD0\xBA\xD0\xB0";
+
+        CHECK(LyricsMatch::detail::lowerAscii(amnesiaUpper) == amnesiaLower);
+        CHECK(LyricsMatch::detail::lowerAscii(lspUpper) == lspLower);
+        CHECK(LyricsMatch::detail::lowerAscii(yolkaUpper) == yolkaLower);
+        CHECK(LyricsMatch::detail::lowerAscii("Song Title (Remix)") == "song title (remix)");
+
+        const TrackMeta cyrMeta{amnesiaUpper, lspUpper, 200};
+        const Candidate cyrCandidate{amnesiaLower, lspLower, "", 200.0f, true, false};
+        const Score cyrScore = LyricsMatch::scoreCandidate(cyrMeta, cyrCandidate);
+        CHECK(cyrScore.titleScore == 50.0f);
+        CHECK(cyrScore.artistScore == 25.0f);
+        CHECK(cyrScore.durationScore == 25.0f);
+        CHECK(cyrScore.versionScore == 15.0f);
+        CHECK(cyrScore.plausible && cyrScore.syncedSuitable);
+        CHECK(cyrScore.total == 150.0f);
+        CHECK(cyrMeta.title == amnesiaUpper && cyrCandidate.trackName == amnesiaLower);
+
+        const Score cyrReverse = LyricsMatch::scoreCandidate(
+            TrackMeta{amnesiaLower, lspLower, 200}, Candidate{amnesiaUpper, lspUpper, "", 200.0f, true, false});
+        CHECK(cyrReverse.titleScore == 50.0f && cyrReverse.artistScore == 25.0f);
+        CHECK(cyrReverse.total == cyrScore.total);
+
+        const Score yoScore = LyricsMatch::scoreCandidate(
+            TrackMeta{yolkaUpper, lspUpper, 200},
+            Candidate{yolkaLower, lspLower, "", 200.0f, true, false});
+        CHECK(yoScore.titleScore == 50.0f && yoScore.artistScore == 25.0f);
+        CHECK(yoScore.plausible && yoScore.syncedSuitable);
+
+        const Score cyrRemix = LyricsMatch::scoreCandidate(
+            TrackMeta{amnesiaUpper + " (Remix)", lspUpper, 200},
+            Candidate{amnesiaLower + " (remix)", lspLower, "", 200.0f, true, false});
+        CHECK(cyrRemix.requestedVersion != 0 && cyrRemix.requestedVersion == cyrRemix.candidateVersion);
+        CHECK(cyrRemix.titleScore == 50.0f && cyrRemix.versionScore == 15.0f);
+
+        const std::wstring mediaKey = MetadataParser::toLowerWide(
+            MetadataParser::utf8ToWide(amnesiaUpper + " " + lspUpper));
+        const std::wstring mediaQuery = MetadataParser::toLowerWide(MetadataParser::utf8ToWide(lspLower));
+        CHECK(mediaKey.find(mediaQuery) != std::wstring::npos);
+        CHECK(MetadataParser::wideToUtf8(MetadataParser::toLowerWide(MetadataParser::utf8ToWide(yolkaUpper))) == yolkaLower);
+        CHECK(MetadataParser::wideToUtf8(MetadataParser::utf8ToWide(amnesiaUpper)) == amnesiaUpper);
+    }
+
+    {
         // LRC: BOM, offset semantics, mixed plain/translation lines, timestamp rounding.
         const std::string bomText = "\xEF\xBB\xBF[00:01.00] First line\n[00:02.50] Second line\n";
         const auto bomParsed = LyricsFetcher::parseRawLyrics(bomText, "TEST");

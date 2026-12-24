@@ -397,6 +397,11 @@ class VKClient:
                     raise VKError("HTTP_ERROR", f"Сервер VK вернул HTTP {resp.status_code}", stage=stage, http_status=resp.status_code, retryable=True)
                 if resp.status_code != 200:
                     raise VKError("HTTP_ERROR", f"Сервер VK вернул HTTP {resp.status_code}", stage=stage, http_status=resp.status_code)
+                if self._override_cookies is None:
+                    try:
+                        self.auth.update_from_response(resp.cookies)
+                    except Exception:
+                        pass
                 return resp
             except (AuthRequired, VKError):
                 raise

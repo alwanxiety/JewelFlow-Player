@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.4.5 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.4.6 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -45,6 +45,19 @@ FetchContent_Declare(
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(imgui)
+
+# JewelFlow-local patched ImGui OpenGL3 backend (generated from upstream source; _deps stays untouched).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(IMGUI_BACKEND_PATCHED "${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_opengl3_jewelflow.cpp")
+add_custom_command(
+        OUTPUT "${IMGUI_BACKEND_PATCHED}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patch_imgui_backend.py"
+                "${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp" "${IMGUI_BACKEND_PATCHED}"
+        DEPENDS "${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patch_imgui_backend.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/ImGuiGLCounters.hpp"
+        VERBATIM)
+list(APPEND JEWELFLOW_GENERATED_SOURCES "${IMGUI_BACKEND_PATCHED}")
 
 # Rasterize UI fonts with hinting at the actual display size.
 set(FT_DISABLE_ZLIB ON CACHE BOOL "" FORCE)
@@ -99,7 +112,7 @@ add_executable(JewelPlayer WIN32
         ${imgui_SOURCE_DIR}/imgui_tables.cpp
         ${imgui_SOURCE_DIR}/imgui_widgets.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
-        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+        ${JEWELFLOW_GENERATED_SOURCES}
 )
 
 # Копируем ym_bridge.py для гарантированной доступности при запуске из IDE и папки сборки
