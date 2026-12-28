@@ -44,6 +44,7 @@ private:
 
 class PlaylistWriter {
 public:
+    ~PlaylistWriter() { finish(); }
     void save(std::filesystem::path file, std::vector<std::wstring> paths);
     void finish();
 

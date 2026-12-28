@@ -235,6 +235,7 @@ void PlaylistWriter::save(fs::path file, std::vector<std::wstring> paths) {
 }
 
 void PlaylistWriter::finish() {
+    if (!m_worker.joinable()) return;
     m_worker.request_stop();
     m_ready.notify_all();
     m_worker.join();
@@ -247,7 +248,7 @@ void PlaylistWriter::run(std::stop_token stop) {
             std::unique_lock lock(m_mutex);
             // При завершении сначала дописываем уже поставленную в очередь запись,
             // иначе последний save() перед выходом из приложения может потеряться.
-            m_ready.wait(lock, [this, stop] { return m_pending.has_value() || stop.stop_requested(); });
+            m_ready.wait(lock, stop, [this] { return m_pending.has_value(); });
             if (!m_pending.has_value()) return;
             save = std::move(*m_pending);
             m_pending.reset();

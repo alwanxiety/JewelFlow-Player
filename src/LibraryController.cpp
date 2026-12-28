@@ -106,7 +106,7 @@ extern SearchSource g_lastSearchSource;
 extern int g_activePlayingTrack;
 extern bool g_sortShelfByArtist;
 extern PendingPlayback g_pendingPlayback;
-extern CoverFetcher g_coverFetcher;
+extern CoverFetcher& g_coverFetcher;
 
 bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused = false, bool useCrossfade = true, float seekSeconds = 0.0f, bool stopOnFailure = false);
 void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndices);
@@ -368,21 +368,18 @@ bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rou
 // Сама текстура будет загружена лениво, когда трек попадёт в видимую область.
 void applyFetchedCover(const CoverResult& item, double now, double& lastActiveTime) {
     if (item.fileUpdated) g_coverTextures.invalidate(item.cachePath);
-    for (size_t i = 0; i < g_playlist.size(); ++i) {
-        auto& tr = g_playlist[i];
-        if (tr.widePath != item.widePath || (tr.hasRealCover && !item.forceRefresh)) continue;
-
-        const int idx = static_cast<int>(i);
-        tr.hasRealCover = true;
-        tr.coverImagePath = item.cachePath;
-
-
-        if (g_activePlayingTrack == idx) {
-            SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
-        }
-        lastActiveTime = now;
-        break;
+    const auto known = g_trackPaths.find(item.widePath);
+    if (known == g_trackPaths.end() || known->second < 0 ||
+        known->second >= static_cast<int>(g_playlist.size())) return;
+    const int idx = known->second;
+    auto& tr = g_playlist[idx];
+    if (tr.widePath != item.widePath || (tr.hasRealCover && !item.forceRefresh)) return;
+    tr.hasRealCover = true;
+    tr.coverImagePath = item.cachePath;
+    if (g_activePlayingTrack == idx) {
+        SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
     }
+    lastActiveTime = now;
 }
 
 // ------------------ РЕДАКТОР ТРЕКА: ХЕЛПЕРЫ ------------------

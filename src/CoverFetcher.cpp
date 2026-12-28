@@ -257,9 +257,16 @@ CoverFetcher::CoverFetcher() {
     m_workerThread = std::thread(&CoverFetcher::workerLoop, this);
 }
 
-CoverFetcher::~CoverFetcher() {
-    m_running = false;
+void CoverFetcher::requestStop() {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_running = false;
+    }
     m_cv.notify_all();
+}
+
+CoverFetcher::~CoverFetcher() {
+    requestStop();
     if (m_workerThread.joinable()) {
         m_workerThread.join();
     }

@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urljoin, urlsplit
 
-import requests
 
 from .auth import AuthManager
 from .client import UA_DESKTOP, VKClient
@@ -488,6 +487,7 @@ class VKService:
         return ""
 
     def _download_cover_bytes(self, url: str, cancel: Optional[threading.Event] = None) -> bytes:
+        import requests
         if not _is_trusted_host(url, COVER_HOST_ROOTS):
             return b""
         _raise_if_cancelled(cancel)
@@ -752,6 +752,7 @@ class VKService:
 
     def _request_media(self, url: str, headers: dict[str, str], cancel: threading.Event,
                        timeout: tuple[float, float] = (8, 20)) -> requests.Response:
+        import requests
         last_error: Optional[Exception] = None
         for attempt in range(3):
             _raise_if_cancelled(cancel)

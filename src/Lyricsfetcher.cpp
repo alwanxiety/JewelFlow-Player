@@ -16,6 +16,7 @@
 #include <regex>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <iomanip>
 #include <iterator>
 
@@ -96,7 +97,7 @@ struct LyricsHttpClient {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (g_lyricsAbort.load(std::memory_order_relaxed)) return "";
             if (attempt > 0) {
-                Sleep(250);
+                for (int wait = 0; wait < 25 && !g_lyricsAbort.load(std::memory_order_relaxed); ++wait) Sleep(10);
                 if (g_lyricsAbort.load(std::memory_order_relaxed)) return "";
             }
 
@@ -543,6 +544,65 @@ static bool isLyricsMetadataLine(std::string_view line) {
 }
 
 // Парсит LRC-строки вида [mm:ss.xx] для режима караоке или разбивает обычный текст по строкам
+static bool parseStrictUnsigned(const std::string& text, unsigned long long& out) {
+    if (text.empty()) return false;
+    unsigned long long value = 0;
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') return false;
+        const unsigned digit = static_cast<unsigned>(ch - '0');
+        if (value > (1000000000ULL - digit) / 10ULL) return false;
+        value = value * 10ULL + digit;
+    }
+    out = value;
+    return true;
+}
+
+static bool parseStrictSigned(const std::string& text, long long& out) {
+    if (text.empty()) return false;
+    size_t pos = 0;
+    bool negative = false;
+    if (text[pos] == '+' || text[pos] == '-') {
+        negative = text[pos] == '-';
+        ++pos;
+    }
+    if (pos >= text.size()) return false;
+    unsigned long long value = 0;
+    if (!parseStrictUnsigned(text.substr(pos), value) || value > 1000000000ULL) return false;
+    out = negative ? -static_cast<long long>(value) : static_cast<long long>(value);
+    return true;
+}
+
+static bool parseLrcTimestamp(const std::string& tag, float& outSeconds) {
+    const size_t colon = tag.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= tag.size()) return false;
+    unsigned long long minutes = 0;
+    if (!parseStrictUnsigned(tag.substr(0, colon), minutes)) return false;
+    const std::string secPart = tag.substr(colon + 1);
+    size_t digitEnd = 0;
+    while (digitEnd < secPart.size() && secPart[digitEnd] >= '0' && secPart[digitEnd] <= '9') ++digitEnd;
+    if (digitEnd == 0) return false;
+    unsigned long long wholeSeconds = 0;
+    if (!parseStrictUnsigned(secPart.substr(0, digitEnd), wholeSeconds)) return false;
+    double fraction = 0.0;
+    if (digitEnd < secPart.size()) {
+        const char sep = secPart[digitEnd];
+        if (sep != '.' && sep != ',' && sep != ':') return false;
+        if (digitEnd + 1 >= secPart.size()) return false;
+        double scale = 0.1;
+        for (size_t i = digitEnd + 1; i < secPart.size(); ++i) {
+            const char ch = secPart[i];
+            if (ch < '0' || ch > '9') return false;
+            fraction += static_cast<double>(ch - '0') * scale;
+            scale *= 0.1;
+        }
+    }
+    const double total = static_cast<double>(minutes) * 60.0 +
+                         static_cast<double>(wholeSeconds) + fraction;
+    if (!std::isfinite(total) || total < 0.0 || total > 1.0e9) return false;
+    outSeconds = static_cast<float>(total);
+    return true;
+}
+
 LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std::string& sourceName) {
     LyricsResult res;
     res.sourceBadge = sourceName;
@@ -563,46 +623,31 @@ LyricsResult LyricsFetcher::parseRawLyrics(const std::string& rawText, const std
         while (pos < line.size() && line[pos] == '[') {
             const size_t close = line.find(']', pos + 1);
             if (close == std::string::npos) break;
+            const std::string fullTag = line.substr(pos, close - pos + 1);
             const std::string tag = trimCopy(line.substr(pos + 1, close - pos - 1));
             std::string lower = tag;
             for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (lower.rfind("offset:", 0) == 0) {
-                try {
-                    offsetMs = std::stoll(trimCopy(tag.substr(7)));
-                } catch (...) {}
+                long long parsedOffset = 0;
+                if (parseStrictSigned(trimCopy(tag.substr(7)), parsedOffset)) {
+                    offsetMs = parsedOffset;
+                }
                 metadataLine = true;
-            } else {
-                const size_t colon = tag.find(':');
-                bool isTimestamp = false;
-                if (colon != std::string::npos && colon > 0) {
-                    isTimestamp = true;
-                    for (size_t k = 0; k < colon; ++k) {
-                        if (tag[k] < '0' || tag[k] > '9') { isTimestamp = false; break; }
-                    }
-                    if (isTimestamp && colon + 1 >= tag.size()) isTimestamp = false;
-                    if (isTimestamp) {
-                        for (size_t k = colon + 1; k < tag.size(); ++k) {
-                            const char c = tag[k];
-                            if ((c < '0' || c > '9') && c != '.' && c != ':' && c != ',') {
-                                isTimestamp = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (isTimestamp) {
-                    try {
-                        const int mins = std::stoi(tag.substr(0, colon));
-                        std::string secStr = tag.substr(colon + 1);
-                        for (char& c : secStr) if (c == ':' || c == ',') c = '.';
-                        const float secs = std::stof(secStr);
-                        timestamps.push_back(static_cast<float>(mins * 60) + secs);
-                    } catch (...) {}
-                } else if (isLyricsMetadataLine(tag)) {
-                    metadataLine = true;
-                }
+                pos = close + 1;
+                continue;
             }
-            pos = close + 1;
+            float timestamp = 0.0f;
+            if (parseLrcTimestamp(tag, timestamp)) {
+                timestamps.push_back(timestamp);
+                pos = close + 1;
+                continue;
+            }
+            if (isLyricsMetadataLine(fullTag)) {
+                metadataLine = true;
+                pos = close + 1;
+                continue;
+            }
+            break;
         }
 
         std::string text = trimCopy(line.substr(pos));
@@ -945,7 +990,7 @@ static std::vector<LyricAnnotation> fetchGeniusAnnotations(const std::string& so
             auto batch = LyricsFetcher::parseGeniusReferentsJson(json, &referentCount);
             result.insert(result.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
             if (g_lyricsAbort.load(std::memory_order_relaxed) || referentCount < 50 || page == 3) break;
-            Sleep(80);
+            for (int wait = 0; wait < 8 && !g_lyricsAbort.load(std::memory_order_relaxed); ++wait) Sleep(10);
         }
     } catch (...) {
         return result;
@@ -1152,6 +1197,10 @@ void LyricsFetcher::setManualLyrics(const std::wstring& widePath, const LyricsRe
     copy.durationSearched = true;
 
     {
+        std::lock_guard diskLock(m_diskMutex);
+        saveToDiskCache(widePath, copy);
+    }
+    {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (auto previous = m_cache.find(m_lastQueuedPath); previous != m_cache.end() &&
             previous->second.result->status == LyricsStatus::Loading) {
@@ -1163,10 +1212,6 @@ void LyricsFetcher::setManualLyrics(const std::wstring& widePath, const LyricsRe
         m_requestId.fetch_add(1);
     }
     m_cv.notify_all();
-    {
-        std::lock_guard diskLock(m_diskMutex);
-        saveToDiskCache(widePath, copy);
-    }
 }
 
 std::string LyricsFetcher::computePathHash(const std::wstring& path) {
@@ -1261,7 +1306,11 @@ bool LyricsFetcher::saveToDiskCache(const std::wstring& widePath, const LyricsRe
         std::error_code ec;
         fs::create_directories(cacheDir, ec);
         fs::path cachePath = cacheDir / (computePathHash(widePath) + ".lrc");
-        std::ofstream out(cachePath, std::ios::binary | std::ios::trunc);
+        fs::path tempPath = cachePath;
+        tempPath += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                    std::to_wstring(GetCurrentThreadId()) + L"." +
+                    std::to_wstring(GetTickCount64()) + L".tmp";
+        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;
         out << "[by:JewelFlow]\n";
         out << "[source:" << result.sourceBadge << "]\n";
@@ -1278,8 +1327,13 @@ bool LyricsFetcher::saveToDiskCache(const std::wstring& widePath, const LyricsRe
             out << result.plainText;
         }
         out.flush();
-        if (!out.good()) return false;
+        const bool ok = out.good();
         out.close();
+        if (!ok || !MoveFileExW(tempPath.c_str(), cachePath.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            fs::remove(tempPath, ec);
+            return false;
+        }
         saveAnnotationsSidecar(cachePath, result);
         return true;
     } catch (...) {
@@ -1345,7 +1399,7 @@ void LyricsFetcher::setDownloadedLyricsProvider(std::function<std::string(const 
     m_downloadedLyricsProvider = std::move(provider);
 }
 
-void LyricsFetcher::shutdown() {
+void LyricsFetcher::requestStop() {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_stopping) return;
@@ -1355,6 +1409,10 @@ void LyricsFetcher::shutdown() {
     g_lyricsAbort.store(true, std::memory_order_relaxed);
     m_requestId.fetch_add(1);
     m_cv.notify_all();
+}
+
+void LyricsFetcher::shutdown() {
+    requestStop();
     if (m_worker.joinable()) {
         m_worker.join();
     }
@@ -1408,11 +1466,29 @@ void LyricsFetcher::requestLyrics(const std::wstring& widePath,
                                   const std::string& title,
                                   const std::string& artist,
                                   int durationSec,
-                                  bool hasEmbeddedLyrics) {
+                                  bool hasEmbeddedLyrics,
+                                  bool forceRefresh) {
     if (widePath.empty()) return;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (forceRefresh) {
+            bool preserveOld = false;
+            if (auto it = m_cache.find(widePath); it != m_cache.end() && it->second.result) {
+                const auto st = it->second.result->status;
+                preserveOld = st == LyricsStatus::FoundSynced || st == LyricsStatus::FoundPlain;
+                it->second.lastUse = ++m_cacheUse;
+            }
+            if (auto previous = m_cache.find(m_lastQueuedPath); m_lastQueuedPath != widePath &&
+                previous != m_cache.end() && previous->second.result->status == LyricsStatus::Loading) {
+                m_cache.erase(previous);
+            }
+            const uint64_t newId = m_requestId.fetch_add(1) + 1;
+            m_queue.clear();
+            m_queue.push_back(Request{newId, widePath, title, artist, hasEmbeddedLyrics,
+                                      durationSec, false, preserveOld});
+            m_lastQueuedPath = widePath;
+        } else {
         auto it = m_cache.find(widePath);
 
         const bool readDiskCache = it == m_cache.end();
@@ -1442,6 +1518,7 @@ void LyricsFetcher::requestLyrics(const std::wstring& widePath,
         m_queue.clear(); // актуален только последний запрос
         m_queue.push_back(Request{newId, widePath, title, artist, hasEmbeddedLyrics, durationSec, readDiskCache});
         m_lastQueuedPath = widePath;
+        }
     }
     m_cv.notify_one();
 }
@@ -1452,23 +1529,7 @@ void LyricsFetcher::forceRefresh(const std::wstring& widePath,
                                  int durationSec,
                                  bool hasEmbeddedLyrics) {
     if (widePath.empty()) return;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_cache.erase(widePath);
-        if (m_lastQueuedPath == widePath) {
-            m_lastQueuedPath.clear();
-            m_queue.clear();
-            m_requestId.fetch_add(1);
-        }
-    }
-    try {
-        std::lock_guard diskLock(m_diskMutex);
-        fs::path cachePath = getLyricsCacheDir() / (computePathHash(widePath) + ".lrc");
-        std::error_code ec;
-        fs::remove(cachePath, ec);
-    } catch (...) {}
-
-    requestLyrics(widePath, title, artist, durationSec, hasEmbeddedLyrics);
+    requestLyrics(widePath, title, artist, durationSec, hasEmbeddedLyrics, true);
 }
 
 void LyricsFetcher::workerFunc(const Request& req) {
@@ -1503,6 +1564,17 @@ void LyricsFetcher::workerFunc(const Request& req) {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_requestId.load() != reqId) return;
+            if (req.preserveOldOnFailure &&
+                snapshot->status != LyricsStatus::FoundSynced &&
+                snapshot->status != LyricsStatus::FoundPlain) {
+                auto old = m_cache.find(widePath);
+                if (old != m_cache.end() && old->second.result &&
+                    (old->second.result->status == LyricsStatus::FoundSynced ||
+                     old->second.result->status == LyricsStatus::FoundPlain ||
+                     old->second.result->manual)) {
+                    return;
+                }
+            }
             // Если у нас уже был найден обычный текст, а новый поиск вернул NotFound (караоке не найдено),
             // сохраняем отображение обычного текста, не сбрасывая его в "ТЕКСТ НЕ НАЙДЕН"
             auto it = m_cache.find(widePath);

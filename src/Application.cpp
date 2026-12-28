@@ -144,7 +144,16 @@ static float g_edgeScrollJumpDuration = 0.5f;
 static float g_edgeScrollJumpDir = 1.0f;
 static float g_edgeScrollJumpOvershoot = 0.16f;
 static float g_edgeScrollJumpTravelEnd = 0.72f;
+static bool g_focusScrollActive = false;
+static float g_focusScrollFrom = 0.0f;
+static float g_focusScrollTo = 0.0f;
+static float g_focusScrollElapsed = 0.0f;
+static float g_focusScrollDuration = 0.4f;
 static bool g_edgeArrowHovered = false;
+
+static void cancelFocusScroll() {
+    g_focusScrollActive = false;
+}
 static bool g_edgeArrowClicked = false;
 static bool g_sliderHovered = false;
 static bool g_sliderDragging = false;
@@ -335,8 +344,8 @@ ImFont* g_fontLyricsActiveMed = nullptr;
 ImFont* g_fontLyricsActiveMedBold = nullptr;
 ImFont* g_fontLyricsActiveLarge = nullptr;
 ImFont* g_fontLyricsActiveLargeBold = nullptr;
-LyricsFetcher g_lyricsFetcher;
-CoverFetcher g_coverFetcher;
+LyricsFetcher& g_lyricsFetcher = *new LyricsFetcher();
+CoverFetcher& g_coverFetcher = *new CoverFetcher();
 
 RouletteState g_roulette;
 
@@ -621,6 +630,7 @@ static void scrollCallback(GLFWwindow*, double xoffset, double yoffset) {
         float delta = (std::abs(xoffset) > std::abs(yoffset)) ? -static_cast<float>(xoffset) : static_cast<float>(yoffset);
         // Плавный и информативный скролл: 1 щелчок колеса = 2 трека (0.42f)
         g_edgeScrollJumpActive = false;
+        cancelFocusScroll();
         g_targetScroll -= delta * (kSpacing * 2.0f);
         if (!g_visibleIndices.empty()) {
             float maxScroll = (std::max)(0.0f, (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
@@ -663,9 +673,23 @@ std::string truncateUtf8(const std::string& str, size_t maxCodepoints) {
 void focusTrackOnShelf(int trackIdx, const std::vector<int>& visibleIndices) {
     for (size_t slot = 0; slot < visibleIndices.size(); ++slot) {
         if (visibleIndices[slot] == trackIdx) {
-            float desired = static_cast<float>(slot) * kSpacing - 0.55f;
-            float maxScroll = (std::max)(0.0f, (static_cast<float>(visibleIndices.size()) - 1.0f) * kSpacing);
-            g_targetScroll = std::clamp(desired, -0.35f, maxScroll + 0.35f);
+            const float desired = static_cast<float>(slot) * kSpacing - 0.55f;
+            const float maxScroll = (std::max)(0.0f, (static_cast<float>(visibleIndices.size()) - 1.0f) * kSpacing);
+            const float target = std::clamp(desired, 0.0f, maxScroll);
+            if (g_focusScrollActive && std::abs(g_focusScrollTo - target) < 0.0005f) break;
+            const float distance = std::abs(target - g_shelfScroll);
+            if (distance < 0.0005f && std::abs(target - g_targetScroll) < 0.0005f) {
+                g_focusScrollActive = false;
+                g_targetScroll = target;
+                break;
+            }
+            g_edgeScrollJumpActive = false;
+            g_focusScrollActive = true;
+            g_focusScrollFrom = g_shelfScroll;
+            g_focusScrollTo = target;
+            g_focusScrollElapsed = 0.0f;
+            g_focusScrollDuration = std::clamp(0.28f + distance * 0.032f, 0.30f, 0.48f);
+            g_targetScroll = target;
             break;
         }
     }
@@ -797,6 +821,92 @@ static void setStoreString(IPropertyStore* store, REFPROPERTYKEY key, const std:
     CoTaskMemFree(pv.pwszVal);
 }
 
+static bool shortcutMatches(const fs::path& linkPath, const std::wstring& exePath, const std::wstring& workDir,
+                            const std::wstring& iconPath) {
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                reinterpret_cast<void**>(&link)))) return false;
+    bool matches = false;
+    IPersistFile* persist = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&persist)))) {
+        if (SUCCEEDED(persist->Load(linkPath.c_str(), STGM_READ))) {
+            wchar_t pathBuf[32768] = {};
+            wchar_t dirBuf[32768] = {};
+            wchar_t descBuf[512] = {};
+            wchar_t iconBuf[32768] = {};
+            int iconIndex = -1;
+            bool ok = SUCCEEDED(link->GetPath(pathBuf, _countof(pathBuf), nullptr, 0)) &&
+                      lstrcmpiW(pathBuf, exePath.c_str()) == 0;
+            if (ok) ok = SUCCEEDED(link->GetWorkingDirectory(dirBuf, _countof(dirBuf))) &&
+                         lstrcmpiW(dirBuf, workDir.c_str()) == 0;
+            if (ok) ok = SUCCEEDED(link->GetDescription(descBuf, _countof(descBuf))) &&
+                         lstrcmpW(descBuf, L"JewelFlow Player") == 0;
+            if (ok) ok = SUCCEEDED(link->GetIconLocation(iconBuf, _countof(iconBuf), &iconIndex)) &&
+                         lstrcmpiW(iconBuf, iconPath.c_str()) == 0 && iconIndex == 0;
+            matches = ok;
+        }
+        persist->Release();
+    }
+    link->Release();
+    return matches;
+}
+
+
+static std::string shortcutStateText(const std::filesystem::path& linkPath,
+                                     const std::wstring& exePath, const std::wstring& workDir,
+                                     const std::wstring& iconPath, int64_t linkMtime) {
+    return "version=1\nlink=" + MetadataParser::wideToUtf8(linkPath.wstring()) +
+           "\ntarget=" + MetadataParser::wideToUtf8(exePath) +
+           "\nworkdir=" + MetadataParser::wideToUtf8(workDir) +
+           "\nicon=" + MetadataParser::wideToUtf8(iconPath) +
+           "\nmtime=" + std::to_string(linkMtime) + "\n";
+}
+
+static bool shortcutStateMatches(const std::filesystem::path& linkPath,
+                                 const std::filesystem::path& markerPath,
+                                 const std::wstring& exePath, const std::wstring& workDir,
+                                 const std::wstring& iconPath) {
+    std::error_code ec;
+    if (!std::filesystem::exists(linkPath, ec)) return false;
+    const auto mtime = std::filesystem::last_write_time(linkPath, ec).time_since_epoch().count();
+    if (ec) return false;
+    std::ifstream in(markerPath, std::ios::binary);
+    if (!in) return false;
+    std::string actual;
+    in.seekg(0, std::ios::end);
+    const auto size = in.tellg();
+    if (size < 0) return false;
+    actual.resize(static_cast<size_t>(size));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(actual.data(), static_cast<std::streamsize>(actual.size()))) return false;
+    return actual == shortcutStateText(linkPath, exePath, workDir, iconPath,
+                                       static_cast<int64_t>(mtime));
+}
+
+static void writeShortcutState(const std::filesystem::path& linkPath,
+                               const std::filesystem::path& markerPath,
+                               const std::wstring& exePath, const std::wstring& workDir,
+                               const std::wstring& iconPath) {
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(linkPath, ec).time_since_epoch().count();
+    if (ec) return;
+    const std::string text = shortcutStateText(linkPath, exePath, workDir, iconPath,
+                                               static_cast<int64_t>(mtime));
+    std::filesystem::create_directories(markerPath.parent_path(), ec);
+    const std::filesystem::path temp = markerPath.wstring() + L".tmp_" +
+                                       std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.flush();
+        if (!out.good()) { out.close(); std::filesystem::remove(temp, ec); return; }
+    }
+    if (!MoveFileExW(temp.c_str(), markerPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(temp, ec);
+    }
+}
+
 static void ensureJewelFlowStartMenuShortcut() {
     wchar_t appData[MAX_PATH] = {};
     const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
@@ -810,6 +920,14 @@ static void ensureJewelFlowStartMenuShortcut() {
                               L"JewelFlow Player.lnk";
     std::error_code ec;
     fs::create_directories(linkPath.parent_path(), ec);
+    const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"shortcut-state.txt";
+    if (fs::exists(linkPath, ec)) {
+        if (shortcutStateMatches(linkPath, statePath, exePath, workDir, iconPath)) return;
+        if (shortcutMatches(linkPath, exePath, workDir, iconPath)) {
+            writeShortcutState(linkPath, statePath, exePath, workDir, iconPath);
+            return;
+        }
+    }
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
                                 reinterpret_cast<void**>(&link)))) {
@@ -829,11 +947,13 @@ static void ensureJewelFlowStartMenuShortcut() {
         store->Release();
     }
     IPersistFile* persist = nullptr;
+    bool saved = false;
     if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&persist)))) {
-        persist->Save(linkPath.c_str(), TRUE);
+        saved = SUCCEEDED(persist->Save(linkPath.c_str(), TRUE));
         persist->Release();
     }
     link->Release();
+    if (saved) writeShortcutState(linkPath, statePath, exePath, workDir, iconPath);
 }
 
 static void applyJewelFlowWindowIdentity(HWND hwnd) {
@@ -851,19 +971,35 @@ static void applyJewelFlowWindowIdentity(HWND hwnd) {
     store->Release();
 }
 
+static bool registryStringEquals(HKEY key, const wchar_t* name, const std::wstring& expected) {
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS) return false;
+    if (type != REG_SZ || bytes != (expected.size() + 1) * sizeof(wchar_t)) return false;
+    std::wstring value(expected.size() + 1, L'\0');
+    DWORD size = bytes;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(value.data()), &size) != ERROR_SUCCESS) return false;
+    return size == bytes && value.back() == L'\0' && std::wstring(value.c_str()) == expected;
+}
+
 static void registerJewelFlowAppIdentity() {
     HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\AppUserModelId\\JewelFlow.Player",
-                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
-        return;
+    const wchar_t* subkey = L"Software\\Classes\\AppUserModelId\\JewelFlow.Player";
+    LONG opened = RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (opened != ERROR_SUCCESS) {
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                            nullptr, &key, nullptr) != ERROR_SUCCESS) return;
     }
     const auto setString = [&](const wchar_t* name, const std::wstring& value) {
         RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
                        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
     };
-    setString(L"DisplayName", L"JewelFlow Player");
+    const std::wstring displayName = L"JewelFlow Player";
+    if (!registryStringEquals(key, L"DisplayName", displayName)) {
+        setString(L"DisplayName", displayName);
+    }
     const std::wstring iconPath = (getExeDir() / L"jewelflow.ico").wstring();
-    if (std::filesystem::exists(iconPath)) {
+    if (std::filesystem::exists(iconPath) && !registryStringEquals(key, L"IconUri", iconPath)) {
         setString(L"IconUri", iconPath);
     }
     RegCloseKey(key);
@@ -904,7 +1040,7 @@ int runApplication() {
             std::ofstream rf(reportPath, std::ios::binary | std::ios::trunc);
             rf << text.str();
         }
-        g_lyricsFetcher.shutdown();
+        g_lyricsFetcher.requestStop(); g_coverFetcher.requestStop();
         SmtcManager::instance().shutdown();
         YandexMusicManager::instance().shutdown();
         timeEndPeriod(1);
@@ -936,6 +1072,7 @@ int runApplication() {
         SetCurrentProcessExplicitAppUserModelID(L"JewelFlow.Player");
         registerJewelFlowAppIdentity();
         ensureJewelFlowStartMenuShortcut();
+    } else {
     }
 
     // Включаем Per-Monitor V2 DPI awareness ДО инициализации GLFW и создания окна:
@@ -949,6 +1086,11 @@ int runApplication() {
             setDpiAwarenessContext((HANDLE)-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
         }
     }
+
+    AudioEngine audio;
+    audio.init();
+    loadSettingsFromDisk(audio);
+    queuePlaylistFromDisk();
 
     if (!glfwInit()) {
         timeEndPeriod(1);
@@ -972,10 +1114,6 @@ int runApplication() {
     if (!isolatedMode) applyJewelFlowWindowIdentity(hwnd);
     applyWindows11FrameStyle(hwnd);
     if (!isolatedMode) SmtcManager::instance().init(hwnd);
-    YandexMusicManager::instance().init(getExeDir());
-    g_lyricsFetcher.setDownloadedLyricsProvider([](const std::wstring& path) {
-        return YandexMusicManager::instance().fetchDownloadedLyrics(path);
-    });
 
     if (GLFWmonitor* primary = glfwGetPrimaryMonitor()) {
         if (const GLFWvidmode* mode = glfwGetVideoMode(primary)) {
@@ -998,8 +1136,11 @@ int runApplication() {
     glClearColor(0.04f, 0.045f, 0.06f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glfwSwapBuffers(window);
-    glfwShowWindow(window);
-    if (!startupNotice.empty()) showNotice(startupNotice);
+
+    YandexMusicManager::instance().init(getExeDir());
+    g_lyricsFetcher.setDownloadedLyricsProvider([](const std::wstring& path) {
+        return YandexMusicManager::instance().fetchDownloadedLyrics(path);
+    });
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1045,13 +1186,19 @@ int runApplication() {
         const char* symbolFontPath = "C:\\Windows\\Fonts\\seguisym.ttf";
         const bool hasSymbolFont = fs::exists(symbolFontPath);
         static const ImWchar musicRanges[] = {0x2660, 0x266F, 0};
+        std::unordered_map<std::string, ImFont*> fontCache;
         const auto addFont = [&](const char* path, float size, const ImWchar* ranges) -> ImFont* {
+            const std::string cacheKey = std::string(path ? path : "") + "#" + std::to_string(size) +
+                "#" + std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ranges)));
+            const auto cached = fontCache.find(cacheKey);
+            if (cached != fontCache.end()) return cached->second;
             ImFont* font = io.Fonts->AddFontFromFileTTF(path, size, &uiFontConfig, ranges);
             if (font && hasSymbolFont) {
                 ImFontConfig mergeConfig = uiFontConfig;
                 mergeConfig.MergeMode = true;
                 io.Fonts->AddFontFromFileTTF(symbolFontPath, size, &mergeConfig, musicRanges);
             }
+            fontCache.emplace(cacheKey, font);
             return font;
         };
 
@@ -1140,15 +1287,10 @@ int runApplication() {
     io.GetClipboardTextFn = AppGetClipboardText;
     io.SetClipboardTextFn = AppSetClipboardText;
 
-    AudioEngine audio;
-    audio.init();
-
     Renderer renderer;
     renderer.init();
     g_coverTextures.init();
 
-    loadSettingsFromDisk(audio);
-    queuePlaylistFromDisk();
     renderer.setAAMode(g_savedAAMode);
     renderer.setReflectionsEnabled(g_savedReflections);
     renderer.setParallaxEnabled(g_savedParallax);
@@ -1189,6 +1331,7 @@ int runApplication() {
     AAMode profilerLastAA = AAMode::MSAA;
     FileDialog fileDialog = FileDialog::None;
     bool startupScrollPending = true;
+    bool windowShown = false;
 
     glm::vec3 currentThemeAccent(0.52f, 0.53f, 0.55f);
 
@@ -1296,8 +1439,8 @@ int runApplication() {
         }
         double frameStart = glfwGetTime();
 
-        bool isMinimized = IsIconic(hwnd) || (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0);
-        if (isMinimized) {
+        bool isMinimized = windowShown && (IsIconic(hwnd) || (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0));
+        if (!windowShown || isMinimized) {
             g_windowOccluded = false;
             g_lastOcclusionCheckTime = 0.0;
         } else {
@@ -1309,7 +1452,7 @@ int runApplication() {
                 g_lastOcclusionCheckTime = nowCheck;
             }
         }
-        if (isMinimized || g_windowOccluded) {
+        if (windowShown && (isMinimized || g_windowOccluded)) {
             lastPresentedFrameStart = 0.0;
             // Окно свёрнуто: ожидаем события SMTC / клики по кнопкам панели задач или таймаут 80 мс.
             // При клике в шторке Windows вызов PostMessage(hwnd, WM_NULL) мгновенно будит поток (0 мс задержки).
@@ -1462,8 +1605,11 @@ int runApplication() {
                 g_targetScroll = startupMaxScroll;
                 g_shelfScroll = startupMaxScroll;
                 g_edgeScrollJumpActive = false;
+                cancelFocusScroll();
             }
-            if (g_pendingLoadQueue.empty()) startupScrollPending = false;
+            if (g_pendingLoadQueue.empty()) {
+                startupScrollPending = false;
+                            }
         }
 
         // Плавная анимация 3D-разворота бокса (Lyrics / Караоке на задней стороне)
@@ -1571,6 +1717,7 @@ int runApplication() {
             const float target = goStart ? 0.0f : maxScroll;
             const float direction = goStart ? -1.0f : 1.0f;
             const float distance = std::abs(target - g_shelfScroll);
+            cancelFocusScroll();
             g_edgeScrollJumpActive = true;
             g_edgeScrollJumpFrom = g_shelfScroll;
             g_edgeScrollJumpTo = target;
@@ -1598,7 +1745,7 @@ int runApplication() {
                 st.clickBounce = std::max(0.0f, st.clickBounce - dt * 4.8f);
                 lastActiveTime = now;
             }
-            if (st.visibility > 0.001f || st.hover > 0.001f || st.press > 0.001f || st.clickBounce > 0.0f) {
+            if (st.hover > 0.001f || st.press > 0.001f || st.clickBounce > 0.0f) {
                 lastActiveTime = now;
             }
         };
@@ -1651,6 +1798,7 @@ int runApplication() {
                 const float progress = (thumbX - sliderLeft) / sliderTravel;
                 g_targetScroll = progress * sliderMaxScroll;
                 g_edgeScrollJumpActive = false;
+                cancelFocusScroll();
                 lastActiveTime = now;
             }
         }
@@ -1683,6 +1831,7 @@ int runApplication() {
             !g_sliderHovered && !g_sliderDragging && !g_visibleIndices.empty() && !g_roulette.active && g_inspectProgress < 0.1f) {
             if (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
                 g_edgeScrollJumpActive = false;
+                cancelFocusScroll();
                 g_targetScroll -= io.MouseDelta.x * 0.0045f;
                 lastActiveTime = now;
             } else if (pointerHovered && mouseY > 85 && mouseY < h - 115) {
@@ -1690,11 +1839,13 @@ int runApplication() {
                 if (mouseX < edgeZone && mouseX >= 0) {
                     float factor = (edgeZone - static_cast<float>(mouseX)) / edgeZone;
                     g_edgeScrollJumpActive = false;
+                    cancelFocusScroll();
                     g_targetScroll -= factor * 1.35f * dt;
                     lastActiveTime = now;
                 } else if (mouseX > w - edgeZone && mouseX <= w) {
                     float factor = (static_cast<float>(mouseX) - (w - edgeZone)) / edgeZone;
                     g_edgeScrollJumpActive = false;
+                    cancelFocusScroll();
                     g_targetScroll += factor * 1.35f * dt;
                     lastActiveTime = now;
                 }
@@ -1705,11 +1856,26 @@ int runApplication() {
         bool isScrolling = false;
         if (removalPhase != RemovalPhase::Idle) {
             g_edgeScrollJumpActive = false;
+            cancelFocusScroll();
             g_targetScroll = g_shelfScroll;
         } else if (!g_visibleIndices.empty()) {
             float maxScroll = (std::max)(0.0f, (static_cast<float>(g_visibleIndices.size()) - 1.0f) * kSpacing);
             const float overscroll = kSpacing * 1.5f;
-            if (g_edgeScrollJumpActive) {
+            if (g_focusScrollActive) {
+                g_focusScrollElapsed += dt;
+                const float p = std::clamp(g_focusScrollElapsed /
+                    std::max(g_focusScrollDuration, 0.01f), 0.0f, 1.0f);
+                const float eased = Animation::smoothStep(p);
+                g_shelfScroll = g_focusScrollFrom + (g_focusScrollTo - g_focusScrollFrom) * eased;
+                g_targetScroll = g_focusScrollTo;
+                isScrolling = p < 1.0f;
+                lastActiveTime = now;
+                if (p >= 1.0f) {
+                    g_focusScrollActive = false;
+                    g_shelfScroll = g_focusScrollTo;
+                    g_targetScroll = g_focusScrollTo;
+                }
+            } else if (g_edgeScrollJumpActive) {
                 g_edgeScrollJumpTo = std::clamp(g_edgeScrollJumpTo, 0.0f, maxScroll);
                 g_edgeScrollJumpElapsed += dt;
                 const float p = std::clamp(g_edgeScrollJumpElapsed /
@@ -1759,6 +1925,7 @@ int runApplication() {
             }
         } else {
             g_edgeScrollJumpActive = false;
+            cancelFocusScroll();
             g_targetScroll = 0.0f;
             g_shelfScroll = 0.0f;
         }
@@ -2028,6 +2195,7 @@ int runApplication() {
         float targetHud = (!g_playlist.empty()) ? 1.0f : 0.0f;
         if (hudAlpha != targetHud) {
             hudAlpha = Animation::follow(hudAlpha, targetHud, Animation::followWeight(14.0f, dt));
+            lastActiveTime = now;
         }
 
         // ------------------ АДАПТИВНАЯ ЧАСТОТА КАДРОВ ------------------
@@ -2470,8 +2638,11 @@ int runApplication() {
             const ImVec2 menuSize = ImGui::GetWindowSize();
             const ImVec2 menuMax(menuMin.x + menuSize.x, menuMin.y + menuSize.y);
             ImDrawList* menuDraw = ImGui::GetWindowDrawList();
+            menuDraw->PushClipRect(ImVec2(menuMin.x - 1.0f, menuMin.y - 1.0f),
+                                   ImVec2(menuMax.x + 1.0f, menuMax.y + 1.0f), false);
             DrawFrostedBackdrop(*menuDraw, menuMin, menuMax, 16.0f, 0, themeEase, menuAccent, w, h);
             menuDraw->AddRect(menuMin, menuMax, ImGui::GetColorU32(CalmGlassBorder(themeEase)), 16.0f, 0, 1.0f);
+            menuDraw->PopClipRect();
             if (g_contextMenuTrack >= 0 && g_contextMenuTrack < static_cast<int>(g_playlist.size())) {
                 const auto& ct = g_playlist[g_contextMenuTrack];
                 ImGui::Indent(8.0f);
@@ -2780,7 +2951,7 @@ int runApplication() {
                 }
                 ImGui::EndDisabled();
                 ImGui::SameLine(right - 94.0f);
-                ImGui::BeginDisabled(!hasText);
+                ImGui::BeginDisabled(busy || !hasText);
                 if (ImGui::Button("Очистить", ImVec2(94, buttonHeight))) {
                     g_editorLyrics[0] = '\0';
                     g_editorFetchedDisplay.clear();
@@ -2819,8 +2990,8 @@ int runApplication() {
         } else if (caseBobbing || g_lyricsInspectMode || g_showSettingsWindow || g_showTrackEditor ||
                    io.WantTextInput || now < g_noticeUntil) {
             frameRate = FrameRate::Panel;
-        } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || visibleTexturesPending ||
-                   yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
+        } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || !g_pendingLoadQueue.empty() ||
+                   visibleTexturesPending || yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
             frameRate = FrameRate::Standard;
         }
         if (renderProfiler) g_renderProfiler.setFrameContext(now, static_cast<int>(frameRate));
@@ -2951,6 +3122,7 @@ int runApplication() {
             const size_t lyricsBackdropBytes = lyricsBackdropTextureBytes();
             const size_t graphicsBytes = renderer.framebufferBytes() + g_screenBlur.bytes() +
                                          g_coverTextures.textureBytesInUse() +
+                                         g_yandexThumbnails.textureBytesInUse() +
                                          static_cast<size_t>(kCoverPlaceholders) * placeholderBytes +
                                          g_texOrder.size() * badgeBytes +
                                          fontBytes + lyricsBackdropBytes;
@@ -2975,6 +3147,8 @@ int runApplication() {
             }
             if (frameRate != previousFrameRate || lastPresentedFrameStart == 0.0) {
                 g_frameIntervals.reset();
+                g_cpuTimings.reset();
+                g_gpuTimings.reset();
             } else {
                 g_frameIntervals.add(static_cast<float>(frameStart - lastPresentedFrameStart) * 1000.0f);
             }
@@ -2984,6 +3158,13 @@ int runApplication() {
             ++g_telemetryFrameCounter;
         }
         wasMeasuring = g_showDebugOverlay;
+        if (!windowShown) {
+            windowShown = true;
+            g_windowOccluded = false;
+            g_lastOcclusionCheckTime = 0.0;
+            glfwShowWindow(window);
+            if (!startupNotice.empty()) showNotice(startupNotice);
+        }
         glfwSwapBuffers(window);
 
         // Периодический расчет метрик для дебаг-монитора (каждые ~0.45 сек, точно как частота обновления Диспетчера задач)
@@ -3082,7 +3263,7 @@ int runApplication() {
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
     SmtcManager::instance().shutdown();
-    g_lyricsFetcher.shutdown();
+    g_lyricsFetcher.requestStop(); g_coverFetcher.requestStop();
     YandexMusicManager::instance().shutdown();
 
     // Освобождаем GL-ресурсы рендера, пока контекст OpenGL ещё жив.

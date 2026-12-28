@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cfloat>
 #include <functional>
+#include <atomic>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -77,7 +78,7 @@ extern int g_activePlayingTrack;
 extern int g_selectedTrack;
 extern PendingPlayback g_pendingPlayback;
 extern bool g_searchDirty;
-extern LyricsFetcher g_lyricsFetcher;
+extern LyricsFetcher& g_lyricsFetcher;
 extern CoverTextureCache g_coverTextures;
 bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused = false, bool useCrossfade = true, float seekSeconds = 0.0f, bool stopOnFailure = false);
 void stopPlayback(AudioEngine& audio, bool keepDuration = false);
@@ -123,13 +124,18 @@ float g_editorResumePos = 0.0f;
 bool g_editorResumePaused = false;
 std::wstring g_editorWritePath;
 std::function<void()> g_editorWriteJob;
+static std::atomic<uint64_t> g_editorOpenGeneration{0};
+static std::atomic<uint64_t> g_editorFetchGeneration{0};
+static LyricsResult g_editorInitialLyricsResult;
+static std::string g_editorInitialLyricsText;
+static LyricsResult g_editorLyricsApplyResult;
+static std::wstring g_editorResumePath;
 
 
 void setEditorStatusLocked(const std::string& text, bool ok) {
     std::lock_guard<std::mutex> lock(g_editorMutex);
     g_editorStatus = text;
     g_editorStatusOk = ok;
-    g_editorBusy = false;
 }
 
 void clearEditorCoverPreview() {
@@ -185,7 +191,15 @@ std::optional<std::tuple<std::wstring, std::string, std::string>> g_editorMetada
 
 void openTrackEditor(int idx) {
     if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return;
-    g_trackEditorIndex = idx;
+    {
+        std::lock_guard<std::mutex> lock(g_editorMutex);
+        g_trackEditorIndex = idx;
+        ++g_editorOpenGeneration;
+        ++g_editorFetchGeneration;
+        g_editorInitialLyricsResult = LyricsResult{};
+        g_editorInitialLyricsText.clear();
+        g_editorLyricsApplyResult = LyricsResult{};
+    }
     g_editorUrl[0] = '\0';
 
     const auto& tr = g_playlist[idx];
@@ -197,6 +211,8 @@ void openTrackEditor(int idx) {
     const auto cached = g_lyricsFetcher.getLyrics(tr.widePath);
     if (cached->status == LyricsStatus::FoundSynced || cached->status == LyricsStatus::FoundPlain) {
         current = cached->plainText;
+        g_editorInitialLyricsResult = *cached;
+        g_editorInitialLyricsText = current;
     } else if (tr.hasEmbeddedLyrics) {
         g_editorLyricsToRead = tr.widePath;
     }
@@ -247,23 +263,27 @@ void startEditorUrlFetch(const std::string& url, int trackIdx) {
         return;
     }
     if (g_editorFetchThread.joinable()) {
-        g_editorFetchThread.join();
+        g_editorFetchThread.detach();
     }
+    const uint64_t requestGeneration = g_editorFetchGeneration.fetch_add(1) + 1;
+    const uint64_t openGeneration = g_editorOpenGeneration.load();
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
         g_editorBusy = true;
         g_editorStatusOk = true;
         g_editorStatus = "Загружаю и разбираю текст по ссылке…";
     }
-    g_editorFetchThread = std::thread([url, trackIdx]() {
+    g_editorFetchThread = std::thread([url, trackIdx, requestGeneration, openGeneration]() {
         LyricsResult result;
         std::string error;
         const bool ok = LyricsFetcher::fetchLyricsFromUrl(url, result, error);
         std::lock_guard<std::mutex> lock(g_editorMutex);
-        g_editorBusy = false;
-        if (trackIdx != g_trackEditorIndex) {
-            return; // Пока грузили, открыли редактор другого трека.
+        if (requestGeneration != g_editorFetchGeneration.load() ||
+            openGeneration != g_editorOpenGeneration.load() ||
+            trackIdx != g_trackEditorIndex) {
+            return;
         }
+        g_editorBusy = false;
         if (ok) {
             g_editorFetchDone = true;
             g_editorFetchDoneTrack = trackIdx;
@@ -281,6 +301,7 @@ void startEditorUrlFetch(const std::string& url, int trackIdx) {
 void stopPlaybackForEditorTagging(int trackIdx, AudioEngine& audio) {
     const auto& path = g_playlist[trackIdx].widePath;
     g_editorWritePath = path;
+    g_editorResumePath = path;
     if (g_pendingPlayback.path == path) {
         g_pendingPlayback = {};
         audio.cancelPendingFile();
@@ -374,26 +395,32 @@ void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
 
     auto& tr = g_playlist[trackIdx];
     LyricsResult result;
+    const bool unchangedInitial =
+        !g_editorInitialLyricsText.empty() && text == g_editorInitialLyricsText &&
+        (g_editorInitialLyricsResult.status == LyricsStatus::FoundSynced ||
+         g_editorInitialLyricsResult.status == LyricsStatus::FoundPlain);
     const bool useFetched =
         (g_editorFetchedResult.status == LyricsStatus::FoundSynced ||
          g_editorFetchedResult.status == LyricsStatus::FoundPlain) &&
         !g_editorFetchedDisplay.empty() &&
         text == g_editorFetchedDisplay;
-    if (useFetched) {
+    if (unchangedInitial) {
+        result = g_editorInitialLyricsResult;
+    } else if (useFetched) {
         result = g_editorFetchedResult;
     } else {
         LyricsResult existing;
         bool hasExisting = false;
         if (auto snap = g_lyricsFetcher.getLyrics(tr.widePath);
-            snap && snap->status == LyricsStatus::FoundPlain) {
+            snap && (snap->status == LyricsStatus::FoundSynced || snap->status == LyricsStatus::FoundPlain)) {
             existing = *snap;
             hasExisting = true;
         } else if (LyricsFetcher::loadFromDiskCache(tr.widePath, existing) &&
-                   existing.status == LyricsStatus::FoundPlain) {
+                   (existing.status == LyricsStatus::FoundSynced || existing.status == LyricsStatus::FoundPlain)) {
             hasExisting = true;
         }
         if (hasExisting && existing.plainText == text &&
-            (!existing.geniusSongId.empty() || !existing.annotations.empty())) {
+            (!existing.geniusSongId.empty() || !existing.annotations.empty() || existing.status == LyricsStatus::FoundSynced)) {
             result = std::move(existing);
         } else {
             result = LyricsFetcher::parseRawLyrics(text, "MANUAL");
@@ -404,7 +431,6 @@ void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
         return;
     }
     result.manual = true;
-    g_lyricsFetcher.setManualLyrics(tr.widePath, result);
 
     const std::string embedText = (result.status == LyricsStatus::FoundSynced)
         ? serializeLyricsLrc(result) : text;
@@ -418,6 +444,15 @@ void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
             return;
         }
         out.write(embedText.data(), static_cast<std::streamsize>(embedText.size()));
+        out.flush();
+        const bool writeOk = out.good();
+        out.close();
+        if (!writeOk) {
+            std::error_code removeEc;
+            fs::remove(tempPath, removeEc);
+            setEditorStatusLocked("Failed to write lyrics file", false);
+            return;
+        }
     }
 
     {
@@ -431,10 +466,10 @@ void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
 
     const std::wstring tempWide = tempPath.wstring();
     const std::wstring audioPath = tr.widePath;
-    g_editorWriteJob = [trackIdx, tempWide, audioPath, embedText] {
+    g_editorWriteJob = [trackIdx, tempWide, audioPath, embedText, result] {
         YandexMusicManager::instance().tagLocalFileAsync(
         audioPath, L"", tempWide,
-        [trackIdx, tempWide, audioPath, embedText](bool ok, const std::string& message) {
+        [trackIdx, tempWide, audioPath, embedText, result](bool ok, const std::string& message) {
             std::error_code removeEc;
             fs::remove(fs::path(tempWide), removeEc);
             std::lock_guard<std::mutex> lock(g_editorMutex);
@@ -446,6 +481,7 @@ void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
                 g_editorLyricsApplyIndex = trackIdx;
                 g_editorLyricsApplyTrackPath = audioPath;
                 g_editorLyricsApplyHasText = !embedText.empty();
+                g_editorLyricsApplyResult = result;
                 g_editorStatus = "Текст вшит в метаданные";
             } else {
                 g_editorStatus = "Не удалось вшить текст: " +
@@ -568,26 +604,37 @@ void processEditorJobs(AudioEngine& audio) {
     }
     if (lyricsReady && lyricsIdx >= 0 && lyricsIdx < static_cast<int>(g_playlist.size()) &&
         g_playlist[lyricsIdx].widePath == lyricsAudioPath) {
+        if (g_editorLyricsApplyResult.status == LyricsStatus::FoundSynced ||
+            g_editorLyricsApplyResult.status == LyricsStatus::FoundPlain) {
+            g_lyricsFetcher.setManualLyrics(lyricsAudioPath, g_editorLyricsApplyResult);
+        }
+        g_editorLyricsApplyResult = LyricsResult{};
         g_playlist[lyricsIdx].hasEmbeddedLyrics = hasEmbeddedLyrics;
     }
 
     bool resumePlayback = false;
-    int resumeIdx = -1;
+    std::wstring resumePath;
     float resumePos = 0.0f;
     bool resumePaused = false;
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
         if (g_editorResumePending) {
             resumePlayback = true;
-            resumeIdx = g_editorResumeTrack;
+            resumePath = g_editorResumePath;
             resumePos = g_editorResumePos;
             resumePaused = g_editorResumePaused;
             g_editorResumePending = false;
             g_editorResumeTrack = -1;
+            g_editorResumePath.clear();
         }
     }
-    if (resumePlayback && resumeIdx >= 0 && resumeIdx < static_cast<int>(g_playlist.size()) &&
+    if (resumePlayback && !resumePath.empty() &&
         g_activePlayingTrack == -1 && g_pendingPlayback.path.empty()) {
-        requestTrackPlayback(resumeIdx, audio, resumePaused, false, resumePos);
+        const auto foundResume = g_trackPaths.find(resumePath);
+        if (foundResume != g_trackPaths.end() && foundResume->second >= 0 &&
+            foundResume->second < static_cast<int>(g_playlist.size()) &&
+            g_playlist[foundResume->second].widePath == resumePath) {
+            requestTrackPlayback(foundResume->second, audio, resumePaused, false, resumePos);
+        }
     }
 }

@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
-import requests
 
 from .auth import AuthManager, cookie_header_for, filter_cookies
 from .diagnostics import DATA_DIR, AuthRequired, Diagnostics, TrackUnavailable, VKError, redact_url, sanitize
@@ -225,15 +224,24 @@ class VKClient:
         self.retries = retries
         self.account_id: Optional[int] = None
         self.route: Optional[str] = None
-        self._session = requests.Session()
-        self._session.trust_env = True
+        self._session = None
         self._override_cookies: Optional[list[dict[str, Any]]] = None
         self._album_cache: dict[tuple[int, int, str], Optional[str]] = {}
         self._track_cache: Optional[dict[str, dict[str, Any]]] = None
         self.request_count = 0
 
+    def _get_session(self):
+        if self._session is None:
+            import requests
+            session = requests.Session()
+            session.trust_env = True
+            self._session = session
+        return self._session
+
     def close(self) -> None:
-        self._session.close()
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
     # ---------- Локальный кэш метаданных ----------
     def _cache_load(self) -> dict[str, dict[str, Any]]:
@@ -353,6 +361,7 @@ class VKClient:
         headers: Optional[dict[str, str]] = None,
         retries: Optional[int] = None,
     ) -> requests.Response:
+        import requests
         host = (urlsplit(url).hostname or "").lower()
         allowed = ("vk.ru", "vk.com", "login.vk.ru", "login.vk.com", "m.vk.ru", "m.vk.com")
         if not any(host == a or host.endswith("." + a) for a in allowed):
@@ -375,7 +384,7 @@ class VKClient:
             t0 = time.perf_counter()
             self.request_count += 1
             try:
-                resp = self._session.request(
+                resp = self._get_session().request(
                     method,
                     url,
                     data=data,

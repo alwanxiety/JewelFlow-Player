@@ -68,14 +68,44 @@ os.makedirs(VK_MUSIC_DIR, exist_ok=True)
 os.makedirs(COVERS_DIR, exist_ok=True)
 
 try:
-    from yandex_music import Client
-    from yandex_music.exceptions import NetworkError, TimedOutError, UnauthorizedError
     import mutagen
     from mutagen.mp3 import MP3
     from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, USLT, ID3NoHeaderError
 except ImportError as e:
     print(f"Error importing dependencies: {e}", file=sys.stderr)
     sys.exit(1)
+
+# yandex_music is imported lazily on first use to keep bridge startup fast.
+Client = None
+NetworkError = None
+TimedOutError = None
+UnauthorizedError = None
+_YANDEX_CLIENT_CLASS = None
+_YANDEX_IMPORT_LOCK = threading.Lock()
+
+
+def _yandex_client_class():
+    global _YANDEX_CLIENT_CLASS
+    if Client is not None:
+        return Client
+    if _YANDEX_CLIENT_CLASS is None:
+        with _YANDEX_IMPORT_LOCK:
+            if _YANDEX_CLIENT_CLASS is None:
+                from yandex_music import Client as _YandexClient
+                _YANDEX_CLIENT_CLASS = _YandexClient
+    return _YANDEX_CLIENT_CLASS
+
+
+def _ensure_yandex_exceptions():
+    global NetworkError, TimedOutError, UnauthorizedError
+    if NetworkError is not None and TimedOutError is not None and UnauthorizedError is not None:
+        return
+    with _YANDEX_IMPORT_LOCK:
+        if NetworkError is None or TimedOutError is None or UnauthorizedError is None:
+            from yandex_music.exceptions import NetworkError as _NetworkError
+            from yandex_music.exceptions import TimedOutError as _TimedOutError
+            from yandex_music.exceptions import UnauthorizedError as _UnauthorizedError
+            NetworkError, TimedOutError, UnauthorizedError = _NetworkError, _TimedOutError, _UnauthorizedError
 
 os.environ.setdefault("JEWELFLOW_VK_DATA", os.path.join(_appdata_dir(), "VK"))
 os.environ.setdefault("JEWELFLOW_MUSIC_VK", VK_MUSIC_DIR)
@@ -531,7 +561,10 @@ def init_yandex_client():
     token = find_saved_token()
     with CLIENT_LOCK:
         epoch = g_auth_epoch
-        client = Client(token or None)
+    client = _yandex_client_class()(token or None)
+    with CLIENT_LOCK:
+        if g_auth_epoch != epoch:
+            return
         g_client = client
         g_is_authenticated = bool(token)
         g_user_name = ""
@@ -541,12 +574,13 @@ def init_yandex_client():
 
 def restore_saved_account(token, original_client, epoch):
     global g_client, g_is_authenticated, g_user_name
+    _ensure_yandex_exceptions()
     try:
-        verified = Client(token).init(timeout=(3, 5))
+        verified = _yandex_client_class()(token).init(timeout=(3, 5))
     except UnauthorizedError:
         with CLIENT_LOCK:
             if g_auth_epoch == epoch and g_client is original_client:
-                g_client = Client()
+                g_client = _yandex_client_class()()
                 g_is_authenticated = False
         return
     except Exception as exc:
@@ -579,7 +613,7 @@ def authenticate_yandex_token(token_val, generation=None):
             return {"status": "error", "message": "Авторизация отменена"}, 409
         epoch = g_auth_epoch
     try:
-        c = Client(token_val).init(timeout=(3, 8))
+        c = _yandex_client_class()(token_val).init(timeout=(3, 8))
         name = client_user_name(c) or "Yandex User"
     except Exception as exc:
         print(f"[ym_bridge] Yandex authorization failed: {type(exc).__name__}")
@@ -611,8 +645,6 @@ def authenticate_yandex_token(token_val, generation=None):
     return result, 200
 
 
-if "--soundcloud-diagnostic" not in sys.argv[1:]:
-    init_yandex_client()
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +719,11 @@ def _find_cached_file(track_id: str):
 def _cover_mime(cover_bytes: bytes) -> str:
     if cover_bytes and cover_bytes[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
+    if cover_bytes and cover_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if cover_bytes and (cover_bytes[:2] == b"BM" or
+                        (cover_bytes[:4] == b"RIFF" and cover_bytes[8:12] == b"WEBP")):
+        raise RuntimeError("Unsupported cover format: JPEG or PNG required")
     return "image/jpeg"
 
 
@@ -724,7 +761,13 @@ def _write_tags(path: str, ext: str, title: str, artist: str, album: str, cover_
             tags.add(TALB(encoding=3, text=album))
         if cover_bytes:
             preserved_apic = [f for f in tags.getall("APIC") if getattr(f, "type", 3) != 3]
-            new_apic = APIC(encoding=3, mime=_cover_mime(cover_bytes), type=3, desc='Cover', data=cover_bytes)
+            used_descs = {getattr(f, "desc", "") for f in preserved_apic}
+            new_desc = 'Cover'
+            suffix = 2
+            while new_desc in used_descs:
+                new_desc = f'Cover {suffix}'
+                suffix += 1
+            new_apic = APIC(encoding=3, mime=_cover_mime(cover_bytes), type=3, desc=new_desc, data=cover_bytes)
             tags.setall("APIC", preserved_apic + [new_apic])
         if lyrics:
             preserved_uslt = [
@@ -838,6 +881,7 @@ def tag_local_file(audio_path: str, cover_path: str, lyrics: str, title="", arti
             raise RuntimeError("Обложка слишком большая")
         with open(cover_path, "rb") as f:
             cover_bytes = f.read()
+        _cover_mime(cover_bytes)
 
     if not (cover_bytes or lyrics or title or artist):
         raise RuntimeError("Нечего вшивать: нет ни обложки, ни текста")
@@ -1095,7 +1139,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 if generation is not None and generation > g_last_logout_generation:
                     g_last_logout_generation = generation
                 g_auth_epoch += 1
-                g_client = Client()
+                g_client = _yandex_client_class()()
                 g_is_authenticated = False
                 g_user_name = ""
                 g_logout_blocked = True
@@ -1249,6 +1293,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/search":
+            _ensure_yandex_exceptions()
             q = query.get("q", [""])[0].strip()
             if not q:
                 self.send_json([])
@@ -1403,13 +1448,20 @@ def main():
             except ValueError:
                 pass
 
-    if is_already_running(port):
+    try:
+        server = ThreadingHTTPServer(('127.0.0.1', port), YmBridgeHandler)
+    except OSError:
         print(f"[ym_bridge] Another instance is already running on port {port}.")
         sys.exit(0)
-
-    server = ThreadingHTTPServer(('127.0.0.1', port), YmBridgeHandler)
     server.daemon_threads = True
     print(f"[ym_bridge] Server listening on http://127.0.0.1:{port}")
+    if find_saved_token():
+        def _startup_yandex_client():
+            try:
+                init_yandex_client()
+            except Exception as exc:
+                print(f"[ym_bridge] Yandex client startup failed: {type(exc).__name__}", file=sys.stderr)
+        threading.Thread(target=_startup_yandex_client, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

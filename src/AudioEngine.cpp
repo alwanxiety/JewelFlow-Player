@@ -771,38 +771,22 @@ void AudioEngine::prepareFile(PreparedTrack& track, const std::wstring& widePath
     }
 
     track.path = widePath;
-    const bool normalizationEnabled = m_volumeNormalizationEnabled.load(std::memory_order_relaxed);
-    if (normalizationEnabled) {
-        const auto isCancelled = [this, generation, &stop]() {
-            return Normalization::analysisCancelled(
-                stop.stop_requested(), generation,
-                m_loadGenerationSignal.load(std::memory_order_relaxed), false,
-                m_volumeNormalizationEnabled.load(std::memory_order_relaxed));
-        };
-        auto result = analyzeTrackNormalizationGain(widePath, m_mediaFoundationStarted, isCancelled);
-        if (!result.cancelled) {
-            track.normalizationGain = result.gain;
-            track.normalizationResolved = true;
-        } else {
-            track.normalizationGain = 1.0f;
-            track.normalizationResolved = false;
-        }
-    } else {
-        const std::wstring cacheKey = normalizationCacheKey(widePath);
-        float cachedGain = 1.0f;
-        bool hit = false;
-        std::error_code ec;
-        const uint64_t size = std::filesystem::file_size(cacheKey, ec);
+    // Only read the cached gain here. A cache miss is resolved asynchronously after playback starts,
+    // so decoding the whole track never blocks the loader thread.
+    const std::wstring cacheKey = normalizationCacheKey(widePath);
+    float cachedGain = 1.0f;
+    bool hit = false;
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(cacheKey, ec);
+    if (!ec) {
+        const auto writeTime = std::filesystem::last_write_time(cacheKey, ec);
         if (!ec) {
-            const auto writeTime = std::filesystem::last_write_time(cacheKey, ec);
-            if (!ec) {
-                const int64_t mtime = static_cast<int64_t>(writeTime.time_since_epoch().count());
-                hit = lookupNormalizationGain(cacheKey, size, mtime, cachedGain);
-            }
+            const int64_t mtime = static_cast<int64_t>(writeTime.time_since_epoch().count());
+            hit = lookupNormalizationGain(cacheKey, size, mtime, cachedGain);
         }
-        track.normalizationGain = hit ? cachedGain : 1.0f;
-        track.normalizationResolved = hit;
     }
+    track.normalizationGain = hit ? cachedGain : 1.0f;
+    track.normalizationResolved = hit;
     AppLog("[AudioEngine] Sound initialized. Duration=" + std::to_string(newDuration) + "s, frames=" +
            std::to_string(newFrames) + ", gain=" + std::to_string(track.normalizationGain));
     track.duration = newDuration;

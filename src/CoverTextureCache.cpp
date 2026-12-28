@@ -76,7 +76,7 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
     for (const auto path : paths) {
         if (path.empty()) continue;
         auto it = m_textures.find(path);
-        if (it != m_textures.end() && !it->second.id && m_prepare &&
+        if (it != m_textures.end() && !it->second.id &&
             std::chrono::steady_clock::now() >= it->second.retryAt) {
             m_textures.erase(it);
             it = m_textures.end();
@@ -123,7 +123,12 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
         const size_t bytes = id ? textureBytes(item.cover.width, item.cover.height) : 0;
         m_textureBytes += bytes;
         if (id) ++m_revision;
-        const auto retryAt = !id && m_prepare
+        if (id) {
+            m_failedAttempts.erase(item.path);
+        }
+        const uint8_t failures = id ? 0 : static_cast<uint8_t>(m_failedAttempts[item.path] + 1);
+        if (!id) m_failedAttempts[item.path] = failures;
+        const auto retryAt = !id && failures < 3
             ? std::chrono::steady_clock::now() + std::chrono::seconds(30)
             : std::chrono::steady_clock::time_point::max();
         m_textures.emplace(std::move(item.path), Texture{id, bytes, m_frame, item.cover.accent, retryAt,
@@ -160,6 +165,7 @@ void CoverTextureCache::invalidate(const std::wstring& path) {
         m_textureBytes -= it->second.bytes;
         m_textures.erase(it);
     }
+    m_failedAttempts.erase(path);
     std::lock_guard lock(m_mutex);
     std::erase(m_jobs, path);
     std::erase_if(m_decoded, [&](const Decoded& item) { return item.path == path; });

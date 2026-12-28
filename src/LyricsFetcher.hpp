@@ -53,6 +53,7 @@ public:
     LyricsFetcher& operator=(const LyricsFetcher&) = delete;
     void setDownloadedLyricsProvider(std::function<std::string(const std::wstring&)> provider);
     void shutdown();
+    void requestStop();
 
     // Запускает автопоиск текста для трека (если ещё не в кэше).
     // Не блокирует вызывающий поток: запрос ставится в очередь постоянного воркера.
@@ -60,7 +61,8 @@ public:
                        const std::string& title,
                        const std::string& artist,
                        int durationSec,
-                       bool hasEmbeddedLyrics = false);
+                       bool hasEmbeddedLyrics = false,
+                       bool forceRefresh = false);
 
     // Принудительный повторный поиск
     void forceRefresh(const std::wstring& widePath,
@@ -104,6 +106,7 @@ private:
         bool hasEmbeddedLyrics = false;
         int durationSec = 0;
         bool readDiskCache = false;
+        bool preserveOldOnFailure = false;
     };
 
     void workerLoop();

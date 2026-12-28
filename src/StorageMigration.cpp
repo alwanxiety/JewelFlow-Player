@@ -19,6 +19,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace StorageMigration {
 namespace fs = std::filesystem;
@@ -373,7 +374,11 @@ bool pathInKnownLegacyRoot(const std::wstring& path, const StoragePaths::Layout&
     const std::string key = StoragePaths::normalizePathKey(path);
     auto startsWith = [&](const std::wstring& root) {
         if (root.empty()) return false;
-        return key.rfind(StoragePaths::normalizePathKey(root), 0) == 0;
+        const std::string rootKey = StoragePaths::normalizePathKey(root);
+        if (rootKey.empty() || key.size() < rootKey.size()) return false;
+        if (key.compare(0, rootKey.size(), rootKey) != 0) return false;
+        if (key.size() == rootKey.size()) return true;
+        return rootKey.back() == '\\' || key[rootKey.size()] == '\\';
     };
     return startsWith(layout.runtimeRoot) || startsWith(layout.musicRoot) ||
            startsWith(layout.cacheRoot) || startsWith(layout.dataRoot + L"\\VK") ||
@@ -558,6 +563,93 @@ std::string sha256FileForTest(const std::wstring& path) {
     return sha256File(path);
 }
 
+std::string fileStampString(const std::wstring& path) {
+    if (!fileExists(path)) return "0\t0\t0";
+    return "1\t" + std::to_string(fileSize(path)) + "\t" + std::to_string(fileMtime(path));
+}
+
+std::string legacySourcesFingerprint(const std::vector<std::wstring>& audioSources,
+                                     const std::vector<std::wstring>& coverSources,
+                                     const std::vector<std::wstring>& lyricsDirs,
+                                     const std::vector<std::wstring>& keySources) {
+    std::vector<std::string> items;
+    items.reserve(audioSources.size() + coverSources.size() + keySources.size() + 32);
+    auto addFile = [&](char tag, const std::wstring& path) {
+        items.push_back(std::string(1, tag) + "\t" + StoragePaths::normalizePathKey(path) + "\t" + fileStampString(path));
+    };
+    for (const auto& p : audioSources) addFile('A', p);
+    for (const auto& p : coverSources) addFile('C', p);
+    for (const auto& p : keySources) addFile('K', p);
+    for (const auto& dir : lyricsDirs) {
+        std::error_code ec;
+        if (!fs::is_directory(fs::path(dir), ec)) continue;
+        std::vector<std::string> files;
+        for (fs::recursive_directory_iterator it(fs::path(dir), fs::directory_options::skip_permission_denied, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            std::error_code fileEc;
+            if (!it->is_regular_file(fileEc)) continue;
+            const std::wstring p = it->path().wstring();
+            files.push_back(StoragePaths::normalizePathKey(p) + "\t" + fileStampString(p));
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& f : files) items.push_back("L\t" + f);
+    }
+    std::sort(items.begin(), items.end());
+    uint64_t hash = 14695981039346656037ULL;
+    for (const auto& item : items) {
+        for (unsigned char c : item) {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xFFu;
+        hash *= 1099511628211ULL;
+    }
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 0; i < 16; ++i) out[i] = hex[(hash >> ((15 - i) * 4)) & 0xF];
+    return out;
+}
+
+bool migrationFastPathValid(const StoragePaths::Layout& layout, const std::wstring& exeDir,
+                            const std::vector<std::wstring>& keySources,
+                            const std::string& currentFingerprint) {
+    const std::wstring markerPath = layout.migrationJournal + L".complete";
+    if (!fileExists(markerPath) || !fileExists(layout.migrationJournal)) return false;
+    std::unordered_map<std::string, std::string> fields;
+    std::istringstream in(readTextFile(markerPath));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        fields[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    if (fields["version"] != "1") return false;
+    if (fields["data_root"] != StoragePaths::normalizePathKey(layout.dataRoot)) return false;
+    if (fields["exe_dir"] != StoragePaths::normalizePathKey(exeDir)) return false;
+    if (fields["journal"] != fileStampString(layout.migrationJournal)) return false;
+    if (fields["sources"] != currentFingerprint) return false;
+    if (!fileExists(layout.bridgeKeyFile) && !keySources.empty()) return false;
+    const std::wstring legacyDb = (fs::path(exeDir) / L"library-index.sqlite").wstring();
+    if (!fileExists(layout.databaseFile) && fileExists(legacyDb)) return false;
+    return true;
+}
+
+void writeMigrationFastPathMarker(const StoragePaths::Layout& layout, const std::wstring& exeDir,
+                                  const std::string& sourceFingerprint) {
+    std::string marker;
+    marker += "version=1\n";
+    marker += "data_root=" + StoragePaths::normalizePathKey(layout.dataRoot) + "\n";
+    marker += "exe_dir=" + StoragePaths::normalizePathKey(exeDir) + "\n";
+    marker += "journal=" + fileStampString(layout.migrationJournal) + "\n";
+    marker += "sources=" + sourceFingerprint + "\n";
+    writeTextAtomic(layout.migrationJournal + L".complete", marker);
+}
+
 bool isMigrationNeeded(const Options& options) {
     const StoragePaths::Layout l = options.dataRootOverride.empty()
         ? StoragePaths::layout()
@@ -582,8 +674,6 @@ Report run(const Options& options) {
         if (options.progress) options.progress(done, total, path);
     };
 
-    // Быстрая идемпотентная проверка после уже выполненной миграции:
-    // журнал + метаданные файлов позволяют не перехэшировать всю библиотеку.
     std::vector<std::wstring> playlistLines;
     std::vector<std::pair<std::wstring, std::wstring>> aliasPairs;
     std::unordered_map<std::string, std::vector<std::wstring>> referencedAliases;
@@ -629,6 +719,16 @@ Report run(const Options& options) {
     }
     std::sort(audioSources.begin(), audioSources.end());
     std::sort(coverSources.begin(), coverSources.end());
+
+    const std::string currentSourceFingerprint = legacySourcesFingerprint(audioSources, coverSources, lyricsDirs, keySources);
+    if (!report.dryRun) {
+        if (migrationFastPathValid(layout, exeDir, keySources, currentSourceFingerprint)) {
+            report.success = true;
+            return report;
+        }
+        std::error_code markerEc;
+        fs::remove(layout.migrationJournal + L".complete", markerEc);
+    }
 
     Journal journal;
     journal.load(layout.migrationJournal);
@@ -1037,10 +1137,10 @@ Report run(const Options& options) {
         if (fileExists(layout.normalizationCacheFile)) {
             const std::string content = readTextFile(layout.normalizationCacheFile);
             std::istringstream in(content);
-            std::ostringstream out;
+            std::vector<std::string> lines;
+            std::unordered_map<std::string, size_t> lastIndex;
             bool changed = false;
             std::string line;
-            std::set<std::string> seen;
             while (std::getline(in, line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;
@@ -1048,7 +1148,7 @@ Report run(const Options& options) {
                 const size_t t2 = t1 == std::string::npos ? std::string::npos : line.find('\t', t1 + 1);
                 const size_t t3 = t2 == std::string::npos ? std::string::npos : line.find('\t', t2 + 1);
                 if (t3 == std::string::npos) {
-                    out << line << "\n";
+                    lines.push_back(line);
                     continue;
                 }
                 std::string pathUtf8 = line.substr(t3 + 1);
@@ -1057,11 +1157,20 @@ Report run(const Options& options) {
                 const std::wstring newPath = (it != audioMap.end()) ? it->second : pathWide;
                 const std::string newPathUtf8 = StoragePaths::wideToUtf8(newPath);
                 const std::string key = StoragePaths::normalizePathKey(newPath);
-                if (!seen.insert(key).second) { changed = true; continue; }
+                std::string rebuilt = line.substr(0, t3 + 1) + newPathUtf8;
                 if (newPathUtf8 != pathUtf8) changed = true;
-                out << line.substr(0, t3 + 1) << newPathUtf8 << "\n";
+                const auto existing = lastIndex.find(key);
+                if (existing != lastIndex.end()) {
+                    lines[existing->second] = std::move(rebuilt);
+                    changed = true;
+                } else {
+                    lastIndex.emplace(key, lines.size());
+                    lines.push_back(std::move(rebuilt));
+                }
             }
             if (changed) {
+                std::ostringstream out;
+                for (const auto& kept : lines) out << kept << "\n";
                 backupIfNotExists(layout.normalizationCacheFile, backupDir, L"normalization-cache-v2.txt.bak");
                 writeTextAtomic(layout.normalizationCacheFile, out.str());
             }
@@ -1160,6 +1269,9 @@ Report run(const Options& options) {
     report.success = report.errors == 0;
     journal.lastStatus = report.success ? "success" : "failed";
     journal.save(layout.migrationJournal);
+    if (!report.dryRun && report.success) {
+        writeMigrationFastPathMarker(layout, exeDir, currentSourceFingerprint);
+    }
     progress(report.filesCopied, report.filesPlanned, L"");
     (void)started;
     return report;

@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 
 echo ============================================================
-echo   Building standalone ym_bridge.exe for JewelPlayer
+echo   Building standalone ym_bridge onedir runtime for JewelPlayer
 echo ============================================================
 
 set "PY=python"
@@ -20,15 +20,16 @@ if not exist "%PY%" (
 )
 
 echo Using: %PY%
-"%PY%" -m PyInstaller --onefile --noconsole --clean ym_bridge.py
+"%PY%" -m PyInstaller --onedir --noconfirm --noconsole --clean --collect-all playwright ym_bridge.py
 
-if exist dist\ym_bridge.exe (
-    copy /y dist\ym_bridge.exe cmake-build-release\ym_bridge.exe >nul
+if exist dist\ym_bridge\ym_bridge.exe (
+    if exist cmake-build-release\_internal rmdir /s /q cmake-build-release\_internal
+    xcopy /e /i /y /q dist\ym_bridge\* cmake-build-release\
     echo.
-    echo [SUCCESS] dist\ym_bridge.exe built and copied to cmake-build-release\
+    echo [SUCCESS] dist\ym_bridge built and copied to cmake-build-release\
 ) else (
     echo.
-    echo [ERROR] PyInstaller failed to build dist\ym_bridge.exe
+    echo [ERROR] PyInstaller failed to build dist\ym_bridge\ym_bridge.exe
 )
 
 pause

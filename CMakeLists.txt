@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.4.6 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.4.7 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -159,7 +159,17 @@ if(EXISTS "${BYEDPI_DIR}/ciadpi.exe")
     endforeach()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
+set(YM_BRIDGE_ONEDIR "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge")
+if(EXISTS "${YM_BRIDGE_ONEDIR}/ym_bridge.exe")
+    file(GLOB_RECURSE YM_BRIDGE_DEV_FILES CONFIGURE_DEPENDS "${YM_BRIDGE_ONEDIR}/*")
+    foreach(bridge_file IN LISTS YM_BRIDGE_DEV_FILES)
+        if(IS_DIRECTORY "${bridge_file}")
+            continue()
+        endif()
+        file(RELATIVE_PATH bridge_rel "${YM_BRIDGE_ONEDIR}" "${bridge_file}")
+        configure_file("${bridge_file}" "${CMAKE_CURRENT_BINARY_DIR}/${bridge_rel}" COPYONLY)
+    endforeach()
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe" "${CMAKE_CURRENT_BINARY_DIR}/ym_bridge.exe" COPYONLY)
 endif()
 
@@ -188,6 +198,7 @@ target_link_libraries(JewelPlayer PRIVATE
         winmm
         winhttp
         crypt32
+        cabinet
         bcrypt
         ws2_32
         psapi
@@ -238,9 +249,17 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
 
     set(runtime_files)
     set(runtime_deps)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
+    set(YM_BRIDGE_ONEDIR "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge")
+    if(EXISTS "${YM_BRIDGE_ONEDIR}/ym_bridge.exe")
+        list(APPEND runtime_files ".=dist/ym_bridge")
+        file(GLOB_RECURSE YM_BRIDGE_RELEASE_FILES "${YM_BRIDGE_ONEDIR}/*")
+        list(APPEND runtime_deps ${YM_BRIDGE_RELEASE_FILES})
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
         list(APPEND runtime_files "ym_bridge.exe=dist/ym_bridge.exe")
         list(APPEND runtime_deps "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
+    endif()
+
+    if(EXISTS "${YM_BRIDGE_ONEDIR}/ym_bridge.exe" OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/ym_bridge.exe")
         if(EXISTS "${BYEDPI_DIR}/ciadpi.exe")
             foreach(file ciadpi.exe LICENSE NOTICE.txt strategies.json)
                 list(APPEND runtime_files "ByeDPI/${file}=${BYEDPI_DIR}/${file}")
@@ -270,7 +289,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
         set_source_files_properties("${runtime_rc}" PROPERTIES OBJECT_DEPENDS "${runtime_bundle}")
         target_sources(JewelPlayer PRIVATE "${runtime_rc}")
     else()
-        message(WARNING "dist/ym_bridge.exe not found. The release will have no embedded music bridge.")
+        message(WARNING "dist/ym_bridge/ym_bridge.exe not found. The release will have no embedded music bridge.")
     endif()
 
     set(_pkg_commands

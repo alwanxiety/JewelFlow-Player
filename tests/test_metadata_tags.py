@@ -94,6 +94,7 @@ class MetadataTagTests(unittest.TestCase):
         tags.add(TIT2(encoding=3, text="Old"))
         tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=b"front-old"))
         tags.add(APIC(encoding=3, mime="image/jpeg", type=4, desc="Back", data=b"back"))
+        tags.add(APIC(encoding=3, mime="image/jpeg", type=4, desc="Cover", data=b"back-cover"))
         tags.add(USLT(encoding=3, lang="eng", desc="", text="old lyrics"))
         tags.add(USLT(encoding=3, lang="rus", desc="", text="перевод"))
         tags.add(COMM(encoding=3, lang="eng", desc="", text="keep comment"))
@@ -103,8 +104,9 @@ class MetadataTagTests(unittest.TestCase):
         self.bridge._write_tags(str(p), "mp3", "New", "Artist", "", b"front-new", "new lyrics")
         loaded = ID3(str(p))
         apics = loaded.getall("APIC")
-        self.assertEqual(sorted(f.type for f in apics), [3, 4])
-        self.assertEqual([f.desc for f in apics if f.type == 4], ["Back"])
+        self.assertEqual(sorted(f.type for f in apics), [3, 4, 4])
+        self.assertEqual(sorted(f.desc for f in apics if f.type == 4), ["Back", "Cover"])
+        self.assertEqual(sorted(f.data for f in apics if f.type == 4), [b"back", b"back-cover"])
         self.assertEqual([f.data for f in apics if f.type == 3], [b"front-new"])
         uslts = loaded.getall("USLT")
         self.assertEqual(sorted((f.lang, str(f)) for f in uslts),
@@ -169,6 +171,17 @@ class MetadataTagTests(unittest.TestCase):
         self.assertEqual(sorted(f.type for f in loaded.getall("APIC")), [3, 4])
         leftovers = list(self.tmp_path.glob("atomic.mp3.jewel_tmp.*"))
         self.assertEqual(leftovers, [])
+
+    def test_unsupported_cover_format_rejected(self):
+        from mutagen.id3 import ID3, TIT2
+        p = self.tmp_path / "bmp.mp3"
+        tags = ID3()
+        tags.add(TIT2(encoding=3, text="Old"))
+        tags.save(str(p), v2_version=3)
+        bmp = self.tmp_path / "cover.bmp"
+        bmp.write_bytes(b"BM" + b"\x00" * 64)
+        with self.assertRaises(RuntimeError):
+            self.bridge.tag_local_file(str(p), str(bmp), "", title="New")
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ extern int g_selectedTrack;
 extern std::vector<int> g_visibleIndices;
 extern bool g_isShuffle;
 extern RouletteState g_roulette;
-extern LyricsFetcher g_lyricsFetcher;
+extern LyricsFetcher& g_lyricsFetcher;
 extern std::wstring g_editorWritePath;
 extern bool g_lyricsInspectMode;
 extern bool g_inspectShowFront;

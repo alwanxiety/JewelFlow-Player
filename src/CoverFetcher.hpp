@@ -23,6 +23,7 @@ public:
     static std::string cleanTrackQueryForTest(const std::string& text);
     CoverFetcher();
     ~CoverFetcher();
+    void requestStop();
 
     CoverFetcher(const CoverFetcher&) = delete;
     CoverFetcher& operator=(const CoverFetcher&) = delete;

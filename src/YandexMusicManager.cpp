@@ -28,6 +28,8 @@
 #include <set>
 #include <algorithm>
 #include <filesystem>
+#include <vector>
+#include <cwchar>
 
 namespace fs = std::filesystem;
 using TextUtils::isEscapedAt;
@@ -300,6 +302,80 @@ static std::vector<std::string> extractJsonObjects(const std::string& json) {
     return objects;
 }
 
+bool processStillRunning(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    const DWORD wait = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return wait == WAIT_TIMEOUT;
+}
+
+void removeStaleBridgeTempDirs(const fs::path& root) {
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return;
+    const DWORD selfPid = GetCurrentProcessId();
+    for (fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         it != end; it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        std::error_code dirEc;
+        if (!it->is_directory(dirEc)) continue;
+        const std::wstring name = it->path().filename().wstring();
+        if (name.empty()) continue;
+        wchar_t* endPtr = nullptr;
+        const unsigned long pid = std::wcstoul(name.c_str(), &endPtr, 10);
+        if (pid == 0 || !endPtr || *endPtr != L'\0') continue;
+        const DWORD processId = static_cast<DWORD>(pid);
+        if (processId == selfPid || processStillRunning(processId)) continue;
+        std::error_code removeEc;
+        fs::remove_all(it->path(), removeEc);
+    }
+}
+
+std::vector<wchar_t> buildBridgeEnvironment(const fs::path& tempDir) {
+    std::vector<std::wstring> entries;
+    if (LPWCH block = GetEnvironmentStringsW()) {
+        for (const wchar_t* p = block; *p; p += std::wcslen(p) + 1) {
+            std::wstring entry(p);
+            const size_t eq = entry.find(L'=');
+            if (eq != std::wstring::npos) {
+                const std::wstring name = entry.substr(0, eq);
+                if (_wcsicmp(name.c_str(), L"TEMP") == 0 ||
+                    _wcsicmp(name.c_str(), L"TMP") == 0 ||
+                    _wcsicmp(name.c_str(), L"TMPDIR") == 0) {
+                    continue;
+                }
+            }
+            entries.push_back(std::move(entry));
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    const std::wstring dir = tempDir.wstring();
+    entries.push_back(L"TEMP=" + dir);
+    entries.push_back(L"TMP=" + dir);
+    entries.push_back(L"TMPDIR=" + dir);
+    const auto envName = [](const std::wstring& entry) {
+        const size_t eq = entry.find(L'=');
+        return eq == std::wstring::npos ? entry : entry.substr(0, eq);
+    };
+    std::sort(entries.begin(), entries.end(), [&](const std::wstring& a, const std::wstring& b) {
+        return _wcsicmp(envName(a).c_str(), envName(b).c_str()) < 0;
+    });
+    std::vector<wchar_t> result;
+    size_t total = 1;
+    for (const auto& entry : entries) total += entry.size() + 1;
+    result.reserve(total);
+    for (const auto& entry : entries) {
+        result.insert(result.end(), entry.begin(), entry.end());
+        result.push_back(L'\0');
+    }
+    result.push_back(L'\0');
+    return result;
+}
+
 } // anonymous namespace
 
 // Общий секрет C++ <-> Python-моста. Файл создаётся приложением до запуска моста,
@@ -395,11 +471,15 @@ struct YandexMusicManager::Impl {
     mutable std::mutex downloadMutex;
 
     std::atomic<bool> shutdownRequested{false};
+    std::mutex statusWaitMutex;
+    std::condition_variable statusWaitCv;
+    std::thread initThread;
     std::thread statusThread;
     std::wstring bridgeKey;
     int bridgePort = 19840;
     HANDLE bridgeJob = nullptr;
     HANDLE bridgeProcess = nullptr;
+    fs::path bridgeTempDir;
 
     // Управление фоновыми задачами без detach(): shutdown забирает все потоки
     // и дожидается их завершения до разрушения Impl.
@@ -447,7 +527,28 @@ struct YandexMusicManager::Impl {
         }
     }
 
+    void cleanupBridgeTemp() {
+        if (bridgeTempDir.empty()) return;
+        std::error_code ec;
+        fs::remove_all(bridgeTempDir, ec);
+        bridgeTempDir.clear();
+    }
+
     bool spawnBridge(const std::wstring& cmdLine, const std::wstring& cwd) {
+        const fs::path tempRoot = fs::path(StoragePaths::layout().cacheRoot) / L"BridgeTemp";
+        std::error_code ec;
+        fs::create_directories(tempRoot, ec);
+        removeStaleBridgeTempDirs(tempRoot);
+        bridgeTempDir = tempRoot / std::to_wstring(GetCurrentProcessId());
+        std::error_code removeEc;
+        fs::remove_all(bridgeTempDir, removeEc);
+        fs::create_directories(bridgeTempDir, ec);
+        if (!fs::is_directory(bridgeTempDir, ec)) bridgeTempDir.clear();
+        std::vector<wchar_t> envBlock = bridgeTempDir.empty()
+            ? std::vector<wchar_t>{}
+            : buildBridgeEnvironment(bridgeTempDir);
+        LPVOID envPtr = envBlock.empty() ? nullptr : envBlock.data();
+
         std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
         cmdBuf.push_back(L'\0');
         STARTUPINFOW si{};
@@ -455,8 +556,9 @@ struct YandexMusicManager::Impl {
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
-        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, flags, nullptr,
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
+            (envPtr ? CREATE_UNICODE_ENVIRONMENT : 0);
+        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, flags, envPtr,
                             cwd.c_str(), &si, &pi)) {
             return false;
         }
@@ -508,6 +610,9 @@ struct YandexMusicManager::Impl {
         }
         if (!fs::exists(bridgeExe)) {
             bridgeExe = fs::current_path() / "dist" / "ym_bridge.exe";
+        }
+        if (!fs::exists(bridgeExe)) {
+            bridgeExe = fs::current_path() / "dist" / "ym_bridge" / "ym_bridge.exe";
         }
 
         if (fs::exists(bridgeExe)) {
@@ -561,7 +666,7 @@ struct YandexMusicManager::Impl {
 
     void queryStatusDirect() {
         const uint64_t epoch = authEpoch.load();
-        std::string json = httpGetLocalUtf8(bridgePort, L"/status", 1500, bridgeKey);
+        std::string json = httpGetLocalUtf8(bridgePort, L"/status", 100, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning = true;
             bool auth = extractJsonBool(json, "authenticated");
@@ -604,44 +709,39 @@ YandexMusicManager::~YandexMusicManager() {
 void YandexMusicManager::init(const fs::path& exeDir) {
     if (!m_impl) return;
     m_impl->exeDir = exeDir;
-
-    // Runtime содержит только исполняемые компоненты; данные/кэши/музыка
-    // находятся в стабильном каталоге StoragePaths (независимо от runtime_id).
-    m_impl->runtimeDir = prepareEmbeddedRuntime();
     m_impl->dataDir = fs::path(StoragePaths::layout().dataRoot);
-
-    // 0. Общий секрет для локального HTTP-моста (создаётся до его запуска).
-    // Без валидного ключа мост не запускаем: fail-closed.
     m_impl->bridgeKey = loadOrCreateBridgeKey(fs::path(StoragePaths::layout().configRoot));
     if (m_impl->bridgeKey.size() < 32) {
         OutputDebugStringW(L"JewelFlow: cannot create bridge key; music bridge disabled\n");
         return;
     }
-
-    // 0.1. Свой свободный порт для каждого запуска. Это исключает конфликт
-    // с устаревшим ym_bridge.exe, который мог остаться висеть с прошлой версии.
     m_impl->bridgePort = findFreeLocalPort();
-
-    // 1. Запуск процесса локального HTTP-моста
-    m_impl->launchBridgeProcess();
-
-    // 2. Фоновый поток периодической проверки доступности моста и статуса
-    m_impl->statusThread = std::thread([this]() {
-        for (int i = 0; i < 30 && !m_impl->shutdownRequested; ++i) {
-            m_impl->queryStatusDirect();
-            if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    m_impl->initThread = std::thread([this]() {
+        m_impl->runtimeDir = prepareEmbeddedRuntime();
+        if (m_impl->shutdownRequested.load()) return;
+        m_impl->launchBridgeProcess();
+        if (m_impl->shutdownRequested.load()) {
+            m_impl->closeBridgeHandles();
+            m_impl->cleanupBridgeTemp();
+            return;
         }
-
-        // Периодическая проверка раз в 10 секунд
-        while (!m_impl->shutdownRequested) {
-            for (int k = 0; k < 100 && !m_impl->shutdownRequested; ++k) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            if (!m_impl->shutdownRequested) {
+        m_impl->statusThread = std::thread([this]() {
+            const auto waitUnlessStopping = [this](std::chrono::milliseconds duration) {
+                std::unique_lock<std::mutex> lock(m_impl->statusWaitMutex);
+                return m_impl->statusWaitCv.wait_for(lock, duration, [this]() {
+                    return m_impl->shutdownRequested.load();
+                });
+            };
+            for (int i = 0; i < 30 && !m_impl->shutdownRequested; ++i) {
                 m_impl->queryStatusDirect();
+                if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy) break;
+                if (waitUnlessStopping(std::chrono::milliseconds(300))) return;
             }
-        }
+            while (!m_impl->shutdownRequested) {
+                if (waitUnlessStopping(std::chrono::milliseconds(10000))) return;
+                if (!m_impl->shutdownRequested) m_impl->queryStatusDirect();
+            }
+        });
     });
 }
 
@@ -655,24 +755,25 @@ void YandexMusicManager::shutdown() {
         m_impl->shutdownRequested = true;
         pending.swap(m_impl->tasks);
     }
-
+    m_impl->statusWaitCv.notify_all();
+    if (m_impl->initThread.joinable()) {
+        m_impl->initThread.join();
+    }
+    if (!m_impl->bridgeKey.empty() && m_impl->bridgeProcess) {
+        httpGetLocalUtf8(m_impl->bridgePort, L"/shutdown", 50, m_impl->bridgeKey);
+    }
+    if (m_impl->bridgeProcess && WaitForSingleObject(m_impl->bridgeProcess, 30) == WAIT_TIMEOUT) {
+        TerminateProcess(m_impl->bridgeProcess, 1);
+        WaitForSingleObject(m_impl->bridgeProcess, 20);
+    }
+    m_impl->closeBridgeHandles();
+    m_impl->cleanupBridgeTemp();
     if (m_impl->statusThread.joinable()) {
         m_impl->statusThread.join();
     }
-
-    // Дожидаемся всех запущенных фоновых задач: они захватывают this,
-    // поэтому объект нельзя разрушать, пока они работают.
     for (auto& task : pending) {
         if (task.thread.joinable()) task.thread.join();
     }
-
-    // Аккуратно гасим именно свой мост (если он это умеет), затем закрываем
-    // Job Object — он добьёт процесс моста, если тот не успел выйти сам.
-    if (!m_impl->bridgeKey.empty()) {
-        httpGetLocalUtf8(m_impl->bridgePort, L"/shutdown", 1500, m_impl->bridgeKey);
-    }
-    m_impl->closeBridgeHandles();
-
     std::lock_guard<std::mutex> lock(m_impl->taskMutex);
     m_impl->shutdownDone = true;
 }
@@ -810,7 +911,7 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
         while (!m_impl->shutdownRequested && busy && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             if (m_impl->shutdownRequested) break;
-            std::string st = httpGetLocalUtf8(m_impl->bridgePort, L"/status", 1500, m_impl->bridgeKey);
+            std::string st = httpGetLocalUtf8(m_impl->bridgePort, L"/status", 500, m_impl->bridgeKey);
             if (st.empty()) continue;
             authenticated = extractJsonBool(st, "vk_authenticated");
             user = extractJsonString(st, "vk_user");

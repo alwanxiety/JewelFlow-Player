@@ -27,7 +27,7 @@
 #include "MiniLyricsTransition.hpp"
 
 extern std::vector<TrackData> g_playlist;
-extern LyricsFetcher g_lyricsFetcher;
+extern LyricsFetcher& g_lyricsFetcher;
 extern CoverTextureCache g_coverTextures;
 extern ImFont* g_fontMain;
 extern ImFont* g_fontMainMed;

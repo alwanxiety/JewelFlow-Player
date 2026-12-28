@@ -62,10 +62,14 @@ std::wstring MetadataParser::toLowerWide(const std::wstring& str) {
 }
 
 static std::string trimString(const std::string& str) {
-    const auto first = str.find_first_not_of(" \t\r\n\0");
-    if (first == std::string::npos) return "";
-    const auto last = str.find_last_not_of(" \t\r\n\0");
-    return str.substr(first, last - first + 1);
+    const auto isTrimChar = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0';
+    };
+    size_t first = 0;
+    size_t last = str.size();
+    while (first < last && isTrimChar(static_cast<unsigned char>(str[first]))) ++first;
+    while (last > first && isTrimChar(static_cast<unsigned char>(str[last - 1]))) --last;
+    return str.substr(first, last - first);
 }
 
 static std::string sanitizeDashes(const std::string& s) {
@@ -438,6 +442,53 @@ static std::string decodeId3Lyrics(const uint8_t* payload, size_t size) {
     return decodeRawStringWithEncoding(payload + offset, size - offset, enc, false);
 }
 
+static std::string decodeId3Sylt(const uint8_t* payload, size_t size) {
+    if (!payload || size < 7) return "";
+    const uint8_t enc = payload[0];
+    const uint8_t timestampFormat = payload[4];
+    if (timestampFormat != 2) return ""; // only millisecond timestamps are convertible here
+    size_t offset = 6;
+    auto skipTerminated = [&]() {
+        if (enc == 1 || enc == 2) {
+            while (offset + 1 < size) {
+                if (payload[offset] == 0 && payload[offset + 1] == 0) { offset += 2; return; }
+                offset += 2;
+            }
+            offset = size;
+        } else {
+            while (offset < size) {
+                if (payload[offset++] == 0) return;
+            }
+        }
+    };
+    skipTerminated(); // content descriptor
+    std::string out;
+    while (offset < size) {
+        const size_t textStart = offset;
+        skipTerminated();
+        if (textStart >= size || offset > size) break;
+        const size_t textLen = offset - textStart;
+        std::string text = decodeRawStringWithEncoding(payload + textStart, textLen, enc, false);
+        if (offset + 4 > size) break;
+        const uint32_t ms = (static_cast<uint32_t>(payload[offset]) << 24) |
+                            (static_cast<uint32_t>(payload[offset + 1]) << 16) |
+                            (static_cast<uint32_t>(payload[offset + 2]) << 8) |
+                             static_cast<uint32_t>(payload[offset + 3]);
+        offset += 4;
+        if (text.empty()) continue;
+        const uint32_t totalSeconds = ms / 1000u;
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "[%02u:%02u.%02u]",
+                      static_cast<unsigned>(totalSeconds / 60u),
+                      static_cast<unsigned>(totalSeconds % 60u),
+                      static_cast<unsigned>((ms % 1000u) / 10u));
+        out += stamp;
+        out += text;
+        out.push_back('\n');
+    }
+    return out;
+}
+
 static uint32_t readSyncSafe32(const uint8_t* b) {
     return ((b[0] & 0x7F) << 21) | ((b[1] & 0x7F) << 14) | ((b[2] & 0x7F) << 7) | (b[3] & 0x7F);
 }
@@ -459,9 +510,21 @@ static uint32_t readLE32(const uint8_t* b) {
 // ---------------------------------------------------------------------------
 // ID3v2.2 / v2.3 / v2.4
 // ---------------------------------------------------------------------------
+static void offerCoverPicture(uint32_t pictureType, const uint8_t* bytes, size_t length,
+                              std::vector<uint8_t>* cover, bool& coverIsFront) {
+    if (!cover || !bytes || length == 0) return;
+    if (pictureType == 3) {
+        cover->assign(bytes, bytes + length);
+        coverIsFront = true;
+    } else if (cover->empty() && !coverIsFront) {
+        cover->assign(bytes, bytes + length);
+    }
+}
+
 static void parseId3TagData(const uint8_t* data, size_t tagSize, uint8_t version, uint8_t flags,
-                            TrackData& track, std::vector<uint8_t>* coverOut) {
+                            TrackData& track, std::vector<uint8_t>* coverOut, bool& coverIsFront) {
     const bool v22 = (version == 2);
+    bool hasUslt = false;
     const size_t frameHeaderSize = v22 ? 6 : 10;
 
     size_t pos = 0;
@@ -512,18 +575,29 @@ static void parseId3TagData(const uint8_t* data, size_t tagSize, uint8_t version
         } else if (key == "TALB") {
             std::string val = decodeId3Text(fData, frameSize);
             if (!val.empty()) track.album = val;
-        } else if (key == "USLT" || key == "SYLT") {
+        } else if (key == "USLT") {
             std::string lyr = decodeId3Lyrics(fData, frameSize);
-            if (!lyr.empty()) track.embeddedLyrics = lyr;
-        } else if ((key == "APIC" || (v22 && key == "PIC")) && coverOut && coverOut->empty() && frameSize > 16) {
+            if (!lyr.empty()) {
+                track.embeddedLyrics = std::move(lyr);
+                hasUslt = true;
+            }
+        } else if (key == "SYLT") {
+            if (!hasUslt) {
+                std::string lyr = decodeId3Sylt(fData, frameSize);
+                if (!lyr.empty()) track.embeddedLyrics = std::move(lyr);
+            }
+        } else if ((key == "APIC" || (v22 && key == "PIC")) && coverOut && frameSize > 16 && !coverIsFront) {
             const bool isPic = (key == "PIC");
             const uint8_t enc = fData[0];
             size_t idx = isPic ? 5 : 1; // PIC: enc(1)+format(3)+type(1)
+            uint8_t pictureType = 0;
 
-            if (!isPic) {
+            if (isPic) {
+                pictureType = fData[4];
+            } else {
                 while (idx < frameSize && fData[idx] != 0) idx++; // MIME
                 idx++;
-                if (idx < frameSize) idx++; // picture type
+                if (idx < frameSize) pictureType = fData[idx++]; // picture type
             }
 
             if (idx < frameSize) {
@@ -535,7 +609,7 @@ static void parseId3TagData(const uint8_t* data, size_t tagSize, uint8_t version
                     idx++;
                 }
                 if (idx < frameSize) {
-                    coverOut->assign(fData + idx, fData + frameSize);
+                    offerCoverPicture(pictureType, fData + idx, frameSize - idx, coverOut, coverIsFront);
                 }
             }
         }
@@ -547,8 +621,9 @@ static void parseId3TagData(const uint8_t* data, size_t tagSize, uint8_t version
 // ---------------------------------------------------------------------------
 // FLAC (Vorbis comments + PICTURE)
 // ---------------------------------------------------------------------------
-static void readFlacPicture(std::span<const uint8_t> block, std::vector<uint8_t>& cover) {
-    if (!cover.empty() || block.size() < 32) return;
+static void readFlacPicture(std::span<const uint8_t> block, std::vector<uint8_t>& cover, bool& coverIsFront) {
+    if (block.size() < 32) return;
+    const uint32_t pictureType = readBE32(block.data());
     const uint32_t mime = readBE32(block.data() + 4);
     if (mime > block.size() - 8) return;
     block = block.subspan(8 + mime);
@@ -558,11 +633,11 @@ static void readFlacPicture(std::span<const uint8_t> block, std::vector<uint8_t>
     block = block.subspan(20 + description);
     const uint32_t length = readBE32(block.data());
     if (length > 0 && length <= block.size() - 4) {
-        cover.assign(block.begin() + 4, block.begin() + 4 + length);
+        offerCoverPicture(pictureType, block.data() + 4, length, &cover, coverIsFront);
     }
 }
 
-static void readVorbisComments(std::span<const uint8_t> data, TrackData& track, std::vector<uint8_t>* cover) {
+static void readVorbisComments(std::span<const uint8_t> data, TrackData& track, std::vector<uint8_t>* cover, bool& coverIsFront) {
     if (data.size() < 8) return;
     const uint32_t vendor = readLE32(data.data());
     if (vendor > data.size() - 8) return;
@@ -579,27 +654,27 @@ static void readVorbisComments(std::span<const uint8_t> data, TrackData& track, 
         if (equal == std::string_view::npos) continue;
         std::string key(comment.substr(0, equal));
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-        if (!cover && key == "METADATA_BLOCK_PICTURE") continue;
+        if (key == "METADATA_BLOCK_PICTURE" && (!cover || coverIsFront)) continue;
         const std::string value = trimString(std::string(comment.substr(equal + 1)));
         if (value.empty()) continue;
         if (key == "TITLE") track.title = sanitizeDashes(value);
         else if (key == "ARTIST") track.artist = sanitizeDashes(value);
         else if (key == "ALBUM") track.album = sanitizeDashes(value);
         else if (key == "LYRICS" || key == "UNSYNCEDLYRICS") track.embeddedLyrics = value;
-        else if (key == "METADATA_BLOCK_PICTURE" && cover && cover->empty()) {
+        else if (key == "METADATA_BLOCK_PICTURE" && cover) {
             const auto encodedSize = static_cast<DWORD>(value.size());
             DWORD length = 0;
             if (CryptStringToBinaryA(value.data(), encodedSize, CRYPT_STRING_BASE64, nullptr, &length, nullptr, nullptr)) {
                 std::vector<uint8_t> picture(length);
                 if (CryptStringToBinaryA(value.data(), encodedSize, CRYPT_STRING_BASE64, picture.data(), &length, nullptr, nullptr)) {
-                    readFlacPicture(std::span(picture).first(length), *cover);
+                    readFlacPicture(std::span(picture).first(length), *cover, coverIsFront);
                 }
             }
         }
     }
 }
 
-static void parseFlacTags(std::ifstream& file, TrackData& track, std::vector<uint8_t>* coverOut) {
+static void parseFlacTags(std::ifstream& file, TrackData& track, std::vector<uint8_t>* coverOut, bool& coverIsFront) {
     file.seekg(4, std::ios::beg);
     bool isLast = false;
     while (!isLast && file.good()) {
@@ -616,11 +691,11 @@ static void parseFlacTags(std::ifstream& file, TrackData& track, std::vector<uin
             continue;
         }
 
-        if (blockType == 4 || (blockType == 6 && coverOut && coverOut->empty())) {
+        if (blockType == 4 || (blockType == 6 && coverOut && !coverIsFront)) {
             std::vector<uint8_t> buf(blockLen);
             if (file.read(reinterpret_cast<char*>(buf.data()), blockLen)) {
-                if (blockType == 4) readVorbisComments(buf, track, coverOut);
-                else readFlacPicture(buf, *coverOut);
+                if (blockType == 4) readVorbisComments(buf, track, coverOut, coverIsFront);
+                else readFlacPicture(buf, *coverOut, coverIsFront);
             }
         } else {
             file.seekg(blockLen, std::ios::cur);
@@ -631,7 +706,7 @@ static void parseFlacTags(std::ifstream& file, TrackData& track, std::vector<uin
 // ---------------------------------------------------------------------------
 // OGG Vorbis comments
 // ---------------------------------------------------------------------------
-static void parseOggVorbisTags(std::ifstream& file, TrackData& track, std::vector<uint8_t>* cover) {
+static void parseOggVorbisTags(std::ifstream& file, TrackData& track, std::vector<uint8_t>* cover, bool& coverIsFront) {
     file.clear();
     file.seekg(0, std::ios::beg);
     std::vector<uint8_t> packet;
@@ -658,7 +733,7 @@ static void parseOggVorbisTags(std::ifstream& file, TrackData& track, std::vecto
 
             if (packet.size() < 7 || std::memcmp(packet.data() + 1, "vorbis", 6) != 0) return;
             if (identificationRead) {
-                if (packet[0] == 3) readVorbisComments(std::span(packet).subspan(7), track, cover);
+                if (packet[0] == 3) readVorbisComments(std::span(packet).subspan(7), track, cover, coverIsFront);
                 return;
             }
             if (packet[0] != 1) return;
@@ -806,6 +881,7 @@ static void parseAudioTagsAndCover(const fs::path& path, TrackData& track, std::
     file.read(reinterpret_cast<char*>(header), sizeof(header));
     const std::streamsize got = file.gcount();
 
+    bool coverIsFront = false;
     if (got >= 3 && std::memcmp(header, "ID3", 3) == 0) {
         const uint8_t version = header[3];
         const uint8_t flags = header[5];
@@ -815,17 +891,17 @@ static void parseAudioTagsAndCover(const fs::path& path, TrackData& track, std::
         file.clear();
         file.seekg(10, std::ios::beg); // тело ID3-тега начинается сразу после 10-байтового заголовка
         if (!file.read(reinterpret_cast<char*>(tagData.data()), tagSize)) return;
-        parseId3TagData(tagData.data(), tagSize, version, flags, track, coverOut);
+        parseId3TagData(tagData.data(), tagSize, version, flags, track, coverOut, coverIsFront);
         return;
     }
 
     if (got >= 4 && std::memcmp(header, "fLaC", 4) == 0) {
-        parseFlacTags(file, track, coverOut);
+        parseFlacTags(file, track, coverOut, coverIsFront);
         return;
     }
 
     if (got >= 4 && std::memcmp(header, "OggS", 4) == 0) {
-        parseOggVorbisTags(file, track, coverOut);
+        parseOggVorbisTags(file, track, coverOut, coverIsFront);
         return;
     }
 

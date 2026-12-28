@@ -62,6 +62,7 @@ private:
     void trim();
 
     std::unordered_map<std::wstring, Texture, PathHash, std::equal_to<>> m_textures;
+    std::unordered_map<std::wstring, uint8_t> m_failedAttempts;
     std::array<GLuint, 5> m_placeholders{};
     size_t m_textureBytes = 0;
     uint64_t m_frame = 0;

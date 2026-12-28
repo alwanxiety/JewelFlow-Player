@@ -16,6 +16,7 @@
 #include "StoragePaths.hpp"
 #include "StorageMigration.hpp"
 #include "LrcUtils.hpp"
+#include "TextUtils.hpp"
 #include <winsqlite/winsqlite3.h>
 
 #include <chrono>
@@ -771,6 +772,24 @@ int main(int argc, char** argv) {
     }
 
     {
+        // LRC parser preserves bracketed text and rejects malformed timestamps/offsets.
+        const auto bracketed = LyricsFetcher::parseRawLyrics("[00:01.20][Chorus] hello\n[00:02.00] world\n", "TEST");
+        CHECK(bracketed.status == LyricsStatus::FoundSynced);
+        CHECK(bracketed.lines.size() == 2);
+        CHECK(bracketed.lines[0].text == "[Chorus] hello");
+        CHECK(std::abs(bracketed.lines[0].timeSec - 1.2f) < 0.01f);
+
+        const auto malformed = LyricsFetcher::parseRawLyrics("[01:02.03.04] bad\n[offset:500abc]\n[00:03,50] good\n", "TEST");
+        CHECK(malformed.status == LyricsStatus::FoundSynced);
+        CHECK(malformed.lines.size() == 1);
+        CHECK(malformed.lines[0].text == "good");
+        CHECK(std::abs(malformed.lines[0].timeSec - 3.5f) < 0.01f);
+
+        CHECK(TextUtils::trimCopy(std::string(" xyz\0", 5)) == "xyz");
+        CHECK(TextUtils::trimCopy(std::string("\0 xyz \0", 7)) == "xyz");
+    }
+
+    {
         // Cyrillic case-insensitive matching and media search casing.
         using namespace LyricsMatch;
         const std::string amnesiaUpper = "\xD0\x90\xD0\xBC\xD0\xBD\xD0\xB5\xD0\xB7\xD0\xB8\xD1\x8F";
@@ -942,6 +961,7 @@ int main(int argc, char** argv) {
         writeBytes(exe / L"lyrics_cache" / (std::wstring(oldHash.begin(), oldHash.end()) + L".lrc"),
             "[by:JewelFlow]\n[manual:1]\n[00:01.00] Manual lyric\n");
         writeBytes(exe / L"normalization-cache-v2.txt",
+            "15\t100\t0.7\t" + toUtf8(ymOld.wstring()) + "\n" +
             "15\t123\t0.8\t" + toUtf8(ymOld.wstring()) + "\n");
 
         // Legacy SQLite index with full WAL support and old path key.
@@ -1036,6 +1056,8 @@ int main(int argc, char** argv) {
 
         const std::string norm = readBytes(root / L"Cache" / L"Normalization" / L"normalization-cache-v2.txt");
         CHECK(norm.find(toUtf8(newYm.wstring())) != std::string::npos);
+        CHECK(norm.find("15\t123\t0.8\t") != std::string::npos);
+        CHECK(norm.find("15\t100\t0.7\t") == std::string::npos);
 
         {
             const std::string dbUtf8 = toUtf8((root / L"Database" / L"library-index.sqlite").wstring());

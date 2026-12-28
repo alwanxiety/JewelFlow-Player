@@ -9,10 +9,14 @@
 namespace TextUtils {
 
 inline std::string trimCopy(const std::string& s) {
-    auto first = s.find_first_not_of(" \t\r\n\0");
-    if (first == std::string::npos) return "";
-    auto last = s.find_last_not_of(" \t\r\n\0");
-    return s.substr(first, last - first + 1);
+    const auto isTrimChar = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0';
+    };
+    size_t first = 0;
+    size_t last = s.size();
+    while (first < last && isTrimChar(static_cast<unsigned char>(s[first]))) ++first;
+    while (last > first && isTrimChar(static_cast<unsigned char>(s[last - 1]))) --last;
+    return s.substr(first, last - first);
 }
 
 inline std::string urlEncodeUtf8(const std::string& value) {
