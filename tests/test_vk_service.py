@@ -396,3 +396,58 @@ class VKAuthCookiePersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VKAuthPlaywrightLazyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.data_dir = Path(self._tmp.name)
+        self.service = VKService(data_dir=self.data_dir, diag=FakeDiag())
+        self.account = 0
+        self.authenticate_result = None
+        self.refresh_error = None
+        self.refresh_result = None
+        service = self.service
+        service.auth.has_session = lambda: True
+        service.auth.session_file = self.data_dir / "session.json"
+        service.auth.session_file.write_text("{}", encoding="utf-8")
+        service.auth.refresh_from_browser = self._refresh
+        service.client.authenticate = self._authenticate
+        service.client.account_id = None
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _authenticate(self):
+        return self.authenticate_result
+
+    def _refresh(self, callback):
+        if self.refresh_error is not None:
+            raise self.refresh_error
+        return self.refresh_result
+
+    def test_missing_playwright_marks_needed_without_expiring(self):
+        self.refresh_error = VKError("AUTH_NO_PLAYWRIGHT", "playwright missing", stage="auth")
+        self.service._auth_checked = False
+        self.service._verify_session()
+        state = self.service.status()
+        self.assertTrue(state["playwright_needed"])
+        self.assertFalse(state["authenticated"])
+        self.assertFalse(self.service._auth_checked)
+        self.assertTrue(state["message"])
+
+    def test_playwright_ready_retries_and_clears_flag(self):
+        self.refresh_error = VKError("AUTH_NO_PLAYWRIGHT", "playwright missing", stage="auth")
+        self.service._auth_checked = False
+        self.service._verify_session()
+        self.assertTrue(self.service.status()["playwright_needed"])
+        self.refresh_error = None
+        self.refresh_result = 42
+        self.service.status(playwright_ready=True)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (not self.service._auth_checked or self.service._auth_checking):
+            time.sleep(0.01)
+        state = self.service.status(playwright_ready=True)
+        self.assertFalse(state["playwright_needed"])
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(self.service.client.account_id, 42)

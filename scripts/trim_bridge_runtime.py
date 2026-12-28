@@ -13,11 +13,7 @@ remove_dirs = [
     playwright / "driver" / "package" / "lib" / "tools" / "skills",
 ]
 remove_files = [
-    playwright / "driver" / "LICENSE",
     playwright / "driver" / "README.md",
-    playwright / "driver" / "ThirdPartyNotices.txt",
-    playwright / "driver" / "package" / "LICENSE",
-    playwright / "driver" / "package" / "NOTICE",
     playwright / "driver" / "package" / "README.md",
     playwright / "driver" / "package" / "index.d.ts",
 ]

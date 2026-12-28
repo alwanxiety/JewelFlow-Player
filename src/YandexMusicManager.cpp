@@ -459,6 +459,7 @@ struct YandexMusicManager::Impl {
     std::string vkUserName;
     std::string vkAuthMessage;
     std::atomic<bool> isVkAuthBusy{false};
+    std::atomic<bool> vkPlaywrightNeeded{false};
     std::atomic<uint64_t> authEpoch{0};
     mutable std::mutex authMutex;
 
@@ -664,9 +665,11 @@ struct YandexMusicManager::Impl {
         }
     }
 
-    void queryStatusDirect() {
+    void queryStatusDirect(bool playwrightReady = false) {
         const uint64_t epoch = authEpoch.load();
-        std::string json = httpGetLocalUtf8(bridgePort, L"/status", 100, bridgeKey);
+        std::string json = httpGetLocalUtf8(bridgePort,
+                                            playwrightReady ? L"/status?vk_playwright_ready=1" : L"/status",
+                                            100, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning.store(true);
             bool auth = extractJsonBool(json, "authenticated");
@@ -675,6 +678,7 @@ struct YandexMusicManager::Impl {
             std::string vkUser = extractJsonString(json, "vk_user");
             std::string vkMessage = extractJsonString(json, "vk_message");
             bool vkBusy = extractJsonBool(json, "vk_busy");
+            bool vkNeed = extractJsonBool(json, "vk_playwright_needed");
             {
                 std::lock_guard<std::mutex> lock(authMutex);
                 if (authEpoch.load() == epoch) {
@@ -690,6 +694,7 @@ struct YandexMusicManager::Impl {
                 vkUserName = vkUser;
                 vkAuthMessage = vkMessage;
                 isVkAuthBusy = vkBusy;
+                vkPlaywrightNeeded = vkNeed;
             }
         }
     }
@@ -732,14 +737,36 @@ void YandexMusicManager::init(const fs::path& exeDir) {
                     return m_impl->shutdownRequested.load();
                 });
             };
+            bool playwrightExtractionAttempted = false;
+            const auto preparePlaywrightIfNeeded = [&]() {
+                if (m_impl->shutdownRequested.load() || !m_impl->isBridgeRunning.load() ||
+                    !m_impl->vkPlaywrightNeeded.load() || playwrightExtractionAttempted) {
+                    return;
+                }
+                playwrightExtractionAttempted = true;
+                if (ensureEmbeddedPlaywrightRuntime(&m_impl->shutdownRequested).empty()) {
+                    if (!m_impl->shutdownRequested.load()) {
+                        std::lock_guard<std::mutex> lock(m_impl->authMutex);
+                        m_impl->vkAuthMessage = "Не удалось подготовить компонент входа VK";
+                    }
+                } else if (!m_impl->shutdownRequested.load()) {
+                    m_impl->queryStatusDirect(true);
+                    m_impl->vkPlaywrightNeeded.store(false);
+                }
+            };
             for (int i = 0; i < 60 && !m_impl->shutdownRequested; ++i) {
                 m_impl->queryStatusDirect();
-                if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy) break;
+                preparePlaywrightIfNeeded();
+                if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy &&
+                    !m_impl->vkPlaywrightNeeded.load()) break;
                 if (waitUnlessStopping(std::chrono::milliseconds(i < 20 ? 50 : 300))) return;
             }
             while (!m_impl->shutdownRequested) {
                 if (waitUnlessStopping(std::chrono::milliseconds(10000))) return;
-                if (!m_impl->shutdownRequested) m_impl->queryStatusDirect();
+                if (!m_impl->shutdownRequested) {
+                    m_impl->queryStatusDirect();
+                    preparePlaywrightIfNeeded();
+                }
             }
         });
     });

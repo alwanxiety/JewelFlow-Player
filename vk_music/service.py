@@ -183,6 +183,7 @@ class VKService:
         self._account_id: Optional[int] = None
         self._user_name = ""
         self._auth_message = ""
+        self._playwright_needed = False
         self._covers: "OrderedDict[str, str]" = OrderedDict()
         self._cover_urls: "OrderedDict[str, str]" = OrderedDict()
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -199,6 +200,7 @@ class VKService:
                 "user": self._user_name,
                 "message": self._auth_message,
                 "busy": self._auth_checking or self._login_running,
+                "playwright_needed": self._playwright_needed,
             }
 
     def _verify_session(self) -> None:
@@ -209,6 +211,7 @@ class VKService:
         ok = False
         account = None
         message = ""
+        playwright_needed = False
         try:
             if self.auth.has_session():
                 old = self.client.account_id
@@ -226,8 +229,19 @@ class VKService:
                                 probe.close()
                             except Exception:
                                 pass
-                    account = self.auth.refresh_from_browser(probe_cookies)
-                    if account:
+                    try:
+                        account = self.auth.refresh_from_browser(probe_cookies)
+                    except VKError as exc:
+                        if getattr(exc, "code", "") == "AUTH_NO_PLAYWRIGHT":
+                            self.client.account_id = old
+                            playwright_needed = True
+                            message = "Подготовка компонента входа VK..."
+                        else:
+                            raise
+                    if playwright_needed:
+                        ok = False
+                        account = None
+                    elif account:
                         self.client.account_id = account
                         ok = True
                     else:
@@ -242,6 +256,16 @@ class VKService:
             ok = False
             message = sanitize(str(exc)) or "Не удалось проверить сессию VK"
         with self._lock:
+            if playwright_needed:
+                self._playwright_needed = True
+                self._auth_checked = False
+                self._auth_checking = False
+                self._authenticated = False
+                self._account_id = None
+                self._user_name = ""
+                self._auth_message = message
+                return
+            self._playwright_needed = False
             self._auth_checked = True
             self._auth_checking = False
             self._authenticated = ok
@@ -249,17 +273,22 @@ class VKService:
             self._user_name = f"VK ID {account}" if ok and account else ""
             self._auth_message = message
 
-    def status(self, verify: bool = False) -> dict[str, Any]:
+    def status(self, verify: bool = False, playwright_ready: bool = False) -> dict[str, Any]:
         if verify:
             with self._lock:
                 self._auth_checked = False
+                self._playwright_needed = False
             with self._lock:
                 self._auth_checking = True
             self._verify_session()
         else:
             start = False
             with self._lock:
-                if not self._auth_checked and not self._auth_checking and not self._login_running:
+                if playwright_ready:
+                    self._playwright_needed = False
+                    self._auth_checked = False
+                if (not self._auth_checked and not self._auth_checking and
+                        not self._login_running and not self._playwright_needed):
                     try:
                         has = self.auth.session_file.exists()
                     except Exception:
@@ -269,6 +298,7 @@ class VKService:
                         start = True
                     else:
                         self._auth_checked = True
+                        self._playwright_needed = False
             if start:
                 threading.Thread(target=self._verify_session, daemon=True).start()
         return self._auth_state()
@@ -278,6 +308,7 @@ class VKService:
             if self._login_running:
                 return self._auth_state()
             self._login_running = True
+            self._playwright_needed = False
             self._auth_message = "Открываю окно входа VK..."
             event = threading.Event()
             self._login_cancel_event = event
@@ -324,6 +355,7 @@ class VKService:
             with self._lock:
                 self.client = probe
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._authenticated = True
                 self._account_id = account
                 self._user_name = f"VK ID {account}"
@@ -331,14 +363,17 @@ class VKService:
         except AuthCancelled as exc:
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_message = sanitize(exc.message) or "Вход отменён"
         except VKError as exc:
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_message = sanitize(exc.message) or "Не удалось войти в VK"
         except Exception as exc:
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_message = sanitize(str(exc)) or "Не удалось войти в VK"
         finally:
             with self._lock:
@@ -364,6 +399,7 @@ class VKService:
             self.auth.save_session(self.auth.cookies(), account)
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = True
                 self._account_id = account
@@ -374,6 +410,7 @@ class VKService:
             message = sanitize(exc.message) or "Не удалось подключить VK"
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = False
                 self._account_id = None
@@ -384,6 +421,7 @@ class VKService:
             message = sanitize(str(exc)) or "Не удалось подключить VK"
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = False
                 self._auth_message = message
@@ -396,6 +434,7 @@ class VKService:
             finally:
                 self.client = VKClient(self.auth, self.diag)
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = False
                 self._account_id = None
@@ -408,6 +447,7 @@ class VKService:
     def _mark_expired(self) -> None:
         with self._lock:
             self._auth_checked = True
+            self._playwright_needed = False
             self._auth_checking = False
             self._authenticated = False
             self._account_id = None
@@ -422,6 +462,7 @@ class VKService:
             if not self.auth.has_session():
                 with self._lock:
                     self._auth_checked = True
+                    self._playwright_needed = False
                     self._auth_checking = False
                     self._auth_message = "Файл сессии VK не выбран"
                 raise AuthRequired("Требуется авторизация VK: выберите файл сессии")
@@ -431,6 +472,7 @@ class VKService:
                 raise AuthRequired("Сессия VK истекла. Выберите файл сессии заново.")
             with self._lock:
                 self._auth_checked = True
+                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = True
                 self._account_id = account

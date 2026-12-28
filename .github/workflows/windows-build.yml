@@ -27,7 +27,9 @@ jobs:
           ./scripts/install-byedpi.ps1
           ./scripts/install-zapret.ps1
           python -m pip install -r requirements.txt
-          python -m PyInstaller --noconfirm --onedir --noconsole --clean --collect-all playwright ym_bridge.py
+          python -m PyInstaller --noconfirm --onedir --noconsole --clean --collect-all playwright --exclude-module cryptography ym_bridge.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/trim_bridge_runtime.py dist/ym_bridge
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Configure

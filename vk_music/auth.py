@@ -241,8 +241,12 @@ class AuthManager:
         try:
             from playwright.sync_api import Error as PWError
             from playwright.sync_api import sync_playwright
-        except Exception:
-            return None
+        except Exception as exc:
+            raise VKError(
+                "AUTH_NO_PLAYWRIGHT",
+                "Playwright не установлен для обновления VK",
+                stage="auth",
+            ) from exc
         context = None
         try:
             with sync_playwright() as p:

@@ -1103,7 +1103,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path == "/status":
-            vk_state = VK_SERVICE.status()
+            vk_state = VK_SERVICE.status(playwright_ready=(query.get("vk_playwright_ready", [""])[0] == "1"))
             with CLIENT_LOCK:
                 self.send_json({
                     "status": "ok",
@@ -1114,6 +1114,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "vk_user": vk_state.get("user", ""),
                     "vk_message": vk_state.get("message", ""),
                     "vk_busy": bool(vk_state.get("busy")),
+                    "vk_playwright_needed": bool(vk_state.get("playwright_needed")),
                     "bridge_version": BRIDGE_VERSION,
                     "pid": os.getpid(),
                     "features": ["tag", "shutdown", "soundcloud", "vk"],
