@@ -243,11 +243,30 @@ bool isCoverFile(const std::wstring& path) {
 void collectFilesRecursive(const std::wstring& dir, std::vector<std::wstring>& out) {
     std::error_code ec;
     if (!fs::is_directory(fs::path(dir), ec)) return;
-    for (fs::recursive_directory_iterator it(fs::path(dir), fs::directory_options::skip_permission_denied, ec),
-         end; it != end; it.increment(ec)) {
-        if (ec) { ec.clear(); continue; }
-        std::error_code fec;
-        if (it->is_regular_file(fec)) out.push_back(it->path().wstring());
+    std::vector<std::wstring> pending;
+    pending.push_back(dir);
+    while (!pending.empty()) {
+        std::wstring current = std::move(pending.back());
+        pending.pop_back();
+        std::wstring pattern = current;
+        if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') pattern.push_back(L'\\');
+        pattern.push_back(L'*');
+        WIN32_FIND_DATAW data{};
+        HANDLE handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                         FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+            std::wstring full = current;
+            if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full.push_back(L'\\');
+            full += data.cFileName;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) pending.push_back(std::move(full));
+            } else if (!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                out.push_back(std::move(full));
+            }
+        } while (FindNextFileW(handle, &data));
+        FindClose(handle);
     }
 }
 
@@ -429,7 +448,6 @@ void collectLegacySources(const StoragePaths::Layout& layout, const std::wstring
     if (fs::is_directory(fs::path(exeLyrics))) lyricsDirs.push_back(exeLyrics);
     const std::wstring rootLyrics = (fs::path(layout.dataRoot) / L"lyrics_cache").wstring();
     if (fs::is_directory(fs::path(rootLyrics))) lyricsDirs.push_back(rootLyrics);
-    if (fs::is_directory(fs::path(layout.cacheLyrics))) lyricsDirs.push_back(layout.cacheLyrics);
 
     for (const auto& rd : runtimeDirs) {
         dirsToScanAudio.push_back((fs::path(rd) / L"yandex_cache").wstring());
@@ -564,8 +582,13 @@ std::string sha256FileForTest(const std::wstring& path) {
 }
 
 std::string fileStampString(const std::wstring& path) {
-    if (!fileExists(path)) return "0\t0\t0";
-    return "1\t" + std::to_string(fileSize(path)) + "\t" + std::to_string(fileMtime(path));
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return "0\t0\t0";
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return "0\t0\t0";
+    const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    const int64_t mtime = (static_cast<int64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                          info.ftLastWriteTime.dwLowDateTime;
+    return "1\t" + std::to_string(size) + "\t" + std::to_string(mtime);
 }
 
 std::string legacySourcesFingerprint(const std::vector<std::wstring>& audioSources,
@@ -614,12 +637,10 @@ std::string legacySourcesFingerprint(const std::vector<std::wstring>& audioSourc
     return out;
 }
 
-bool migrationFastPathValid(const StoragePaths::Layout& layout, const std::wstring& exeDir,
-                            const std::vector<std::wstring>& keySources,
-                            const std::string& currentFingerprint) {
+bool loadMigrationMarker(const StoragePaths::Layout& layout, const std::wstring& exeDir,
+                         std::unordered_map<std::string, std::string>& fields) {
     const std::wstring markerPath = layout.migrationJournal + L".complete";
     if (!fileExists(markerPath) || !fileExists(layout.migrationJournal)) return false;
-    std::unordered_map<std::string, std::string> fields;
     std::istringstream in(readTextFile(markerPath));
     std::string line;
     while (std::getline(in, line)) {
@@ -628,21 +649,69 @@ bool migrationFastPathValid(const StoragePaths::Layout& layout, const std::wstri
         if (eq == std::string::npos) continue;
         fields[line.substr(0, eq)] = line.substr(eq + 1);
     }
-    if (fields["version"] != "1") return false;
+    const auto version = fields["version"];
+    if (version != "1" && version != "2") return false;
     if (fields["data_root"] != StoragePaths::normalizePathKey(layout.dataRoot)) return false;
     if (fields["exe_dir"] != StoragePaths::normalizePathKey(exeDir)) return false;
     if (fields["journal"] != fileStampString(layout.migrationJournal)) return false;
-    if (fields["sources"] != currentFingerprint) return false;
+    return true;
+}
+
+bool fastPathCommonValid(const StoragePaths::Layout& layout, const std::wstring& exeDir,
+                         const std::vector<std::wstring>& keySources) {
     if (!fileExists(layout.bridgeKeyFile) && !keySources.empty()) return false;
     const std::wstring legacyDb = (fs::path(exeDir) / L"library-index.sqlite").wstring();
     if (!fileExists(layout.databaseFile) && fileExists(legacyDb)) return false;
     return true;
 }
 
+bool migrationFastPathValid(const StoragePaths::Layout& layout, const std::wstring& exeDir,
+                            const std::vector<std::wstring>& keySources,
+                            const std::string& currentFingerprint,
+                            const std::unordered_map<std::string, std::string>& fields) {
+    if (fields.at("version") != "2") return false;
+    if (fields.at("sources") != currentFingerprint) return false;
+    return fastPathCommonValid(layout, exeDir, keySources);
+}
+
+// One-time migration from v1 marker: previous fingerprint included current Cache/Lyrics,
+// so verify discovered legacy entries against the completed journal instead of rescanning it.
+bool migrationLegacyFastPathValid(const StoragePaths::Layout& layout, const std::wstring& exeDir,
+                                  const std::vector<std::wstring>& keySources,
+                                  const std::vector<std::wstring>& audioSources,
+                                  const std::vector<std::wstring>& coverSources,
+                                  const std::vector<std::wstring>& lyricsDirs) {
+    if (!fastPathCommonValid(layout, exeDir, keySources)) return false;
+    Journal journal;
+    journal.load(layout.migrationJournal);
+    if (journal.lastStatus != "success") return false;
+    auto sourceDone = [&](const std::wstring& source) {
+        const auto it = journal.entries.find(StoragePaths::normalizePathKey(source));
+        if (it == journal.entries.end() || !it->second.done || it->second.target.empty()) return false;
+        if (!fileExists(it->second.target)) return false;
+        return fileSize(source) == it->second.size && fileSize(it->second.target) == it->second.size;
+    };
+    for (const auto& source : audioSources) {
+        if (!sourceDone(source)) return false;
+    }
+    for (const auto& source : coverSources) {
+        if (!sourceDone(source)) return false;
+    }
+    for (const auto& dir : lyricsDirs) {
+        std::vector<std::wstring> files;
+        collectFilesRecursive(dir, files);
+        for (const auto& file : files) {
+            const std::wstring name = fs::path(file).filename().wstring();
+            if (!fileExists((fs::path(layout.cacheLyrics) / name).wstring())) return false;
+        }
+    }
+    return true;
+}
+
 void writeMigrationFastPathMarker(const StoragePaths::Layout& layout, const std::wstring& exeDir,
                                   const std::string& sourceFingerprint) {
     std::string marker;
-    marker += "version=1\n";
+    marker += "version=2\n";
     marker += "data_root=" + StoragePaths::normalizePathKey(layout.dataRoot) + "\n";
     marker += "exe_dir=" + StoragePaths::normalizePathKey(exeDir) + "\n";
     marker += "journal=" + fileStampString(layout.migrationJournal) + "\n";
@@ -722,9 +791,19 @@ Report run(const Options& options) {
 
     const std::string currentSourceFingerprint = legacySourcesFingerprint(audioSources, coverSources, lyricsDirs, keySources);
     if (!report.dryRun) {
-        if (migrationFastPathValid(layout, exeDir, keySources, currentSourceFingerprint)) {
-            report.success = true;
-            return report;
+        std::unordered_map<std::string, std::string> markerFields;
+        const bool markerHeaderValid = loadMigrationMarker(layout, exeDir, markerFields);
+        if (markerHeaderValid) {
+            if (migrationFastPathValid(layout, exeDir, keySources, currentSourceFingerprint, markerFields)) {
+                report.success = true;
+                return report;
+            }
+            if (markerFields["version"] == "1" &&
+                migrationLegacyFastPathValid(layout, exeDir, keySources, audioSources, coverSources, lyricsDirs)) {
+                writeMigrationFastPathMarker(layout, exeDir, currentSourceFingerprint);
+                report.success = true;
+                return report;
+            }
         }
         std::error_code markerEc;
         fs::remove(layout.migrationJournal + L".complete", markerEc);

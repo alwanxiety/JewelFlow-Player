@@ -125,16 +125,32 @@ static fs::path getSavedPlaylistPath() {
     return fs::path(StoragePaths::layout().playlistFile);
 }
 
+static std::unordered_set<std::wstring> g_savedPlaylistPaths;
+static std::vector<std::wstring> g_missingSavedPlaylistPaths;
+
+void forgetSavedPlaylistPath(const std::wstring& path) {
+    g_savedPlaylistPaths.erase(path);
+    g_missingSavedPlaylistPaths.erase(
+        std::remove(g_missingSavedPlaylistPaths.begin(), g_missingSavedPlaylistPaths.end(), path),
+        g_missingSavedPlaylistPaths.end());
+}
+
 void savePlaylistToDisk() {
     std::vector<std::wstring> paths;
-    paths.reserve(g_playlist.size() + g_pendingLoadQueue.size());
+    paths.reserve(g_playlist.size() + g_pendingLoadQueue.size() + g_missingSavedPlaylistPaths.size());
+    std::unordered_set<std::wstring> written;
     for (const auto& t : g_playlist) {
         paths.push_back(t.widePath);
+        written.insert(t.widePath);
     }
     for (const auto& wp : g_pendingLoadQueue) {
         const auto known = g_trackPaths.find(wp);
         if (known == g_trackPaths.end() || known->second >= 0) continue;
         paths.push_back(wp);
+        written.insert(wp);
+    }
+    for (const auto& wp : g_missingSavedPlaylistPaths) {
+        if (written.insert(wp).second) paths.push_back(wp);
     }
     g_playlistWriter.save(getSavedPlaylistPath(), std::move(paths));
     g_playlistSaveAt = 0.0;
@@ -386,7 +402,9 @@ void applyFetchedCover(const CoverResult& item, double now, double& lastActiveTi
 
 static bool enqueueTrackForLoad(const std::wstring& path, bool fromSavedPlaylist = false) {
     const auto normalized = normalizedTrackPath(path);
-    if (normalized.empty() || (!fromSavedPlaylist && !isSupportedAudioExt(normalized)) ||
+    if (normalized.empty()) return false;
+    if (fromSavedPlaylist) g_savedPlaylistPaths.insert(normalized);
+    if ((!fromSavedPlaylist && !isSupportedAudioExt(normalized)) ||
         !g_trackPaths.try_emplace(normalized, -1).second) return false;
     g_pendingLoadQueue.push_back(normalized);
     g_libraryLoader.addFile(normalized);
@@ -474,11 +492,19 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
         if (known == g_trackPaths.end() || known->second >= 0) continue;
         if (!result.track) {
             if (result.path == g_pendingRestorePath) g_pendingRestorePath.clear();
+            if (g_savedPlaylistPaths.contains(result.path) &&
+                std::find(g_missingSavedPlaylistPaths.begin(), g_missingSavedPlaylistPaths.end(), result.path) ==
+                    g_missingSavedPlaylistPaths.end()) {
+                g_missingSavedPlaylistPaths.push_back(result.path);
+            }
             g_trackPaths.erase(known);
             if (!download.empty()) showNotice("Не удалось открыть скачанный трек: " + download.mapped().title);
             continue;
         }
         const int index = static_cast<int>(g_playlist.size());
+        g_missingSavedPlaylistPaths.erase(
+            std::remove(g_missingSavedPlaylistPaths.begin(), g_missingSavedPlaylistPaths.end(), result.path),
+            g_missingSavedPlaylistPaths.end());
         if (!download.empty()) applyDownloadedMetadata(*result.track, download.mapped());
         appendTrack(std::move(*result.track));
         if (!download.empty()) {

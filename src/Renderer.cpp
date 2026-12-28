@@ -804,6 +804,7 @@ void main() {
 
 static GLuint compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
+    if (!s) return 0;
     glShaderSource(s, 1, &src, nullptr);
     glCompileShader(s);
     GLint ok = 0;
@@ -812,12 +813,16 @@ static GLuint compile(GLenum type, const char* src) {
         char log[512];
         glGetShaderInfoLog(s, sizeof(log), nullptr, log);
         std::cerr << "Shader compile error: " << log << std::endl;
+        glDeleteShader(s);
+        return 0;
     }
     return s;
 }
 
 static GLuint linkProgram(GLuint vs, GLuint fs, const char* name) {
+    if (!vs || !fs) return 0;
     GLuint prog = glCreateProgram();
+    if (!prog) return 0;
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
     glLinkProgram(prog);
@@ -828,6 +833,8 @@ static GLuint linkProgram(GLuint vs, GLuint fs, const char* name) {
         char log[1024];
         glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
         std::cerr << "Shader link error (" << name << "): " << log << std::endl;
+        glDeleteProgram(prog);
+        return 0;
     }
     return prog;
 }
@@ -1252,12 +1259,16 @@ void Renderer::buildGeometry() {
     glEnableVertexAttribArray(2);
 }
 
-void Renderer::init() {
+bool Renderer::init() {
     glEnable(GL_MULTISAMPLE);
     m_invalidateFramebuffer = loadInvalidateFramebufferProc();
     compileShaders();
+    if (!m_bgShader || !m_caseShader || !m_caseOpaqueShader || !m_shadowShader || !m_fxaaShader) {
+        return false;
+    }
     buildGeometry();
     resize(1380, 800);
+    return true;
 }
 
 glm::vec2 Renderer::getBoxBottomScreenPos(int slotIndex, float hoverWeight, float shelfScroll) const {

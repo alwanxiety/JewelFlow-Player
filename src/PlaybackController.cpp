@@ -93,8 +93,33 @@ void invalidatePreloadState() {
 }
 
 void syncShuffleStateForList(const std::vector<int>& list) {
+    if (!g_isShuffle) {
+        g_shuffleNavigator.setShuffleEnabled(false, {}, {}, getRng());
+        return;
+    }
     const auto pool = poolFromList(list);
-    g_shuffleNavigator.setShuffleEnabled(g_isShuffle, pool, navigationCurrentId(), getRng());
+    g_shuffleNavigator.setShuffleEnabled(true, pool, navigationCurrentId(), getRng());
+}
+
+int previewNextTrackIndex(const std::vector<int>& activeList, bool allowWrap);
+
+void validatePreloadForNavigation() {
+    if (g_preload.path.empty()) return;
+    int candidateIdx = -1;
+    if (g_preload.loopMode == LoopMode::Track) {
+        candidateIdx = g_activePlayingTrack;
+    } else {
+        const auto* list = getNavigationList();
+        if (!list || list->empty()) {
+            invalidatePreloadState();
+            return;
+        }
+        candidateIdx = previewNextTrackIndex(*list, g_preload.loopMode == LoopMode::All);
+    }
+    if (candidateIdx < 0 || candidateIdx >= static_cast<int>(g_playlist.size()) ||
+        g_playlist[candidateIdx].widePath != g_preload.path) {
+        invalidatePreloadState();
+    }
 }
 
 int previewNextTrackIndex(const std::vector<int>& activeList, bool allowWrap) {
@@ -367,19 +392,19 @@ bool navigatePrevTrack(AudioEngine& audio) {
 }
 
 void notifyPlaybackLibraryChanged() {
-    std::vector<std::wstring> fullPool;
-    fullPool.reserve(g_playlist.size());
-    for (const auto& tr : g_playlist) fullPool.push_back(tr.widePath);
-    g_shuffleNavigator.onLibraryChanged(fullPool);
-    invalidatePreloadState();
-    const auto* list = getNavigationList();
-    if (list) syncShuffleStateForList(*list);
+    static size_t lastLibrarySize = 0;
+    if (g_playlist.size() < lastLibrarySize) {
+        std::vector<std::wstring> fullPool;
+        fullPool.reserve(g_playlist.size());
+        for (const auto& tr : g_playlist) fullPool.push_back(tr.widePath);
+        g_shuffleNavigator.onLibraryChanged(fullPool);
+    }
+    lastLibrarySize = g_playlist.size();
+    validatePreloadForNavigation();
 }
 
 void notifyPlaybackNavigationChanged() {
-    invalidatePreloadState();
-    const auto* list = getNavigationList();
-    if (list) syncShuffleStateForList(*list);
+    validatePreloadForNavigation();
 }
 
 void syncPlaybackNavigationState() {

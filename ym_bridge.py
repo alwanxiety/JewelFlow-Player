@@ -1463,7 +1463,7 @@ def main():
                 print(f"[ym_bridge] Yandex client startup failed: {type(exc).__name__}", file=sys.stderr)
         threading.Thread(target=_startup_yandex_client, daemon=True).start()
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.02)
     except KeyboardInterrupt:
         pass
     finally:

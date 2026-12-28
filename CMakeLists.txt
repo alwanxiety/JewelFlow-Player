@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.4.7 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.4.8 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -92,6 +92,8 @@ add_executable(JewelPlayer WIN32
         src/SmtcManager.cpp
         src/YandexMusicManager.cpp
         src/EmbeddedRuntime.cpp
+        src/lzma/LzmaDec.c
+        src/lzma/Lzma2Dec.c
         src/ui/UIComponents.cpp
         src/ui/MetadataEditorUI.cpp
         src/ui/LyricsUI.cpp
@@ -198,7 +200,6 @@ target_link_libraries(JewelPlayer PRIVATE
         winmm
         winhttp
         crypt32
-        cabinet
         bcrypt
         ws2_32
         psapi
@@ -278,18 +279,32 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         set(runtime_bundle "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-runtime.bin")
         set(runtime_rc "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-runtime.rc")
-        file(GENERATE OUTPUT "${runtime_rc}" CONTENT "501 RCDATA \"${runtime_bundle}\"\n")
+        set(runtime_rc_content "501 RCDATA \"${runtime_bundle}\"\n")
+        set(runtime_bundle_deps "${runtime_bundle}")
         add_custom_command(OUTPUT "${runtime_bundle}"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-runtime.py"
-                "${runtime_bundle}" "${CMAKE_CURRENT_SOURCE_DIR}" ${runtime_files}
+                "${runtime_bundle}" "${CMAKE_CURRENT_SOURCE_DIR}"
+                --exclude-prefix "_internal/playwright/" ${runtime_files}
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-runtime.py" ${runtime_deps}
             VERBATIM)
-        add_custom_target(JewelFlowEmbeddedRuntime DEPENDS "${runtime_bundle}")
+        if(EXISTS "${YM_BRIDGE_ONEDIR}/_internal/playwright")
+            set(runtime_playwright_bundle "${CMAKE_CURRENT_BINARY_DIR}/jewelflow-playwright.bin")
+            add_custom_command(OUTPUT "${runtime_playwright_bundle}"
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-runtime.py"
+                    "${runtime_playwright_bundle}" "${CMAKE_CURRENT_SOURCE_DIR}"
+                    --include-prefix "_internal/playwright/" ".=dist/ym_bridge"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-runtime.py" ${runtime_deps}
+                VERBATIM)
+            string(APPEND runtime_rc_content "502 RCDATA \"${runtime_playwright_bundle}\"\n")
+            list(APPEND runtime_bundle_deps "${runtime_playwright_bundle}")
+        endif()
+        file(GENERATE OUTPUT "${runtime_rc}" CONTENT "${runtime_rc_content}")
+        add_custom_target(JewelFlowEmbeddedRuntime DEPENDS ${runtime_bundle_deps})
         add_dependencies(JewelPlayer JewelFlowEmbeddedRuntime)
-        set_source_files_properties("${runtime_rc}" PROPERTIES OBJECT_DEPENDS "${runtime_bundle}")
+        set_source_files_properties("${runtime_rc}" PROPERTIES OBJECT_DEPENDS "${runtime_bundle_deps}")
         target_sources(JewelPlayer PRIVATE "${runtime_rc}")
     else()
-        message(WARNING "dist/ym_bridge/ym_bridge.exe not found. The release will have no embedded music bridge.")
+        message(FATAL_ERROR "Release build requires an embedded music bridge: dist/ym_bridge/ym_bridge.exe or dist/ym_bridge.exe not found.")
     endif()
 
     set(_pkg_commands

@@ -46,6 +46,7 @@ public:
     static GLuint uploadPreparedCover(const PreparedCover& cover);
     static GLuint uploadTextureFromMemory(const unsigned char* data, int size, glm::vec3* outAccent);
     static GLuint uploadTextureFromFile(const std::wstring& path, glm::vec3* outAccent);
+    static PreparedCover prepareFallbackCover(const glm::vec3& accent);
     static GLuint createFallbackCoverTexture(const glm::vec3& accent);
     static PreparedCover rasterizeCoverBadge(const std::wstring& artist, const std::wstring& title);
     static GLuint uploadCoverBadge(const PreparedCover& badge);

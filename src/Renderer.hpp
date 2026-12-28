@@ -23,7 +23,7 @@ public:
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    void init();
+    bool init();
     void resize(int width, int height);
     // Освобождает GL-ресурсы. Должен вызываться до glfwTerminate(),
     // пока контекст OpenGL ещё жив. Идемпотентен.

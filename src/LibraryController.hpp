@@ -33,6 +33,7 @@ struct PendingDownloadAnalysis {
 std::filesystem::path getExeDir();
 void savePlaylistToDisk();
 void queuePlaylistFromDisk();
+void forgetSavedPlaylistPath(const std::wstring& path);
 void addPathOrDirectory(const std::filesystem::path& p);
 bool pollLibraryLoader(AudioEngine& audio, double now);
 bool rebuildVisibleIndicesIfNeeded();

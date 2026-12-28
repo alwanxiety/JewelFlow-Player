@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <span>
 #include <string_view>
@@ -18,8 +19,9 @@
 class CoverTextureCache {
 public:
     using Prepare = std::function<PreparedCover(const std::wstring&)>;
-    explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024, size_t workerCount = 1);
+    explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024, size_t workerCount = 0);
     void init();
+    void beginPlaceholderPreparation();
     void update(std::span<const std::wstring_view> paths);
     size_t textureBytesInUse() const { return m_textureBytes; }
     uint64_t revision() const { return m_revision; }
@@ -64,6 +66,8 @@ private:
     std::unordered_map<std::wstring, Texture, PathHash, std::equal_to<>> m_textures;
     std::unordered_map<std::wstring, uint8_t> m_failedAttempts;
     std::array<GLuint, 5> m_placeholders{};
+    std::array<std::future<PreparedCover>, 5> m_placeholderJobs;
+    bool m_placeholderStarted = false;
     size_t m_textureBytes = 0;
     uint64_t m_frame = 0;
     uint64_t m_revision = 0;

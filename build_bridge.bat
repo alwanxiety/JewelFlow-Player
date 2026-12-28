@@ -20,7 +20,10 @@ if not exist "%PY%" (
 )
 
 echo Using: %PY%
-"%PY%" -m PyInstaller --onedir --noconfirm --noconsole --clean --collect-all playwright ym_bridge.py
+"%PY%" -m PyInstaller --onedir --noconfirm --noconsole --clean --collect-all playwright --exclude-module cryptography ym_bridge.py
+if errorlevel 1 goto :build_failed
+"%PY%" scripts\trim_bridge_runtime.py dist\ym_bridge
+if errorlevel 1 goto :build_failed
 
 if exist dist\ym_bridge\ym_bridge.exe (
     if exist cmake-build-release\_internal rmdir /s /q cmake-build-release\_internal
@@ -33,3 +36,7 @@ if exist dist\ym_bridge\ym_bridge.exe (
 )
 
 pause
+
+:build_failed
+pause
+exit /b 1

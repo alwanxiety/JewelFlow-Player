@@ -48,6 +48,7 @@
 #include <future>
 #include <stdexcept>
 #include <utility>
+#include <optional>
 
 #include "AudioEngine.hpp"
 #include "Animation.hpp"
@@ -74,6 +75,7 @@
 #include "PlaybackController.hpp"
 #include "StoragePaths.hpp"
 #include "StorageMigration.hpp"
+#include "FontAtlasCache.hpp"
 
 namespace fs = std::filesystem;
 
@@ -457,14 +459,22 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     }
 }
 
-static void loadSettingsFromDisk(AudioEngine& audio) {
+struct AudioSettingsValues {
+    std::optional<float> volume;
+    std::optional<LoopMode> loopMode;
+    std::optional<bool> crossfade;
+    std::optional<bool> audioEnhance;
+    std::optional<bool> volumeNormalization;
+    std::optional<bool> muted;
+};
+
+static AudioSettingsValues readSettingsFromDisk() {
+    AudioSettingsValues values;
     std::ifstream in(getSavedSettingsPath(), std::ios::binary);
     if (!in.is_open() && !StoragePaths::isIsolatedMode()) {
         in.open((getExeDir() / L"settings.cfg"), std::ios::binary);
     }
-    if (!in.is_open()) return;
-    bool hasMute = false;
-    bool loadedMuted = false;
+    if (!in.is_open()) return values;
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -473,11 +483,11 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
         std::string key = line.substr(0, eq);
         std::string val = line.substr(eq + 1);
         try {
-            if (key == "volume") audio.setVolume(std::stof(val));
+            if (key == "volume") values.volume = std::stof(val);
             else if (key == "shuffle") g_isShuffle = (std::stoi(val) != 0);
             else if (key == "loop") {
                 int lm = std::clamp(std::stoi(val), 0, 2);
-                audio.setLoopMode(static_cast<LoopMode>(lm));
+                values.loopMode = static_cast<LoopMode>(lm);
             } else if (key == "lastTrack") {
                 g_pendingRestoreTrack = std::stoi(val);
             } else if (key == "lastTrackPath") {
@@ -499,23 +509,30 @@ static void loadSettingsFromDisk(AudioEngine& audio) {
             } else if (key == "sortShelfByArtist") {
                 g_sortShelfByArtist = (val == "1");
             } else if (key == "crossfade") {
-                audio.setCrossfadeEnabled(std::stoi(val) != 0);
+                values.crossfade = (std::stoi(val) != 0);
             } else if (key == "audioEnhance" || key == "crystalizer" || key == "limiter") {
-                audio.setAudioEnhanceEnabled(std::stoi(val) != 0);
+                values.audioEnhance = (std::stoi(val) != 0);
             } else if (key == "volumeNormalization") {
-                audio.setVolumeNormalizationEnabled(std::stoi(val) != 0);
+                values.volumeNormalization = (std::stoi(val) != 0);
             } else if (key == "miniKaraoke") {
                 g_miniLyricsEnabled = (std::stoi(val) != 0);
             } else if (key == "edgeArrows") {
                 g_edgeArrowsEnabled = (std::stoi(val) != 0);
             } else if (key == "mute") {
-                loadedMuted = (std::stoi(val) != 0);
-                hasMute = true;
+                values.muted = (std::stoi(val) != 0);
             }
         } catch (...) {}
     }
-    // Mute ????????? ????? ?????? volume, ????? setVolume ?? ??????? ???.
-    if (hasMute) audio.setMuted(loadedMuted);
+    return values;
+}
+
+static void applyAudioSettings(AudioEngine& audio, const AudioSettingsValues& values) {
+    if (values.volume) audio.setVolume(*values.volume);
+    if (values.loopMode) audio.setLoopMode(*values.loopMode);
+    if (values.crossfade) audio.setCrossfadeEnabled(*values.crossfade);
+    if (values.audioEnhance) audio.setAudioEnhanceEnabled(*values.audioEnhance);
+    if (values.volumeNormalization) audio.setVolumeNormalizationEnabled(*values.volumeNormalization);
+    if (values.muted) audio.setMuted(*values.muted);
 }
 
 // Запускает фоновый автопоиск текста для трека (LRCLIB Synced -> LRCLIB Plain -> Genius)
@@ -1007,6 +1024,7 @@ static void registerJewelFlowAppIdentity() {
 
 int runApplication() {
     AppLog("=== JewelFlow Starting ===");
+    g_coverTextures.beginPlaceholderPreparation();
     StoragePaths::initializeFromProcess();
     const bool isolatedMode = StoragePaths::isIsolatedMode();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1053,8 +1071,7 @@ int runApplication() {
     StorageMigration::Options migrationOptions;
     StorageMigration::Report migrationReport;
     if (!isolatedMode) {
-        std::thread migrationThread([&]() { migrationReport = StorageMigration::run(migrationOptions); });
-        migrationThread.join();
+        migrationReport = StorageMigration::run(migrationOptions);
     }
     std::string startupNotice;
     if (!isolatedMode && migrationReport.errors > 0) {
@@ -1087,13 +1104,40 @@ int runApplication() {
         }
     }
 
+    const AudioSettingsValues audioSettings = readSettingsFromDisk();
     AudioEngine audio;
-    audio.init();
-    loadSettingsFromDisk(audio);
+    bool audioInitOk = false;
+    std::thread audioInitThread([&]() { audioInitOk = audio.init(); });
     queuePlaylistFromDisk();
+    auto preloadFonts = []() {
+        std::unordered_map<std::string, std::vector<unsigned char>> result;
+        result.reserve(8);
+        for (const char* path : {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf",
+                                 "C:\\Windows\\Fonts\\seguisb.ttf", "C:\\Windows\\Fonts\\seguisym.ttf"}) {
+            std::ifstream in(fs::path(path), std::ios::binary | std::ios::ate);
+            if (!in) continue;
+            const std::streamoff size = in.tellg();
+            if (size <= 0 || size > 64 * 1024 * 1024) continue;
+            std::vector<unsigned char> bytes(static_cast<size_t>(size));
+            in.seekg(0);
+            if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) continue;
+            result.emplace(path, std::move(bytes));
+        }
+        return result;
+    };
+    auto fontPreloadFuture = std::async(std::launch::async, preloadFonts);
+    const fs::path fontAtlasCachePath = fs::path(StoragePaths::layout().cacheRoot) / L"ui-font-atlas.bin";
+    auto fontAtlasPreloadFuture = std::async(std::launch::async, [fontAtlasCachePath]() {
+        return FontAtlasCache::PreloadFile(fontAtlasCachePath);
+    });
 
     if (!glfwInit()) {
+        if (audioInitThread.joinable()) audioInitThread.join();
+        YandexMusicManager::instance().shutdown();
+        MessageBoxW(nullptr, L"Не удалось инициализировать графическую подсистему (GLFW).",
+                    L"JewelFlow Player", MB_OK | MB_ICONERROR);
         timeEndPeriod(1);
+        CoUninitialize();
         return -1;
     }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
@@ -1105,11 +1149,17 @@ int runApplication() {
 
     GLFWwindow* window = glfwCreateWindow(1380, 800, "JewelFlow Player v" JEWELFLOW_VERSION, nullptr, nullptr);
     if (!window) {
+        if (audioInitThread.joinable()) audioInitThread.join();
+        YandexMusicManager::instance().shutdown();
+        MessageBoxW(nullptr, L"Не удалось создать окно OpenGL 3.3. Проверьте драйвер видеокарты.",
+                    L"JewelFlow Player", MB_OK | MB_ICONERROR);
         glfwTerminate();
         timeEndPeriod(1);
+        CoUninitialize();
         return -1;
     }
 
+    YandexMusicManager::instance().init(getExeDir());
     HWND hwnd = glfwGetWin32Window(window);
     if (!isolatedMode) applyJewelFlowWindowIdentity(hwnd);
     applyWindows11FrameStyle(hwnd);
@@ -1128,19 +1178,49 @@ int runApplication() {
     glfwSwapInterval(1);
     glfwSetDropCallback(window, dropCallback);
     glfwSetScrollCallback(window, scrollCallback);
+    glfwSetWindowCloseCallback(window, [](GLFWwindow* w) { glfwHideWindow(w); });
     glfwSetWindowRefreshCallback(window, [](GLFWwindow*) { g_windowNeedsRedraw = true; });
     glfwSetFramebufferSizeCallback(window, [](GLFWwindow*, int, int) { g_windowNeedsRedraw = true; });
-    gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress) || !GLAD_GL_VERSION_3_3) {
+        if (audioInitThread.joinable()) audioInitThread.join();
+        MessageBoxW(nullptr, L"Не удалось загрузить OpenGL 3.3. Обновите драйвер видеокарты.",
+                    L"JewelFlow Player", MB_OK | MB_ICONERROR);
+        SmtcManager::instance().shutdown();
+        YandexMusicManager::instance().shutdown();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        timeEndPeriod(1);
+        CoUninitialize();
+        return -1;
+    }
     glEnable(GL_MULTISAMPLE);
 
     glClearColor(0.04f, 0.045f, 0.06f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glfwSwapBuffers(window);
 
-    YandexMusicManager::instance().init(getExeDir());
     g_lyricsFetcher.setDownloadedLyricsProvider([](const std::wstring& path) {
         return YandexMusicManager::instance().fetchDownloadedLyrics(path);
     });
+    if (audioInitThread.joinable()) audioInitThread.join();
+    if (audioInitOk) {
+        applyAudioSettings(audio, audioSettings);
+    } else {
+        const std::string audioError = "Не удалось инициализировать аудиодвижок — звук отключён";
+        if (startupNotice.empty()) startupNotice = audioError;
+        else startupNotice += " / " + audioError;
+    }
+
+    auto shutdownGraphicsStartup = [&]() {
+        SmtcManager::instance().shutdown();
+        YandexMusicManager::instance().shutdown();
+        g_lyricsFetcher.requestStop();
+        g_coverFetcher.requestStop();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        timeEndPeriod(1);
+        CoUninitialize();
+    };
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1173,6 +1253,14 @@ int runApplication() {
         const char* bPath = fs::exists(fontBoldPath) ? fontBoldPath : fontPath;
         const char* sbPath = fs::exists(fontSemiboldPath) ? fontSemiboldPath : bPath;
 
+        auto fontDataCache = fontPreloadFuture.get();
+        const auto fontDataFor = [&](const char* path) -> const std::vector<unsigned char>* {
+            const std::string key = path ? path : "";
+            if (key.empty()) return nullptr;
+            const auto existing = fontDataCache.find(key);
+            return existing == fontDataCache.end() ? nullptr : &existing->second;
+        };
+
         // Единый растеризатор для всех шрифтов интерфейса: обычный hinting и
         // нативная растеризация 1:1. RasterizerDensity > 1 рассчитан на
         // соответствующее увеличение framebuffer scale; при 1:1 он даёт
@@ -1192,11 +1280,27 @@ int runApplication() {
                 "#" + std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ranges)));
             const auto cached = fontCache.find(cacheKey);
             if (cached != fontCache.end()) return cached->second;
-            ImFont* font = io.Fonts->AddFontFromFileTTF(path, size, &uiFontConfig, ranges);
+            const auto* bytes = fontDataFor(path);
+            if (!bytes || bytes->empty()) return nullptr;
+            ImFontConfig fontConfig = uiFontConfig;
+            fontConfig.FontDataOwnedByAtlas = false;
+            if (path) {
+                strncpy_s(fontConfig.Name, path, _TRUNCATE);
+            }
+            ImFont* font = io.Fonts->AddFontFromMemoryTTF(
+                const_cast<unsigned char*>(bytes->data()), static_cast<int>(bytes->size()),
+                size, &fontConfig, ranges);
             if (font && hasSymbolFont) {
-                ImFontConfig mergeConfig = uiFontConfig;
-                mergeConfig.MergeMode = true;
-                io.Fonts->AddFontFromFileTTF(symbolFontPath, size, &mergeConfig, musicRanges);
+                const auto* symbolBytes = fontDataFor(symbolFontPath);
+                if (symbolBytes && !symbolBytes->empty()) {
+                    ImFontConfig mergeConfig = uiFontConfig;
+                    mergeConfig.MergeMode = true;
+                    mergeConfig.FontDataOwnedByAtlas = false;
+                    strncpy_s(mergeConfig.Name, symbolFontPath, _TRUNCATE);
+                    io.Fonts->AddFontFromMemoryTTF(
+                        const_cast<unsigned char*>(symbolBytes->data()),
+                        static_cast<int>(symbolBytes->size()), size, &mergeConfig, musicRanges);
+                }
             }
             fontCache.emplace(cacheKey, font);
             return font;
@@ -1266,12 +1370,39 @@ int runApplication() {
         g_fontLyricsActiveLargeBold = g_fontMainBold;
     }
 
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
-    ImGui_ImplOpenGL3_Init("#version 330");
-    if (ImGui_ImplOpenGL3_CreateDeviceObjects()) {
-        // The GL texture keeps the bitmap. Keep font sources for a possible rebuild.
-        io.Fonts->ClearTexData();
+    const bool imguiGlfwReady = ImGui_ImplGlfw_InitForOpenGL(window, true);
+    const bool imguiGlReady = imguiGlfwReady && ImGui_ImplOpenGL3_Init("#version 330");
+    if (!imguiGlfwReady || !imguiGlReady) {
+        MessageBoxW(nullptr, L"Не удалось инициализировать интерфейс ImGui.",
+                    L"JewelFlow Player", MB_OK | MB_ICONERROR);
+        if (imguiGlReady) ImGui_ImplOpenGL3_Shutdown();
+        if (imguiGlfwReady) ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        shutdownGraphicsStartup();
+        return -1;
     }
+    const uint64_t fontAtlasKey = FontAtlasCache::ComputeKey(*io.Fonts);
+    bool fontAtlasCached = false;
+    {
+        FontAtlasCache::PreloadedCache preloadedAtlas = fontAtlasPreloadFuture.get();
+        fontAtlasCached = FontAtlasCache::TryLoadPreloaded(*io.Fonts, fontAtlasKey, preloadedAtlas);
+    }
+    if (!fontAtlasCached) {
+        if (io.Fonts->Build()) {
+            FontAtlasCache::Save(*io.Fonts, fontAtlasKey, fontAtlasCachePath);
+        }
+    }
+    if (!ImGui_ImplOpenGL3_CreateDeviceObjects()) {
+        MessageBoxW(nullptr, L"Не удалось создать графические ресурсы ImGui.",
+                    L"JewelFlow Player", MB_OK | MB_ICONERROR);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        shutdownGraphicsStartup();
+        return -1;
+    }
+    // The GL texture keeps the bitmap. Keep font sources for a possible rebuild.
+    io.Fonts->ClearTexData();
 
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 20.0f;
@@ -1288,9 +1419,17 @@ int runApplication() {
     io.SetClipboardTextFn = AppSetClipboardText;
 
     Renderer renderer;
-    renderer.init();
+    if (!renderer.init()) {
+        MessageBoxW(nullptr, L"Не удалось инициализировать рендерер JewelFlow. Проверьте драйвер видеокарты.",
+                    L"JewelFlow Player", MB_OK | MB_ICONERROR);
+        renderer.shutdown();
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        shutdownGraphicsStartup();
+        return -1;
+    }
     g_coverTextures.init();
-
     renderer.setAAMode(g_savedAAMode);
     renderer.setReflectionsEnabled(g_savedReflections);
     renderer.setParallaxEnabled(g_savedParallax);
@@ -1387,6 +1526,7 @@ int runApplication() {
             g_texTracked.erase(g_texTracked.begin() + index);
         }
         g_trackPaths.erase(g_playlist[index].widePath);
+        forgetSavedPlaylistPath(g_playlist[index].widePath);
         MetadataParser::cleanup(g_playlist[index]);
         g_playlist.erase(g_playlist.begin() + index);
         reindexPlaylist();
@@ -2248,7 +2388,6 @@ int runApplication() {
         g_activeRenderProfiler = renderProfiler;
         int rouletteHi = g_roulette.active ? g_roulette.currentTrack : -1;
         const bool visibleTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
-
         const float dockY = dockRestY + (1.0f - hudAlpha) * 45.0f * dockScale;
         const glm::vec2 dockCoverCenter(dockX + dockCoverInset + dockCoverSize * 0.5f, dockY + dockH * 0.5f);
         const auto renderShelf = [&] {
@@ -2984,11 +3123,11 @@ int runApplication() {
 
         FrameRate frameRate = FrameRate::Paused;
         const bool caseBobbing = !g_showTrackEditor && renderer.hasVisiblePlayingCase();
-        if (isActivelyAnimating || now - lastActiveTime < 0.75 || miniLyricsAnimating ||
+        if (isActivelyAnimating || now - lastActiveTime < 0.75 ||
             fileDialog != FileDialog::None) {
             frameRate = FrameRate::Active;
-        } else if (caseBobbing || g_lyricsInspectMode || g_showSettingsWindow || g_showTrackEditor ||
-                   io.WantTextInput || now < g_noticeUntil) {
+        } else if (miniLyricsAnimating || caseBobbing || g_lyricsInspectMode || g_showSettingsWindow ||
+                   g_showTrackEditor || io.WantTextInput || now < g_noticeUntil) {
             frameRate = FrameRate::Panel;
         } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || !g_pendingLoadQueue.empty() ||
                    visibleTexturesPending || yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
@@ -3232,6 +3371,7 @@ int runApplication() {
         }
     }
 
+    glfwHideWindow(window);
     if (g_gpuQueriesInitialized && glDeleteQueries != nullptr) {
         glDeleteQueries(kGpuQueryCount, g_gpuQueries);
         g_gpuQueriesInitialized = false;

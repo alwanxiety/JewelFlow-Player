@@ -112,7 +112,7 @@ static void applyCoverTextureParams(float lodBias = 0.0f) {
 }
 
 // Определения ниже — нужны для функций, объявленных в заголовке раньше.
-static GLuint createFallbackCover(const glm::vec3& accent);
+static PreparedCover prepareFallbackCoverPixels(const glm::vec3& accent);
 
 // Общая часть: акцент по уже декодированному изображению.
 static bool computeAccentFromDecoded(const unsigned char* img, int w, int h, glm::vec3* outAccent) {
@@ -283,8 +283,12 @@ bool MetadataParser::getImageDimensions(const std::wstring& path, int* outWidth,
     return true;
 }
 
+PreparedCover MetadataParser::prepareFallbackCover(const glm::vec3& accent) {
+    return prepareFallbackCoverPixels(accent);
+}
+
 GLuint MetadataParser::createFallbackCoverTexture(const glm::vec3& accent) {
-    return createFallbackCover(accent);
+    return uploadPreparedCover(prepareFallbackCoverPixels(accent));
 }
 
 static PreparedCover decodeScaledJpeg(const std::wstring& path, bool measureAccent, int maxDimension) {
@@ -1003,7 +1007,7 @@ GLuint MetadataParser::uploadCoverBadge(const PreparedCover& badge) {
     return tex;
 }
 
-static GLuint createFallbackCover(const glm::vec3& accent) {
+static PreparedCover prepareFallbackCoverPixels(const glm::vec3& accent) {
     const int S = 256;
     std::vector<unsigned char> img(static_cast<size_t>(S) * S * 4);
     constexpr int kSamples = 3;
@@ -1144,14 +1148,13 @@ static GLuint createFallbackCover(const glm::vec3& accent) {
         }
     }
 
-    GLuint tex = 0;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
-    glGenerateMipmap(GL_TEXTURE_2D);
-    applyCoverTextureParams();
-    return tex;
+    PreparedCover cover;
+    cover.width = S;
+    cover.height = S;
+    cover.sourceWidth = S;
+    cover.sourceHeight = S;
+    cover.pixels = std::move(img);
+    return cover;
 }
 
 glm::vec3 MetadataParser::fallbackAccent(int index) {

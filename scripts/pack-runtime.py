@@ -1,51 +1,63 @@
-import ctypes
-from ctypes import wintypes
 import hashlib
+import lzma
 from pathlib import Path
 import struct
 import sys
 
 MANIFEST_NAME = ".jewel-manifest"
 MAGIC = b"JFR2"
-ALGORITHM_LZMS = 5
+ALGORITHM_LZMA2 = 6
+LZMA2_PROP = 0x16
 
 
-def compress_lzms(data: bytes) -> bytes:
-    cabinet = ctypes.WinDLL("cabinet")
-    create = cabinet.CreateCompressor
-    create.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-    create.restype = wintypes.BOOL
-    compress = cabinet.Compress
-    compress.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
-                         ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    compress.restype = wintypes.BOOL
-    close = cabinet.CloseCompressor
-    close.argtypes = [ctypes.c_void_p]
-    close.restype = wintypes.BOOL
+def compress_lzma2(data: bytes) -> bytes:
+    return lzma.compress(
+        data,
+        format=lzma.FORMAT_RAW,
+        filters=[{"id": lzma.FILTER_LZMA2, "preset": 6}],
+    )
 
-    handle = ctypes.c_void_p()
-    if not create(ALGORITHM_LZMS, None, ctypes.byref(handle)):
-        raise OSError(ctypes.GetLastError(), "CreateCompressor failed")
-    try:
-        capacity = len(data) + 1024 * 1024
-        source = ctypes.create_string_buffer(data, len(data))
-        output = ctypes.create_string_buffer(capacity)
-        written = wintypes.DWORD(0)
-        if not compress(handle, source, len(data), output, capacity, ctypes.byref(written)):
-            raise OSError(ctypes.GetLastError(), "Compress failed")
-        return output.raw[:written.value]
-    finally:
-        close(handle)
 
+RESERVED_NAMES = {
+    MANIFEST_NAME,
+    ".jewel-state",
+    ".jewel-playwright-manifest",
+    ".jewel-playwright-state",
+}
 
 output = Path(sys.argv[1])
 root = Path(sys.argv[2])
+exclude_prefixes = []
+include_prefixes = []
+items = []
+args = sys.argv[3:]
+index = 0
+while index < len(args):
+    arg = args[index]
+    if arg == "--exclude-prefix" and index + 1 < len(args):
+        exclude_prefixes.append(args[index + 1])
+        index += 2
+        continue
+    if arg == "--include-prefix" and index + 1 < len(args):
+        include_prefixes.append(args[index + 1])
+        index += 2
+        continue
+    items.append(arg)
+    index += 1
 payload_entries = []
 seen = set()
 
 
+def matches_filter(name: str) -> bool:
+    if include_prefixes:
+        return any(name.startswith(prefix) for prefix in include_prefixes)
+    return not any(name.startswith(prefix) for prefix in exclude_prefixes)
+
+
 def add_file(name: str, source: Path) -> None:
-    if name == MANIFEST_NAME:
+    if not matches_filter(name):
+        return
+    if name in RESERVED_NAMES:
         raise SystemExit(f"Reserved runtime entry: {name}")
     if name in seen:
         raise SystemExit(f"Duplicate runtime entry: {name}")
@@ -53,7 +65,7 @@ def add_file(name: str, source: Path) -> None:
     payload_entries.append((name, source.read_bytes()))
 
 
-for item in sys.argv[3:]:
+for item in items:
     name, source = item.split("=", 1)
     source_path = root / source
     if source_path.is_dir():
@@ -65,6 +77,9 @@ for item in sys.argv[3:]:
     else:
         add_file(name, source_path)
 
+if not payload_entries:
+    raise SystemExit("No runtime files matched the requested filters")
+
 payload_entries.sort(key=lambda entry: entry[0])
 manifest = "".join(
     f"{hashlib.sha256(data).hexdigest()}\t{len(data)}\t{name}\n"
@@ -74,11 +89,12 @@ payload = b"".join(
     struct.pack("<HI", len(name.encode("ascii")), len(data)) + name.encode("ascii") + data
     for name, data in payload_entries
 )
-compressed = compress_lzms(payload)
+compressed = compress_lzma2(payload)
 runtime_id = hashlib.sha256(manifest + payload).hexdigest()[:24].encode("ascii")
 header = (
     runtime_id
     + MAGIC
-    + struct.pack("<B3xIQQ", ALGORITHM_LZMS, len(manifest), len(compressed), len(payload))
+    + struct.pack("<BB2xIQQ", ALGORITHM_LZMA2, LZMA2_PROP,
+                  len(manifest), len(compressed), len(payload))
 )
 output.write_bytes(header + manifest + compressed)

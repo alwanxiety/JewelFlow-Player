@@ -668,7 +668,7 @@ struct YandexMusicManager::Impl {
         const uint64_t epoch = authEpoch.load();
         std::string json = httpGetLocalUtf8(bridgePort, L"/status", 100, bridgeKey);
         if (!json.empty()) {
-            isBridgeRunning = true;
+            isBridgeRunning.store(true);
             bool auth = extractJsonBool(json, "authenticated");
             std::string user = extractJsonString(json, "user");
             bool vkAuth = extractJsonBool(json, "vk_authenticated");
@@ -717,7 +717,7 @@ void YandexMusicManager::init(const fs::path& exeDir) {
     }
     m_impl->bridgePort = findFreeLocalPort();
     m_impl->initThread = std::thread([this]() {
-        m_impl->runtimeDir = prepareEmbeddedRuntime();
+        m_impl->runtimeDir = prepareEmbeddedRuntime(&m_impl->shutdownRequested);
         if (m_impl->shutdownRequested.load()) return;
         m_impl->launchBridgeProcess();
         if (m_impl->shutdownRequested.load()) {
@@ -732,10 +732,10 @@ void YandexMusicManager::init(const fs::path& exeDir) {
                     return m_impl->shutdownRequested.load();
                 });
             };
-            for (int i = 0; i < 30 && !m_impl->shutdownRequested; ++i) {
+            for (int i = 0; i < 60 && !m_impl->shutdownRequested; ++i) {
                 m_impl->queryStatusDirect();
                 if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy) break;
-                if (waitUnlessStopping(std::chrono::milliseconds(300))) return;
+                if (waitUnlessStopping(std::chrono::milliseconds(i < 20 ? 50 : 300))) return;
             }
             while (!m_impl->shutdownRequested) {
                 if (waitUnlessStopping(std::chrono::milliseconds(10000))) return;
@@ -760,11 +760,11 @@ void YandexMusicManager::shutdown() {
         m_impl->initThread.join();
     }
     if (!m_impl->bridgeKey.empty() && m_impl->bridgeProcess) {
-        httpGetLocalUtf8(m_impl->bridgePort, L"/shutdown", 50, m_impl->bridgeKey);
+        httpGetLocalUtf8(m_impl->bridgePort, L"/shutdown", 80, m_impl->bridgeKey);
     }
-    if (m_impl->bridgeProcess && WaitForSingleObject(m_impl->bridgeProcess, 30) == WAIT_TIMEOUT) {
+    if (m_impl->bridgeProcess && WaitForSingleObject(m_impl->bridgeProcess, 160) == WAIT_TIMEOUT) {
         TerminateProcess(m_impl->bridgeProcess, 1);
-        WaitForSingleObject(m_impl->bridgeProcess, 20);
+        WaitForSingleObject(m_impl->bridgeProcess, 30);
     }
     m_impl->closeBridgeHandles();
     m_impl->cleanupBridgeTemp();
@@ -882,6 +882,16 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
         m_impl->vkAuthMessage = "Открываю окно входа VK...";
     }
     m_impl->runAsync([this, onDone]() {
+        if (ensureEmbeddedPlaywrightRuntime(&m_impl->shutdownRequested).empty()) {
+            std::string msg = "Не удалось подготовить компонент входа VK";
+            {
+                std::lock_guard<std::mutex> lock(m_impl->authMutex);
+                m_impl->vkAuthMessage = msg;
+            }
+            m_impl->isVkAuthBusy = false;
+            if (onDone) onDone(false, msg);
+            return;
+        }
         std::string resp = httpGetLocalUtf8(m_impl->bridgePort, L"/vk/login", 15000, m_impl->bridgeKey);
         bool started = !resp.empty() && extractJsonString(resp, "status") == "ok";
         if (!started) {

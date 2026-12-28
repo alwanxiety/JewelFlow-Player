@@ -20,7 +20,7 @@ def main() -> int:
     text = replace_once(
         text,
         '#include "imgui_impl_opengl3.h"\n',
-        '#include "imgui_impl_opengl3.h"\n#include "ImGuiGLCounters.hpp"\n',
+        '#define IMGUI_IMPL_OPENGL_LOADER_CUSTOM\n#include <glad/glad.h>\n#include "imgui_impl_opengl3.h"\n#include "ImGuiGLCounters.hpp"\n',
         "include",
     )
     text = replace_once(
