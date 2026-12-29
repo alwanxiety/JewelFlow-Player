@@ -48,6 +48,8 @@ extern std::wstring g_editorLyricsApplyTrackPath;
 extern bool g_editorLyricsApplyHasText;
 extern float g_editorAnim;
 extern bool g_editorClosing;
+extern ImVec2 g_editorOriginMin;
+extern ImVec2 g_editorOriginMax;
 extern bool g_editorResumePending;
 extern int g_editorResumeTrack;
 extern float g_editorResumePos;

@@ -20,6 +20,8 @@ Layout g_layout;
 bool g_initialized = false;
 bool g_isolated = false;
 bool g_dryRun = false;
+bool g_shortcutPromptForced = false;
+int g_searchAuthHintPreview = 0;
 
 std::wstring envWide(const wchar_t* name) {
     DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
@@ -126,6 +128,8 @@ void initializeFromProcess() {
 
     bool isolatedFlag = false;
     bool dryRun = false;
+    bool shortcutPromptForced = false;
+    int searchAuthHintPreview = 0;
     std::wstring dataDirArg;
     const auto args = commandLineArgs();
     for (size_t i = 0; i < args.size(); ++i) {
@@ -134,6 +138,13 @@ void initializeFromProcess() {
             isolatedFlag = true;
         } else if (a == L"--migrate-dry-run" || a == L"--dry-run") {
             dryRun = true;
+        } else if (a == L"--shortcut-prompt" || a == L"--show-shortcut-prompt") {
+            shortcutPromptForced = true;
+        } else if (a == L"--search-auth-hint" || a == L"--auth-hint" ||
+                   a == L"--search-auth-hint=vk" || a == L"--auth-hint=vk") {
+            searchAuthHintPreview = 1;
+        } else if (a == L"--search-auth-hint=yandex" || a == L"--auth-hint=yandex") {
+            searchAuthHintPreview = 2;
         } else if (a == L"--data-dir" && i + 1 < args.size()) {
             dataDirArg = args[++i];
         } else if (a.rfind(L"--data-dir=", 0) == 0) {
@@ -159,6 +170,8 @@ void initializeFromProcess() {
 
     g_isolated = isolated;
     g_dryRun = dryRun;
+    g_shortcutPromptForced = shortcutPromptForced;
+    g_searchAuthHintPreview = searchAuthHintPreview;
     g_layout = makeLayout(root);
 
     setEnvWide(L"JEWELFLOW_DATA_DIR", g_layout.dataRoot);
@@ -193,6 +206,16 @@ bool isIsolatedMode() {
 bool isDryRunRequested() {
     std::lock_guard lock(g_mutex);
     return g_dryRun;
+}
+
+bool isShortcutPromptForced() {
+    std::lock_guard lock(g_mutex);
+    return g_shortcutPromptForced;
+}
+
+int searchAuthHintPreview() {
+    std::lock_guard lock(g_mutex);
+    return g_searchAuthHintPreview;
 }
 
 const Layout& layout() {

@@ -25,6 +25,7 @@
 #include "Renderer.hpp"
 #include "YandexMusicManager.hpp"
 #include "ApplicationState.hpp"
+#include "ui/AccountIcons.hpp"
 #include "ui/UIComponents.hpp"
 #include "SearchUI.hpp"
 
@@ -40,6 +41,10 @@ extern SearchSource g_searchSource;
 extern float g_shelfScroll;
 extern bool g_showTrackEditor;
 extern CoverTextureCache g_coverTextures;
+extern ImFont* g_fontSettingsBold;
+extern ImFont* g_fontMainBold;
+extern ImFont* g_fontMainMed;
+extern ImFont* g_fontTitleBold;
 
 std::string AppGetClipboardUtf8Clean();
 std::string formatTime(float seconds);
@@ -51,9 +56,37 @@ CoverTextureCache g_yandexThumbnails([](const std::wstring& key) {
     return path.empty() ? PreparedCover{} : MetadataParser::prepareCoverFromFile(path, false, 128);
 }, 8 * 1024 * 1024, 4);
 
+static bool searchAuthErrorLooksUnauthorized(const std::string& error) {
+    if (error.empty()) return false;
+    return error.find("401") != std::string::npos ||
+           error.find("Unauthorized") != std::string::npos ||
+           error.find("unauthorized") != std::string::npos ||
+           error.find("отклонила запрос") != std::string::npos ||
+           error.find("Проверьте подключение аккаунта") != std::string::npos ||
+           error.find("Войдите в аккаунт") != std::string::npos ||
+           error.find("войдите в аккаунт") != std::string::npos ||
+           error.find("токен") != std::string::npos ||
+           error.find("авториз") != std::string::npos;
+}
+
+static bool searchAuthErrorLooksVkAuth(const std::string& error) {
+    if (error.empty()) return false;
+    return error.find("401") != std::string::npos ||
+           error.find("VK") != std::string::npos ||
+           error.find("ВКонтакте") != std::string::npos ||
+           error.find("войдите") != std::string::npos ||
+           error.find("Войдите") != std::string::npos ||
+           error.find("авториз") != std::string::npos ||
+           error.find("сесси") != std::string::npos;
+}
+
 void resetYandexSearch() {
     g_ymLastSearchQuery.clear();
     g_ymSubmittedQuery.clear();
+    g_searchAuthFlow.hintVisible = false;
+    g_searchAuthFlow.hintService = AuthHintService::None;
+    g_searchAuthFlow.hintQuery[0] = '\0';
+    g_searchAuthFlow.hintSource = SearchSource::Local;
     YandexMusicManager::instance().clearSearchResults();
 }
 
@@ -61,7 +94,31 @@ void submitYandexSearch() {
     g_ymLastSearchQuery = g_searchQuery;
     g_onlineSearchDismissed = false;
     g_ymSubmittedQuery = g_searchQuery;
-    YandexMusicManager::instance().searchAsync(g_ymSubmittedQuery,
+    auto& ym = YandexMusicManager::instance();
+    const bool previewMatches = g_searchAuthFlow.previewService != AuthHintService::None &&
+        ((g_searchSource == SearchSource::VK && g_searchAuthFlow.previewService == AuthHintService::VK) ||
+         (g_searchSource == SearchSource::Yandex && g_searchAuthFlow.previewService == AuthHintService::Yandex));
+    if (previewMatches) {
+        ym.clearSearchResults();
+        g_searchAuthFlow.hintVisible = true;
+        g_searchAuthFlow.hintService = g_searchAuthFlow.previewService;
+        strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery), g_searchQuery, _TRUNCATE);
+        g_searchAuthFlow.hintSource = g_searchSource;
+        return;
+    }
+    if (g_searchSource == SearchSource::VK && (!ym.isVkAuthenticated() || ym.isVkSessionExpired())) {
+        ym.clearSearchResults();
+        g_searchAuthFlow.hintVisible = true;
+        g_searchAuthFlow.hintService = AuthHintService::VK;
+        strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery), g_searchQuery, _TRUNCATE);
+        g_searchAuthFlow.hintSource = SearchSource::VK;
+        return;
+    }
+    g_searchAuthFlow.hintVisible = false;
+    g_searchAuthFlow.hintService = AuthHintService::None;
+    g_searchAuthFlow.hintQuery[0] = '\0';
+    g_searchAuthFlow.hintSource = SearchSource::Local;
+    ym.searchAsync(g_ymSubmittedQuery,
         g_searchSource == SearchSource::SoundCloud, g_searchSource == SearchSource::VK);
 }
 
@@ -330,24 +387,108 @@ void drawSearchUI(const SearchUIContext& ctx) {
         }
         const bool showYandexResults = hasOnlineQuery && !g_onlineSearchDismissed;
         yandexSearchPending = false;
+        auto& searchManager = YandexMusicManager::instance();
+        const bool previewMatches = g_searchAuthFlow.previewService != AuthHintService::None &&
+            ((g_searchSource == SearchSource::VK && g_searchAuthFlow.previewService == AuthHintService::VK) ||
+             (g_searchSource == SearchSource::Yandex && g_searchAuthFlow.previewService == AuthHintService::Yandex));
+        const bool vkNeedsAuth = g_searchSource == SearchSource::VK &&
+            (!searchManager.isVkAuthenticated() || searchManager.isVkSessionExpired());
+        if (previewMatches && !g_ymSubmittedQuery.empty()) {
+            g_searchAuthFlow.hintVisible = true;
+            g_searchAuthFlow.hintService = g_searchAuthFlow.previewService;
+            strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery),
+                      g_ymSubmittedQuery.c_str(), _TRUNCATE);
+            g_searchAuthFlow.hintSource = g_searchSource;
+        }
+        if (vkNeedsAuth && !g_ymSubmittedQuery.empty()) {
+            g_searchAuthFlow.hintVisible = true;
+            g_searchAuthFlow.hintService = AuthHintService::VK;
+            strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery),
+                      g_ymSubmittedQuery.c_str(), _TRUNCATE);
+            g_searchAuthFlow.hintSource = SearchSource::VK;
+        }
+        if (!previewMatches) {
+            if (g_searchSource == SearchSource::VK && searchManager.isVkAuthenticated() && !searchManager.isVkSessionExpired()) {
+                if (g_searchAuthFlow.hintService == AuthHintService::VK) {
+                    g_searchAuthFlow.hintVisible = false;
+                    g_searchAuthFlow.hintService = AuthHintService::None;
+                    g_searchAuthFlow.hintQuery[0] = '\0';
+                }
+            } else if (g_searchSource == SearchSource::Yandex && searchManager.isAuthenticated()) {
+                if (g_searchAuthFlow.hintService == AuthHintService::Yandex) {
+                    g_searchAuthFlow.hintVisible = false;
+                    g_searchAuthFlow.hintService = AuthHintService::None;
+                    g_searchAuthFlow.hintQuery[0] = '\0';
+                }
+            }
+        }
+        const bool hintMatches = g_searchAuthFlow.hintVisible && g_searchAuthFlow.hintSource == g_searchSource &&
+            std::string_view(g_searchAuthFlow.hintQuery) == g_ymSubmittedQuery;
+        const AuthHintService activeHintService = hintMatches ? g_searchAuthFlow.hintService : AuthHintService::None;
+        const bool showAuthHint = showYandexResults && hintMatches &&
+            ((g_searchSource == SearchSource::VK && (vkNeedsAuth || previewMatches) && activeHintService == AuthHintService::VK) ||
+             (g_searchSource == SearchSource::Yandex && (!searchManager.isAuthenticated() || previewMatches) &&
+              activeHintService == AuthHintService::Yandex));
         float targetDropdownHeight = 0.0f;
         if (showYandexResults) {
             if (dropdownQuery != g_ymSubmittedQuery) {
                 dropdownQuery = g_ymSubmittedQuery;
                 resetDropdownScroll = true;
             }
-            dropdownResult = YandexMusicManager::instance().getSearchResult();
-            yandexSearchPending = dropdownResult->pending;
-            const float headerHeight = ImGui::GetTextLineHeight() + 17.0f * uiScale;
-            const float room = std::clamp(io.DisplaySize.y - searchMax.y - 24.0f * uiScale, 0.0f, 364.0f * uiScale);
-            float contentHeight = headerHeight;
-            if (!dropdownResult->tracks.empty()) {
-                contentHeight += static_cast<float>(dropdownResult->tracks.size()) * (rowH + rowGap) + 10.0f * uiScale;
-            } else if (!dropdownResult->error.empty()) {
-                contentHeight += ImGui::CalcTextSize(dropdownResult->error.c_str(), nullptr, false,
-                                                      searchMax.x - searchMin.x - 24.0f * uiScale).y + 8.0f * uiScale;
+            dropdownResult = searchManager.getSearchResult();
+            yandexSearchPending = dropdownResult && dropdownResult->pending;
+            if (!previewMatches && dropdownResult && !dropdownResult->pending && !dropdownResult->error.empty() &&
+                dropdownQuery == g_ymSubmittedQuery) {
+                const std::string& resultError = dropdownResult->error;
+                if (g_searchSource == SearchSource::Yandex && !searchManager.isAuthenticated() &&
+                    searchAuthErrorLooksUnauthorized(resultError)) {
+                    g_searchAuthFlow.hintVisible = true;
+                    g_searchAuthFlow.hintService = AuthHintService::Yandex;
+                    strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery),
+                              g_ymSubmittedQuery.c_str(), _TRUNCATE);
+                    g_searchAuthFlow.hintSource = SearchSource::Yandex;
+                } else if (g_searchSource == SearchSource::VK && searchAuthErrorLooksVkAuth(resultError)) {
+                    g_searchAuthFlow.hintVisible = true;
+                    g_searchAuthFlow.hintService = AuthHintService::VK;
+                    strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery),
+                              g_ymSubmittedQuery.c_str(), _TRUNCATE);
+                    g_searchAuthFlow.hintSource = SearchSource::VK;
+                }
             }
-            targetDropdownHeight = std::min(room, contentHeight);
+            const float room = std::clamp(io.DisplaySize.y - searchMax.y - 24.0f * uiScale, 0.0f, 364.0f * uiScale);
+            if (showAuthHint) {
+                const float panelWidth = searchMax.x - searchMin.x;
+                const float cardPad = 10.0f * uiScale;
+                const float cardIcon = 30.0f * uiScale;
+                const float cardGap = 7.0f * uiScale;
+                const float cardButtonH = 28.0f * uiScale;
+                const float wrapW = std::max(60.0f * uiScale, panelWidth - cardPad * 2.0f);
+                const char* titleText = activeHintService == AuthHintService::VK
+                    ? "Подключите VK Music"
+                    : "Подключите Яндекс Музыку";
+                const char* subtitleText = activeHintService == AuthHintService::VK
+                    ? "Войдите в аккаунт VK, чтобы искать и скачивать музыку"
+                    : "Войдите в аккаунт Яндекса для доступа ко всем возможностям сервиса";
+                ImFont* hintFont = ImGui::GetFont();
+                const float hintFontSize = hintFont->FontSize;
+                const float titleH = hintFont->CalcTextSizeA(hintFontSize, FLT_MAX, 0.0f, titleText).y;
+                const float headerH = std::max(cardIcon, titleH);
+                const float subtitleH = hintFont->CalcTextSizeA(hintFontSize, FLT_MAX, wrapW, subtitleText).y;
+                const float contentH = cardPad + headerH + cardGap + subtitleH + cardGap + cardButtonH + cardPad;
+                targetDropdownHeight = std::min(room, std::max(84.0f * uiScale, contentH));
+            } else if (dropdownResult) {
+                const float headerHeight = ImGui::GetTextLineHeight() + 17.0f * uiScale;
+                float contentHeight = headerHeight;
+                if (!dropdownResult->tracks.empty()) {
+                    contentHeight += static_cast<float>(dropdownResult->tracks.size()) * (rowH + rowGap) + 10.0f * uiScale;
+                } else if (!dropdownResult->error.empty()) {
+                    contentHeight += ImGui::CalcTextSize(dropdownResult->error.c_str(), nullptr, false,
+                                                          searchMax.x - searchMin.x - 24.0f * uiScale).y + 8.0f * uiScale;
+                }
+                targetDropdownHeight = std::min(room, contentHeight);
+            } else {
+                targetDropdownHeight = std::min(room, 38.0f * uiScale);
+            }
         }
         if (targetDropdownHeight != dropdownTarget) {
             dropdownFrom = yandexDropdownHeight;
@@ -367,10 +508,12 @@ void drawSearchUI(const SearchUIContext& ctx) {
 
         static std::vector<std::wstring_view> visibleThumbnails;
         visibleThumbnails.clear();
-        if (attachedSearch && yandexDropdownHeight >= 2.0f && dropdownResult) {
+        if (attachedSearch && yandexDropdownHeight >= 2.0f && (dropdownResult || showAuthHint)) {
             auto& yandex = YandexMusicManager::instance();
-            const auto& ymResults = dropdownResult->tracks;
-            const auto& searchError = dropdownResult->error;
+            static const std::vector<YmTrack> emptyTracks;
+            static const std::string emptyError;
+            const auto& ymResults = dropdownResult ? dropdownResult->tracks : emptyTracks;
+            const auto& searchError = dropdownResult ? dropdownResult->error : emptyError;
             const ImVec2 panelMin(searchMin.x, searchMax.y - 1.0f);
             const ImVec2 panelSize(searchMax.x - searchMin.x, std::floor(yandexDropdownHeight));
             ImGui::SetNextWindowPos(panelMin, ImGuiCond_Always);
@@ -412,6 +555,112 @@ void drawSearchUI(const SearchUIContext& ctx) {
             DrawPanelDepth(panelMin, panelMax, searchRadius, topLight,
                            std::min(yandexDropdownHeight / 30.0f, 1.0f), true);
 
+            if (showAuthHint) {
+                const ImVec4 hintInk = resultsInk(ImVec4(0.95f, 0.97f, 1.0f, 1.0f));
+                const ImVec4 accent4(topBarAcc.x, topBarAcc.y, topBarAcc.z, 1.0f);
+                const float cardPad = 10.0f * uiScale;
+                const float cardIcon = 30.0f * uiScale;
+                const float cardGap = 7.0f * uiScale;
+                const float cardButtonH = 28.0f * uiScale;
+                const char* titleText = activeHintService == AuthHintService::VK
+                    ? "Подключите VK Music"
+                    : "Подключите Яндекс Музыку";
+                const char* subtitleText = activeHintService == AuthHintService::VK
+                    ? "Войдите в аккаунт VK, чтобы искать и скачивать музыку"
+                    : "Войдите в аккаунт Яндекса для доступа ко всем возможностям сервиса";
+                ImFont* hintFont = ImGui::GetFont();
+                const float hintFontSize = hintFont->FontSize;
+                const float titleH = hintFont->CalcTextSizeA(hintFontSize, FLT_MAX, 0.0f, titleText).y;
+                const float headerH = std::max(cardIcon, titleH);
+                const float headerY = panelMin.y + cardPad;
+                const ImVec2 iconMin(panelMin.x + cardPad, headerY + (headerH - cardIcon) * 0.5f);
+                const ImVec2 iconMax(iconMin.x + cardIcon, iconMin.y + cardIcon);
+                panel->AddRectFilled(iconMin, iconMax,
+                    ImGui::ColorConvertFloat4ToU32(ImVec4(accent4.x, accent4.y, accent4.z, 0.14f)),
+                    9.0f * uiScale);
+                panel->AddRect(iconMin, iconMax, ImColor(accent4.x, accent4.y, accent4.z, 0.30f),
+                               9.0f * uiScale, 0, 1.0f);
+
+                static GLuint vkHintLogo = 0;
+                static GLuint ymHintLogo = 0;
+                GLuint logo = 0;
+                if (activeHintService == AuthHintService::VK) {
+                    if (vkHintLogo == 0) {
+                        vkHintLogo = MetadataParser::uploadTextureFromMemory(
+                            AccountIcons::kVkPng, static_cast<int>(AccountIcons::kVkPngSize), nullptr);
+                    }
+                    logo = vkHintLogo;
+                } else {
+                    if (ymHintLogo == 0) {
+                        ymHintLogo = MetadataParser::uploadTextureFromMemory(
+                            AccountIcons::kYandexMusicPng, static_cast<int>(AccountIcons::kYandexMusicPngSize), nullptr);
+                    }
+                    logo = ymHintLogo;
+                }
+                const float logoInset = 4.5f * uiScale;
+                if (logo != 0) {
+                    panel->AddImage((ImTextureID)(intptr_t)logo,
+                                    ImVec2(iconMin.x + logoInset, iconMin.y + logoInset),
+                                    ImVec2(iconMax.x - logoInset, iconMax.y - logoInset),
+                                    ImVec2(0, 1), ImVec2(1, 0), IM_COL32_WHITE);
+                } else {
+                    panel->AddCircleFilled(ImVec2((iconMin.x + iconMax.x) * 0.5f,
+                                                  (iconMin.y + iconMax.y) * 0.5f),
+                                           8.0f * uiScale, ImColor(accent4), 24);
+                }
+
+                const float textX = std::round(iconMax.x + cardGap);
+                const float titleY = std::round(headerY + (headerH - titleH) * 0.5f);
+                panel->AddText(hintFont, hintFontSize, ImVec2(textX, titleY), ImColor(hintInk), titleText);
+                const float wrapW = std::max(60.0f * uiScale, panelSize.x - cardPad * 2.0f);
+                const float subtitleY = headerY + headerH + cardGap;
+                const float subtitleH = hintFont->CalcTextSizeA(hintFontSize, FLT_MAX, wrapW, subtitleText).y;
+                panel->AddText(hintFont, hintFontSize,
+                               ImVec2(std::round(panelMin.x + cardPad), std::round(subtitleY)),
+                               ImGui::ColorConvertFloat4ToU32(muted), subtitleText, nullptr, wrapW);
+
+                const ImVec2 buttonMin(std::round(panelMin.x + cardPad), std::round(subtitleY + subtitleH + cardGap));
+                const ImVec2 buttonMax(std::round(panelMax.x - cardPad), buttonMin.y + cardButtonH);
+                ImGui::SetCursorScreenPos(buttonMin);
+                const bool loginPressed = ImGui::InvisibleButton(
+                    "##SearchAuthHintLogin", ImVec2(buttonMax.x - buttonMin.x, cardButtonH));
+                const bool loginHovered = ImGui::IsItemHovered();
+                const bool loginHeld = ImGui::IsItemActive();
+                const ImVec4 buttonBase = ImLerp(ImVec4(0.17f, 0.19f, 0.24f, 1.0f),
+                                                 ImVec4(0.82f, 0.84f, 0.88f, 1.0f), topLight);
+                const ImVec4 buttonFill = loginHeld ? ImLerp(buttonBase, accent4, 0.52f)
+                    : (loginHovered ? ImLerp(buttonBase, accent4, 0.42f) : ImLerp(buttonBase, accent4, 0.28f));
+                panel->AddRectFilled(buttonMin, buttonMax, ImColor(buttonFill), 8.0f * uiScale);
+                panel->AddRect(buttonMin, buttonMax, ImColor(accent4.x, accent4.y, accent4.z, 0.55f),
+                               8.0f * uiScale, 0, 1.0f);
+                const char* buttonLabel = "Войти в аккаунт";
+                const ImVec2 labelSize = hintFont->CalcTextSizeA(hintFontSize, FLT_MAX, 0.0f, buttonLabel);
+                panel->AddText(hintFont, hintFontSize,
+                               ImVec2(std::round(buttonMin.x + (buttonMax.x - buttonMin.x - labelSize.x) * 0.5f),
+                                      std::round(buttonMin.y + (cardButtonH - labelSize.y) * 0.5f)),
+                               ImColor(hintInk), buttonLabel);
+                if (loginHovered || loginHeld) lastActiveTime = now;
+                if (loginPressed && !g_searchAuthFlow.settingsFlow) {
+                    auto& flow = g_searchAuthFlow;
+                    flow.hintVisible = true;
+                    flow.hintService = activeHintService;
+                    strncpy_s(flow.hintQuery, sizeof(flow.hintQuery), g_ymSubmittedQuery.c_str(), _TRUNCATE);
+                    flow.hintSource = g_searchSource;
+                    flow.settingsFlow = true;
+                    flow.settingsService = activeHintService;
+                    strncpy_s(flow.settingsQuery, sizeof(flow.settingsQuery), g_ymSubmittedQuery.c_str(), _TRUNCATE);
+                    flow.settingsSource = g_searchSource;
+                    flow.closePending = false;
+                    flow.resumePending = false;
+                    flow.autoClose = activeHintService == AuthHintService::VK
+                        ? (!searchManager.isVkAuthenticated() || searchManager.isVkSessionExpired())
+                        : !searchManager.isAuthenticated();
+                    flow.scrollRequested = true;
+                    flow.highlightTime = 0.0f;
+                    g_showSettingsWindow = true;
+                    lastActiveTime = now;
+                }
+            } else if (dropdownResult) {
             ImGui::Indent(4.0f * uiScale);
             if (dropdownResult->pending) {
                 const char* pendingText = g_searchSource == SearchSource::SoundCloud ? "Поиск в SoundCloud…" :
@@ -538,6 +787,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                 }
                 ImGui::EndChild();
             }
+            }
             ImGui::End();
             ImGui::PopStyleVar(4);
             ImGui::PopStyleColor(3);
@@ -549,9 +799,8 @@ void drawSearchUI(const SearchUIContext& ctx) {
             for (const auto& arrival : g_downloadArrivals) {
                 const auto track = g_trackPaths.find(arrival.path);
                 if (track == g_trackPaths.end() || track->second < 0) continue;
-                const auto position = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), track->second);
-                if (position == g_visibleIndices.end()) continue;
-                const int slot = static_cast<int>(position - g_visibleIndices.begin());
+                const int slot = findVisibleSlot(track->second);
+                if (slot < 0) continue;
                 const glm::vec2 top = renderer.getBoxTopScreenPos(slot, 0.0f, g_shelfScroll);
                 const glm::vec2 bottom = renderer.getBoxBottomScreenPos(slot, 0.0f, g_shelfScroll);
                 const float progress = static_cast<float>((now - arrival.started) / 0.58);

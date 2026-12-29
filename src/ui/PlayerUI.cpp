@@ -115,10 +115,10 @@ void drawUnderBoxHoverPopup(const UnderBoxHoverContext& ctx) {
             auto considerHover = [&](int index) {
                 if (index < 0 || index >= static_cast<int>(g_hoverWeights.size()) ||
                     g_hoverWeights[index] <= bestHoverWeight) return;
-                const auto slot = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), index);
-                if (slot != g_visibleIndices.end() && *slot == index) {
+                const int slot = findVisibleSlot(index);
+                if (slot >= 0) {
                     bestHoverWeight = g_hoverWeights[index];
-                    bestHoverSlot = static_cast<int>(slot - g_visibleIndices.begin());
+                    bestHoverSlot = slot;
                 }
             };
             considerHover(hoverIndex);
@@ -249,14 +249,53 @@ void drawTopLeftPills(const TopPillsContext& ctx) {
             const float by = (topBarH - btnH) * 0.5f;
             glm::vec3 sAcc = renderer.getAccentAtScreenPos(glm::vec2(setPillX + bx + btnW * 0.5f, setPillY + by + btnH * 0.5f));
             ImVec4 accCol(sAcc.r, sAcc.g, sAcc.b, 1.0f);
+            if (g_settingsButtonGlow > 0.001f) {
+                const float glow = std::clamp(g_settingsButtonGlow, 0.0f, 1.0f);
+                ImDrawList* glowDrawList = ImGui::GetWindowDrawList();
+                const ImVec2 btnMin(setPillX + bx, setPillY + by);
+                const ImVec2 btnMax(btnMin.x + btnW, btnMin.y + btnH);
+                const float grow = (3.0f + (1.0f - glow) * 1.5f) * topScale;
+                const float rounding = 10.0f * topScale + grow;
+                glowDrawList->AddRectFilled(
+                    ImVec2(btnMin.x - grow, btnMin.y - grow),
+                    ImVec2(btnMax.x + grow, btnMax.y + grow),
+                    ImColor(accCol.x, accCol.y, accCol.z, 0.18f * glow), rounding);
+                glowDrawList->AddRect(
+                    ImVec2(btnMin.x - grow * 0.65f, btnMin.y - grow * 0.65f),
+                    ImVec2(btnMax.x + grow * 0.65f, btnMax.y + grow * 0.65f),
+                    ImColor(accCol.x, accCol.y, accCol.z, 0.52f * glow), rounding, 0, 1.3f * topScale);
+                const ImVec2 glowCenter((btnMin.x + btnMax.x) * 0.5f, (btnMin.y + btnMax.y) * 0.5f);
+                glowDrawList->AddCircleFilled(
+                    glowCenter, (18.0f + (1.0f - glow) * 4.0f) * topScale,
+                    ImColor(accCol.x, accCol.y, accCol.z, 0.12f * glow), 32);
+            }
 
             ImGui::SetCursorPos(ImVec2(bx, by));
             if (IconButton("##TopSettingsBtn", IconType::Settings, ImVec2(btnW, btnH), g_showSettingsWindow, accCol, 1.0f, false, 0.0f, gearLight)) {
                 g_showSettingsWindow = !g_showSettingsWindow;
                 lastActiveTime = now;
             }
-            if (ImGui::IsItemHovered()) {
-                showItemTooltip("Настройки");
+            const bool settingsHovered = ImGui::IsItemHovered();
+            const bool vkSessionExpired = YandexMusicManager::instance().isVkSessionExpired();
+            if (vkSessionExpired) {
+                const ImVec2 rmin = ImGui::GetItemRectMin();
+                const ImVec2 rmax = ImGui::GetItemRectMax();
+                const float badgeRadius = 3.6f * topScale;
+                const ImVec2 badgeCenter(rmax.x - 4.0f * topScale, rmin.y + 4.0f * topScale);
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+                drawList->AddCircleFilled(badgeCenter, badgeRadius + 0.9f * topScale, IM_COL32(18, 20, 26, 230), 20);
+                drawList->AddCircleFilled(badgeCenter, badgeRadius, IM_COL32(232, 156, 72, 255), 20);
+                const float exclaimHalf = 1.55f * topScale;
+                drawList->AddLine(ImVec2(badgeCenter.x, badgeCenter.y - exclaimHalf),
+                                  ImVec2(badgeCenter.x, badgeCenter.y + 0.35f * topScale),
+                                  IM_COL32(255, 255, 255, 255), 1.5f * topScale);
+                drawList->AddCircleFilled(ImVec2(badgeCenter.x, badgeCenter.y + 1.75f * topScale),
+                                          0.85f * topScale, IM_COL32(255, 255, 255, 255), 12);
+            }
+            if (settingsHovered) {
+                showItemTooltip(vkSessionExpired
+                    ? "Сессия VK истекла. Необходимо войти повторно"
+                    : "Настройки");
             }
         }
         ImGui::End();

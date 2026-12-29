@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from vk_music.client import ResolvedAudio
-from vk_music.diagnostics import VKError
+from vk_music.client import ResolvedAudio, VKClient
+from vk_music.diagnostics import AuthCancelled, AuthRequired, VKError
 from vk_music.models import Track
 from vk_music.service import VKService, _extension_for
 
@@ -394,60 +394,493 @@ class VKAuthCookiePersistenceTests(unittest.TestCase):
             self.assertIn("remixua", names)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class VKAuthPlaywrightLazyTests(unittest.TestCase):
+class VKServiceNetworkSafetyTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.data_dir = Path(self._tmp.name)
         self.service = VKService(data_dir=self.data_dir, diag=FakeDiag())
-        self.account = 0
-        self.authenticate_result = None
-        self.refresh_error = None
-        self.refresh_result = None
+        self.calls = 0
+        self.result = None
+        self.error = None
         service = self.service
         service.auth.has_session = lambda: True
         service.auth.session_file = self.data_dir / "session.json"
         service.auth.session_file.write_text("{}", encoding="utf-8")
-        service.auth.refresh_from_browser = self._refresh
-        service.client.authenticate = self._authenticate
-        service.client.account_id = None
+
+        outer = self
+
+        class AuthClient:
+            account_id = None
+
+            def authenticate(self):
+                outer.calls += 1
+                if outer.error is not None:
+                    raise outer.error
+                return outer.result
+
+            def require_auth(self):
+                if self.account_id is None:
+                    raise AuthRequired()
+                return self.account_id
+
+            def close(self):
+                pass
+
+        service.client = AuthClient()
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _authenticate(self):
-        return self.authenticate_result
+    def test_status_never_calls_network(self):
+        self.result = 42
+        self.service.status()
+        self.service.status()
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.service.status()["authenticated"])
+        self.assertFalse(self.service.status()["session_expired"])
 
-    def _refresh(self, callback):
-        if self.refresh_error is not None:
-            raise self.refresh_error
-        return self.refresh_result
-
-    def test_missing_playwright_marks_needed_without_expiring(self):
-        self.refresh_error = VKError("AUTH_NO_PLAYWRIGHT", "playwright missing", stage="auth")
-        self.service._auth_checked = False
-        self.service._verify_session()
+    def test_expired_session_marks_once_and_stops_retries(self):
+        self.result = None
+        with self.assertRaises(AuthRequired):
+            self.service._ensure_authenticated()
+        self.assertEqual(self.calls, 1)
         state = self.service.status()
-        self.assertTrue(state["playwright_needed"])
+        self.assertTrue(state["session_expired"])
         self.assertFalse(state["authenticated"])
-        self.assertFalse(self.service._auth_checked)
-        self.assertTrue(state["message"])
+        with self.assertRaises(AuthRequired):
+            self.service._ensure_authenticated()
+        self.assertEqual(self.calls, 1)
 
-    def test_playwright_ready_retries_and_clears_flag(self):
-        self.refresh_error = VKError("AUTH_NO_PLAYWRIGHT", "playwright missing", stage="auth")
-        self.service._auth_checked = False
-        self.service._verify_session()
-        self.assertTrue(self.service.status()["playwright_needed"])
-        self.refresh_error = None
-        self.refresh_result = 42
-        self.service.status(playwright_ready=True)
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and (not self.service._auth_checked or self.service._auth_checking):
-            time.sleep(0.01)
-        state = self.service.status(playwright_ready=True)
-        self.assertFalse(state["playwright_needed"])
+    def test_transient_error_does_not_mark_expired_or_retry_immediately(self):
+        self.error = VKError("TIMEOUT", "timeout", stage="auth", retryable=True)
+        with self.assertRaises(VKError):
+            self.service._ensure_authenticated()
+        self.assertEqual(self.calls, 1)
+        state = self.service.status()
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["authenticated"])
+        with self.assertRaises(VKError):
+            self.service._ensure_authenticated()
+        self.assertEqual(self.calls, 1)
+
+    def test_captcha_and_blocked_stop_automatic_attempts(self):
+        for code in ("CAPTCHA", "ACCOUNT_BLOCKED"):
+            with self.subTest(code=code):
+                self.service._record_vk_error(VKError(code, code, stage="auth"))
+                state = self.service.status()
+                self.assertFalse(state["session_expired"])
+                with self.assertRaises(VKError) as ctx:
+                    self.service._ensure_authenticated()
+                self.assertEqual(ctx.exception.code, "VK_STOPPED")
+                self.assertEqual(self.calls, 0)
+
+    def test_saved_session_hydrates_status_without_network(self):
+        from vk_music.auth import AuthManager
+        data_dir = Path(self._tmp.name) / "hydrate"
+        auth = AuthManager(data_dir)
+        auth.save_session([
+            {"name": "remixsid", "value": "fresh", "domain": ".vk.ru", "path": "/",
+             "expires": time.time() + 3600, "secure": True, "httpOnly": True}
+        ], 42)
+        with patch.object(VKClient, "authenticate", side_effect=AssertionError("network called")):
+            service = VKService(data_dir=data_dir, diag=FakeDiag())
+            state = service.status()
         self.assertTrue(state["authenticated"])
-        self.assertEqual(self.service.client.account_id, 42)
+        self.assertEqual(state["account_id"], 42)
+        self.assertEqual(state["user"], "VK ID 42")
+        self.assertFalse(state["session_expired"])
+        self.assertIsNone(service.client.account_id)
+        self.assertEqual(service.client.request_count, 0)
+
+    def test_logout_clears_expired_indicator(self):
+        self.service._mark_expired()
+        self.assertTrue(self.service.status()["session_expired"])
+        state = self.service.logout()
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["authenticated"])
+
+    def test_manual_login_does_not_clear_expired_before_success(self):
+        self.service._mark_expired()
+        with patch.object(self.service.auth, "login", side_effect=AuthCancelled("cancelled")):
+            state = self.service.start_browser_login()
+            self.assertTrue(state["session_expired"])
+            deadline = time.monotonic() + 2.0
+            while self.service._login_running and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertTrue(self.service.status()["session_expired"])
+
+
+class VKSearchAndRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        from vk_music.client import VKClient, _reset_rate_limit_for_tests
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.auth = VKService(data_dir=Path(self._tmp.name), diag=FakeDiag()).auth
+        self.client = VKClient(self.auth, FakeDiag())
+        self.client.account_id = 1
+        _reset_rate_limit_for_tests()
+
+    def tearDown(self):
+        from vk_music.client import _reset_rate_limit_for_tests
+        _reset_rate_limit_for_tests()
+        self.client.close()
+        self._tmp.cleanup()
+
+    def _track(self, i=0):
+        return Track(id=str(i), owner_id=1, audio_id=i, artist="a", title="t", duration=1)
+
+    def test_search_loads_next_page_only_when_needed(self):
+        first_calls = []
+        next_calls = []
+
+        def first(query, count, cancel_event=None):
+            first_calls.append((query, count))
+            return [self._track(i) for i in range(20)], "cursor", "pl", 1
+
+        def nxt(owner, playlist_id, offset, count, cancel_event=None):
+            next_calls.append((offset, count))
+            return [self._track(i) for i in range(20, 30)], None
+
+        with patch.object(self.client, "_search_first_page", side_effect=first), \
+             patch.object(self.client, "_search_next_page", side_effect=nxt):
+            res = self.client.search("q", limit=20)
+            self.assertEqual(len(res.tracks), 20)
+            self.assertEqual(len(first_calls), 1)
+            self.assertEqual(len(next_calls), 0)
+            res2 = self.client.search("q", limit=30)
+            self.assertEqual(len(res2.tracks), 30)
+            self.assertEqual(len(next_calls), 1)
+
+    def test_stale_search_is_cancelled_before_next_page(self):
+        cancel = threading.Event()
+
+        def first(query, count, cancel_event=None):
+            cancel.set()
+            return [self._track(i) for i in range(20)], "cursor", "pl", 1
+
+        with patch.object(self.client, "_search_first_page", side_effect=first), \
+             patch.object(self.client, "_search_next_page") as nxt:
+            with self.assertRaises(VKError) as ctx:
+                self.client.search("q", limit=30, cancel_event=cancel)
+            self.assertEqual(ctx.exception.code, "CANCELLED")
+            nxt.assert_not_called()
+
+    def test_retry_after_parsing(self):
+        from vk_music.client import _parse_retry_after
+        self.assertEqual(_parse_retry_after("7"), 7.0)
+        self.assertIsNotNone(_parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"))
+        self.assertIsNone(_parse_retry_after("not-a-date"))
+
+    def test_429_with_large_retry_after_stops_without_retry(self):
+        from vk_music.client import _reset_rate_limit_for_tests
+
+        class Resp:
+            status_code = 429
+            headers = {"Retry-After": "60"}
+            content = b""
+            cookies = []
+
+        class Session:
+            def request(self, *args, **kwargs):
+                return Resp()
+
+        self.client._get_session = lambda: Session()
+        _reset_rate_limit_for_tests()
+        with patch("vk_music.client._MIN_REQUEST_INTERVAL", 0.0):
+            with self.assertRaises(VKError) as ctx:
+                self.client._raw_request("GET", "https://m.vk.ru/audio", stage="auth", retries=2)
+        self.assertEqual(ctx.exception.code, "RATE_LIMITED")
+        self.assertEqual(ctx.exception.details.get("retry_after"), 60.0)
+        self.assertEqual(self.client.request_count, 1)
+
+    def test_403_structured_json_captcha_and_blocked_are_not_retried(self):
+        from vk_music.client import _reset_rate_limit_for_tests
+        cases = (
+            (b'{"error":{"error_code":14,"error_msg":"Captcha needed"}}', "CAPTCHA"),
+            (b'{"error":{"error_code":15,"error_msg":"Account is blocked for suspicious activity"}}', "ACCOUNT_BLOCKED"),
+        )
+        for body, code in cases:
+            with self.subTest(code=code):
+                class Resp:
+                    status_code = 403
+                    headers = {"Content-Type": "application/json"}
+                    content = body
+                    cookies = []
+
+                class Session:
+                    def request(self, *args, **kwargs):
+                        return Resp()
+
+                self.client.request_count = 0
+                self.client._get_session = lambda: Session()
+                _reset_rate_limit_for_tests()
+                with patch("vk_music.client._MIN_REQUEST_INTERVAL", 0.0):
+                    with self.assertRaises(VKError) as ctx:
+                        self.client._raw_request("GET", "https://m.vk.ru/audio", stage="auth", retries=2)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(self.client.request_count, 1)
+
+    def test_200_html_with_restriction_words_is_not_refused(self):
+        from vk_music.client import _reset_rate_limit_for_tests
+
+        class Resp:
+            status_code = 200
+            headers = {"Content-Type": "text/html"}
+            content = b'<html><script>captcha.php access denied account is blocked suspicious activity</script></html>'
+            cookies = []
+
+        class Session:
+            def request(self, *args, **kwargs):
+                return Resp()
+
+        self.client._get_session = lambda: Session()
+        _reset_rate_limit_for_tests()
+        with patch("vk_music.client._MIN_REQUEST_INTERVAL", 0.0):
+            resp = self.client._raw_request("GET", "https://m.vk.ru/audio", stage="auth",
+                                            retries=0, update_cookies=False)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.client.request_count, 1)
+
+    def test_failed_authenticate_does_not_rewrite_saved_cookies(self):
+        from vk_music.client import _reset_rate_limit_for_tests
+
+        class Resp200:
+            status_code = 200
+            headers = {"Content-Type": "text/html"}
+            content = b"<html>not logged in</html>"
+            cookies = []
+
+        class Resp302:
+            status_code = 302
+            headers = {"Location": "https://login.vk.ru/"}
+            content = b""
+            cookies = []
+
+        class Session:
+            def __init__(self):
+                self.responses = [Resp200(), Resp302()]
+
+            def request(self, *args, **kwargs):
+                return self.responses.pop(0)
+
+        self.client._get_session = lambda: Session()
+        _reset_rate_limit_for_tests()
+        with patch.object(self.auth, "update_from_response") as update:
+            with patch("vk_music.client._MIN_REQUEST_INTERVAL", 0.0):
+                self.assertIsNone(self.client.authenticate())
+        update.assert_not_called()
+
+    def test_successful_authenticate_uses_account_data_and_updates_cookies(self):
+        from vk_music.client import _reset_rate_limit_for_tests
+
+        class Resp:
+            status_code = 200
+            headers = {"Content-Type": "text/html"}
+            content = b'<html><script>window.vk = {"id": 123456};</script>captcha.php access denied</html>'
+            cookies = ["fresh-cookie"]
+
+        class Session:
+            def request(self, *args, **kwargs):
+                return Resp()
+
+        self.client._get_session = lambda: Session()
+        _reset_rate_limit_for_tests()
+        with patch.object(self.auth, "update_from_response") as update:
+            with patch("vk_music.client._MIN_REQUEST_INTERVAL", 0.0):
+                self.assertEqual(self.client.authenticate(), 123456)
+        self.assertEqual(self.client.account_id, 123456)
+        self.assertEqual(update.call_count, 1)
+
+    def test_manual_login_checks_same_cookies_once(self):
+        import types
+        from vk_music.auth import AuthManager
+
+        calls = []
+        cookie_state = [{"name": "remixsid", "value": "stale", "domain": ".vk.ru", "path": "/"}]
+
+        class Page:
+            def goto(self, *args, **kwargs):
+                pass
+
+            def wait_for_timeout(self, ms):
+                time.sleep(0.01)
+
+        class Context:
+            pages = [Page()]
+
+            def new_page(self):
+                return self.pages[0]
+
+            def cookies(self):
+                return list(cookie_state)
+
+            def close(self):
+                pass
+
+        class Chromium:
+            def launch_persistent_context(self, *args, **kwargs):
+                return Context()
+
+        class Playwright:
+            chromium = Chromium()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_sync_playwright():
+            return Playwright()
+
+        fake_api = types.ModuleType("playwright.sync_api")
+        fake_api.Error = Exception
+        fake_api.sync_playwright = fake_sync_playwright
+        fake_pkg = types.ModuleType("playwright")
+        fake_pkg.sync_api = fake_api
+        with patch.dict(sys.modules, {"playwright": fake_pkg, "playwright.sync_api": fake_api}):
+            auth = AuthManager(Path(self._tmp.name) / "login_auth")
+            with self.assertRaises(VKError) as ctx:
+                auth.login(lambda cookies: calls.append(cookies) or None, timeout=0.25,
+                           progress=lambda message: None)
+        self.assertEqual(ctx.exception.code, "AUTH_TIMEOUT")
+        self.assertEqual(len(calls), 1)
+
+
+    def test_successful_manual_login_saves_new_cookies(self):
+        import types
+        from vk_music.auth import AuthManager
+
+        calls = []
+        cookies = [{"name": "remixsid", "value": "fresh", "domain": ".vk.ru", "path": "/",
+                    "expires": time.time() + 3600, "secure": True, "httpOnly": True}]
+
+        class Page:
+            def goto(self, *args, **kwargs):
+                pass
+
+            def wait_for_timeout(self, ms):
+                pass
+
+        class Context:
+            pages = [Page()]
+
+            def cookies(self):
+                return list(cookies)
+
+            def close(self):
+                pass
+
+        class Chromium:
+            def launch_persistent_context(self, *args, **kwargs):
+                return Context()
+
+        class Playwright:
+            chromium = Chromium()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_api = types.ModuleType("playwright.sync_api")
+        fake_api.Error = Exception
+        fake_api.sync_playwright = lambda: Playwright()
+        fake_pkg = types.ModuleType("playwright")
+        fake_pkg.sync_api = fake_api
+        with patch.dict(sys.modules, {"playwright": fake_pkg, "playwright.sync_api": fake_api}):
+            auth = AuthManager(Path(self._tmp.name) / "manual_login_auth")
+            result = auth.login(lambda c: calls.append(c) or 42, timeout=0.3, progress=lambda m: None)
+        self.assertEqual(result["account_id"], 42)
+        self.assertEqual(len(calls), 1)
+        loaded = AuthManager(Path(self._tmp.name) / "manual_login_auth").load_session()
+        self.assertEqual(loaded["account_id"], 42)
+        self.assertEqual({c["name"]: c["value"] for c in loaded["cookies"]}["remixsid"], "fresh")
+
+    def test_save_session_prunes_expired_and_empty_cookies(self):
+        from vk_music.auth import AuthManager
+        auth = AuthManager(Path(self._tmp.name) / "prune_auth")
+        auth.save_session([
+            {"name": "remixsid", "value": "ok", "domain": ".vk.ru", "path": "/", "expires": time.time() + 3600},
+            {"name": "old", "value": "gone", "domain": ".vk.ru", "path": "/", "expires": time.time() - 10},
+            {"name": "empty", "value": "", "domain": ".vk.ru", "path": "/", "expires": time.time() + 3600},
+        ], 7)
+        names = {c["name"] for c in AuthManager(Path(self._tmp.name) / "prune_auth").cookies()}
+        self.assertIn("remixsid", names)
+        self.assertNotIn("old", names)
+        self.assertNotIn("empty", names)
+
+    def test_successful_manual_login_clears_stale_block_and_expired_state(self):
+        service = VKService(data_dir=Path(self._tmp.name) / "stale_block", diag=FakeDiag())
+        service._mark_expired()
+        service._record_vk_error(VKError("ACCOUNT_BLOCKED", "blocked", stage="auth"))
+        with patch.object(service.auth, "login", return_value={"account_id": 42}):
+            service.start_browser_login()
+            deadline = time.monotonic() + 2.0
+            while service._login_running and time.monotonic() < deadline:
+                time.sleep(0.01)
+        state = service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(service._auth_stopped)
+
+
+
+class VKDefaultBrowserDetectionTests(unittest.TestCase):
+    class FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeWinreg:
+        HKEY_CURRENT_USER = object()
+
+        def __init__(self, values):
+            self.values = values
+            self.paths = []
+
+        def OpenKey(self, root, path):
+            self.paths.append(path)
+            if self.values.get(path) is None:
+                raise FileNotFoundError(path)
+            return VKDefaultBrowserDetectionTests.FakeKey()
+
+        def QueryValueEx(self, key, name):
+            assert name == "ProgId"
+            # Find matching path from last OpenKey.
+            return self.values[self.paths[-1]], 1
+
+    def _run(self, prog_id, scheme="https"):
+        from vk_music.auth import _default_browser_channels
+        path = rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoice"
+        reg = self.FakeWinreg({path: prog_id})
+        return _default_browser_channels(reg), reg.paths
+
+    def test_chrome_default_maps_to_chrome_channel_first(self):
+        result, paths = self._run("ChromeHTML")
+        self.assertEqual(result, ("chrome", "msedge"))
+        self.assertEqual(paths[0], r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")
+
+    def test_edge_default_maps_to_edge_channel_first(self):
+        result, _ = self._run("MSEdgeHTM")
+        self.assertEqual(result, ("msedge", "chrome"))
+
+    def test_firefox_or_unknown_falls_back_to_existing_order(self):
+        from vk_music.auth import _default_browser_channels
+        for prog_id in ("FirefoxURL", "OperaStable", "SomeOtherBrowser"):
+            with self.subTest(prog_id=prog_id):
+                result, _ = self._run(prog_id)
+                self.assertEqual(result, ("msedge", "chrome"))
+
+    def test_missing_registry_value_falls_back_without_error(self):
+        from vk_music.auth import _default_browser_channels
+        reg = self.FakeWinreg({})
+        self.assertEqual(_default_browser_channels(reg), ("msedge", "chrome"))
+        self.assertTrue(reg.paths[0].endswith(r"https\UserChoice"))
+        self.assertTrue(reg.paths[1].endswith(r"http\UserChoice"))
+
+
+if __name__ == "__main__":
+    unittest.main()

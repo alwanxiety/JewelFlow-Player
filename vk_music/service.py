@@ -183,13 +183,48 @@ class VKService:
         self._account_id: Optional[int] = None
         self._user_name = ""
         self._auth_message = ""
-        self._playwright_needed = False
+        self._session_expired = False
+        self._auth_stopped = False
+        self._auth_stop_message = ""
+        self._auth_retry_until = 0.0
+        self._auth_last_code = ""
+        self._auth_probe_lock = threading.Lock()
         self._covers: "OrderedDict[str, str]" = OrderedDict()
         self._cover_urls: "OrderedDict[str, str]" = OrderedDict()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel: dict[str, threading.Event] = {}
         self._download_workers: list[threading.Thread] = []
         self._active_temps: set[Path] = set()
+        self._hydrate_saved_session()
+
+    def _hydrate_saved_session(self) -> None:
+        """Restore UI auth state from local DPAPI session without any network requests."""
+        try:
+            data = self.auth.load_session()
+        except Exception:
+            data = None
+        if not data or not data.get("account_id"):
+            return
+        now = time.time()
+        live = []
+        for cookie in data.get("cookies") or []:
+            value = str(cookie.get("value", ""))
+            expires = float(cookie.get("expires", -1) or -1)
+            if value and (expires <= 0 or expires > now):
+                live.append(cookie)
+        if not live:
+            return
+        account = int(data["account_id"])
+        with self._lock:
+            self._authenticated = True
+            self._account_id = account
+            self._user_name = f"VK ID {account}"
+            self._auth_message = "Аккаунт VK подключён"
+            self._session_expired = False
+            self._auth_stopped = False
+            self._auth_retry_until = 0.0
+            self._auth_last_code = ""
+
 
     # --- авторизация ---
     def _auth_state(self) -> dict[str, Any]:
@@ -200,107 +235,11 @@ class VKService:
                 "user": self._user_name,
                 "message": self._auth_message,
                 "busy": self._auth_checking or self._login_running,
-                "playwright_needed": self._playwright_needed,
+                "session_expired": self._session_expired,
             }
 
-    def _verify_session(self) -> None:
-        with self._lock:
-            if self._auth_checked:
-                self._auth_checking = False
-                return
-        ok = False
-        account = None
-        message = ""
-        playwright_needed = False
-        try:
-            if self.auth.has_session():
-                old = self.client.account_id
-                self.client.account_id = None
-                account = self.client.authenticate()
-                if not account:
-                    def probe_cookies(cookies: list[dict[str, Any]]) -> Optional[int]:
-                        probe = VKClient(self.auth, self.diag)
-                        try:
-                            return probe.authenticate(cookies)
-                        except Exception:
-                            return None
-                        finally:
-                            try:
-                                probe.close()
-                            except Exception:
-                                pass
-                    try:
-                        account = self.auth.refresh_from_browser(probe_cookies)
-                    except VKError as exc:
-                        if getattr(exc, "code", "") == "AUTH_NO_PLAYWRIGHT":
-                            self.client.account_id = old
-                            playwright_needed = True
-                            message = "Подготовка компонента входа VK..."
-                        else:
-                            raise
-                    if playwright_needed:
-                        ok = False
-                        account = None
-                    elif account:
-                        self.client.account_id = account
-                        ok = True
-                    else:
-                        self.client.account_id = old
-                        message = "Сессия VK истекла. Выберите файл сессии заново."
-                else:
-                    ok = True
-            else:
-                message = ""
-        except Exception as exc:
-            account = None
-            ok = False
-            message = sanitize(str(exc)) or "Не удалось проверить сессию VK"
-        with self._lock:
-            if playwright_needed:
-                self._playwright_needed = True
-                self._auth_checked = False
-                self._auth_checking = False
-                self._authenticated = False
-                self._account_id = None
-                self._user_name = ""
-                self._auth_message = message
-                return
-            self._playwright_needed = False
-            self._auth_checked = True
-            self._auth_checking = False
-            self._authenticated = ok
-            self._account_id = account if ok else None
-            self._user_name = f"VK ID {account}" if ok and account else ""
-            self._auth_message = message
-
-    def status(self, verify: bool = False, playwright_ready: bool = False) -> dict[str, Any]:
-        if verify:
-            with self._lock:
-                self._auth_checked = False
-                self._playwright_needed = False
-            with self._lock:
-                self._auth_checking = True
-            self._verify_session()
-        else:
-            start = False
-            with self._lock:
-                if playwright_ready:
-                    self._playwright_needed = False
-                    self._auth_checked = False
-                if (not self._auth_checked and not self._auth_checking and
-                        not self._login_running and not self._playwright_needed):
-                    try:
-                        has = self.auth.session_file.exists()
-                    except Exception:
-                        has = False
-                    if has:
-                        self._auth_checking = True
-                        start = True
-                    else:
-                        self._auth_checked = True
-                        self._playwright_needed = False
-            if start:
-                threading.Thread(target=self._verify_session, daemon=True).start()
+    def status(self) -> dict[str, Any]:
+        """Read-only auth state. Never performs network requests."""
         return self._auth_state()
 
     def start_browser_login(self) -> dict[str, Any]:
@@ -308,7 +247,10 @@ class VKService:
             if self._login_running:
                 return self._auth_state()
             self._login_running = True
-            self._playwright_needed = False
+            self._auth_stopped = False
+            self._auth_stop_message = ""
+            self._auth_retry_until = 0.0
+            self._auth_last_code = ""
             self._auth_message = "Открываю окно входа VK..."
             event = threading.Event()
             self._login_cancel_event = event
@@ -336,6 +278,8 @@ class VKService:
             probe = VKClient(self.auth, self.diag)
             try:
                 return probe.authenticate(cookies)
+            except VKError:
+                raise
             except Exception:
                 return None
             finally:
@@ -355,29 +299,31 @@ class VKService:
             with self._lock:
                 self.client = probe
                 self._auth_checked = True
-                self._playwright_needed = False
+                self._auth_checking = False
                 self._authenticated = True
                 self._account_id = account
                 self._user_name = f"VK ID {account}"
                 self._auth_message = "Аккаунт VK подключён"
+                self._session_expired = False
+                self._auth_stopped = False
+                self._auth_retry_until = 0.0
+                self._auth_last_code = ""
         except AuthCancelled as exc:
             with self._lock:
-                self._auth_checked = True
-                self._playwright_needed = False
+                self._auth_checking = False
                 self._auth_message = sanitize(exc.message) or "Вход отменён"
         except VKError as exc:
+            self._record_vk_error(exc)
             with self._lock:
-                self._auth_checked = True
-                self._playwright_needed = False
                 self._auth_message = sanitize(exc.message) or "Не удалось войти в VK"
         except Exception as exc:
             with self._lock:
-                self._auth_checked = True
-                self._playwright_needed = False
+                self._auth_checking = False
                 self._auth_message = sanitize(str(exc)) or "Не удалось войти в VK"
         finally:
             with self._lock:
                 self._login_running = False
+                self._auth_checking = False
                 self._login_cancel_event = None
                 self._login_thread = None
 
@@ -385,6 +331,10 @@ class VKService:
         with self._lock:
             self._auth_checking = True
             self._auth_checked = False
+            self._auth_stopped = False
+            self._auth_stop_message = ""
+            self._auth_retry_until = 0.0
+            self._auth_last_code = ""
         try:
             self.auth.import_session(source_path)
             with self._lock:
@@ -399,31 +349,29 @@ class VKService:
             self.auth.save_session(self.auth.cookies(), account)
             with self._lock:
                 self._auth_checked = True
-                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = True
                 self._account_id = account
                 self._user_name = f"VK ID {account}"
                 self._auth_message = "Аккаунт VK подключён"
+                self._session_expired = False
+                self._auth_stopped = False
+                self._auth_retry_until = 0.0
+                self._auth_last_code = ""
             return self._auth_state()
         except VKError as exc:
-            message = sanitize(exc.message) or "Не удалось подключить VK"
+            self._record_vk_error(exc)
             with self._lock:
-                self._auth_checked = True
-                self._playwright_needed = False
                 self._auth_checking = False
-                self._authenticated = False
-                self._account_id = None
-                self._user_name = ""
-                self._auth_message = message
+                self._auth_message = sanitize(exc.message) or "Не удалось подключить VK"
             raise
         except Exception as exc:
             message = sanitize(str(exc)) or "Не удалось подключить VK"
             with self._lock:
-                self._auth_checked = True
-                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = False
+                self._account_id = None
+                self._user_name = ""
                 self._auth_message = message
             raise VKError("AUTH_FAILED", message, stage="auth") from exc
 
@@ -434,12 +382,16 @@ class VKService:
             finally:
                 self.client = VKClient(self.auth, self.diag)
                 self._auth_checked = True
-                self._playwright_needed = False
                 self._auth_checking = False
                 self._authenticated = False
                 self._account_id = None
                 self._user_name = ""
                 self._auth_message = "Вы вышли из аккаунта VK"
+                self._session_expired = False
+                self._auth_stopped = False
+                self._auth_stop_message = ""
+                self._auth_retry_until = 0.0
+                self._auth_last_code = ""
                 self._cover_urls.clear()
             self.cancel_all()
             return self._auth_state()
@@ -447,57 +399,150 @@ class VKService:
     def _mark_expired(self) -> None:
         with self._lock:
             self._auth_checked = True
-            self._playwright_needed = False
             self._auth_checking = False
             self._authenticated = False
             self._account_id = None
             self._user_name = ""
+            self._session_expired = True
+            self._auth_stopped = False
+            self._auth_retry_until = 0.0
+            self._auth_last_code = ""
             self._auth_message = "Сессия VK истекла. Выберите файл сессии заново."
 
-    def _ensure_authenticated(self) -> None:
+    def _record_vk_error(self, exc: VKError) -> None:
+        code = getattr(exc, "code", "")
+        message = sanitize(getattr(exc, "message", str(exc)))
         with self._lock:
-            if not self._auth_checked:
-                self._auth_checking = True
-        if not self.client.account_id:
-            if not self.auth.has_session():
-                with self._lock:
-                    self._auth_checked = True
-                    self._playwright_needed = False
-                    self._auth_checking = False
-                    self._auth_message = "Файл сессии VK не выбран"
-                raise AuthRequired("Требуется авторизация VK: выберите файл сессии")
-            account = self.client.authenticate()
-            if not account:
-                self._mark_expired()
-                raise AuthRequired("Сессия VK истекла. Выберите файл сессии заново.")
-            with self._lock:
+            self._auth_checking = False
+            if isinstance(exc, AuthRequired) or code == "AUTH_REQUIRED":
+                self._session_expired = True
+                self._authenticated = False
+                self._account_id = None
+                self._user_name = ""
                 self._auth_checked = True
-                self._playwright_needed = False
+                self._auth_retry_until = 0.0
+                self._auth_last_code = ""
+                self._auth_message = "Сессия VK истекла. Выберите файл сессии заново."
+                return
+            if code in ("CAPTCHA", "ACCOUNT_BLOCKED", "ACCESS_DENIED"):
+                self._auth_checked = True
+                self._auth_stopped = True
+                self._auth_stop_message = message or "VK ограничил автоматические запросы"
+                self._auth_message = self._auth_stop_message
+                self._authenticated = False
+                self._account_id = None
+                self._user_name = ""
+                self._session_expired = False
+                return
+            if code in ("RATE_LIMITED",):
+                retry_after = 30.0
+                details = getattr(exc, "details", {}) or {}
+                try:
+                    retry_after = max(1.0, float(details.get("retry_after", retry_after)))
+                except Exception:
+                    pass
+                self._auth_message = message or "VK временно ограничил частоту запросов"
+                self._auth_retry_until = time.monotonic() + min(retry_after, 300.0)
+                self._auth_last_code = code
+                self._auth_checked = True
+                self._authenticated = False
+                self._account_id = None
+                self._user_name = ""
+                self._session_expired = False
+                return
+            if code in ("TIMEOUT", "CONNECTION_ERROR", "DNS_ERROR", "NETWORK_ERROR", "HTTP_ERROR", "SSL_ERROR"):
+                self._auth_message = message or "Не удалось связаться с VK"
+                self._auth_retry_until = time.monotonic() + 15.0
+                self._auth_last_code = code
+                self._auth_checked = True
+                self._authenticated = False
+                self._account_id = None
+                self._user_name = ""
+                self._session_expired = False
+                return
+            self._auth_message = message or "Ошибка VK"
+
+    def _ensure_authenticated(self) -> None:
+        with self._auth_probe_lock:
+            now = time.monotonic()
+            with self._lock:
+                if self._session_expired:
+                    raise AuthRequired("Сессия VK истекла. Выберите файл сессии заново.")
+                if self._auth_stopped:
+                    raise VKError("VK_STOPPED", self._auth_stop_message or "Автоматические запросы к VK остановлены",
+                                  stage="auth", retryable=False)
+                if self._login_running:
+                    raise VKError("AUTH_BUSY", "Вход VK уже выполняется", stage="auth", retryable=True)
+                if self.client.account_id:
+                    return
+                if now < self._auth_retry_until:
+                    code = self._auth_last_code or "NETWORK_ERROR"
+                    raise VKError(code, self._auth_message or "Не удалось связаться с VK", stage="auth", retryable=True)
+                if not self.auth.has_session():
+                    self._auth_checked = True
+                    self._auth_checking = False
+                    self._authenticated = False
+                    self._account_id = None
+                    self._user_name = ""
+                    self._session_expired = False
+                    self._auth_message = "Файл сессии VK не выбран"
+                    raise AuthRequired("Требуется авторизация VK: выберите файл сессии")
+                self._auth_checking = True
+            account = None
+            try:
+                account = self.client.authenticate()
+            except AuthRequired:
+                account = None
+            except VKError as exc:
+                with self._lock:
+                    self._auth_checking = False
+                self._record_vk_error(exc)
+                raise
+            except Exception as exc:
+                err = VKError("NETWORK_ERROR", sanitize(str(exc)) or "Не удалось связаться с VK",
+                              stage="auth", retryable=True)
+                with self._lock:
+                    self._auth_checking = False
+                self._record_vk_error(err)
+                raise err from exc
+            with self._lock:
                 self._auth_checking = False
-                self._authenticated = True
-                self._account_id = account
-                self._user_name = f"VK ID {account}"
-                self._auth_message = "Аккаунт VK подключён"
-        try:
-            self.client.require_auth()
-        except AuthRequired:
-            self._mark_expired()
-            raise
+                if account:
+                    self.client.account_id = account
+                    self._auth_checked = True
+                    self._authenticated = True
+                    self._account_id = account
+                    self._user_name = f"VK ID {account}"
+                    self._auth_message = "Аккаунт VK подключён"
+                    self._session_expired = False
+                    self._auth_stopped = False
+                    self._auth_retry_until = 0.0
+                    self._auth_last_code = ""
+                else:
+                    self._auth_checked = True
+                    self._authenticated = False
+                    self._account_id = None
+                    self._user_name = ""
+                    self._session_expired = True
+                    self._auth_message = "Сессия VK истекла. Выберите файл сессии заново."
+            if not account:
+                raise AuthRequired("Сессия VK истекла. Выберите файл сессии заново.")
 
     # --- поиск / обложки ---
-    def search(self, query: str, limit: int = 20, offset: int = 0) -> SearchResult:
+    def search(self, query: str, limit: int = 20, offset: int = 0,
+               cancel_event: Optional[threading.Event] = None) -> SearchResult:
         query = (query or "").strip()
         if not query:
             return SearchResult([], 0, None, query="")
         self._ensure_authenticated()
         try:
-            result = self.client.search(query, limit=max(1, min(limit, 100)), offset=max(0, offset))
+            result = self.client.search(query, limit=max(1, min(limit, 100)),
+                                        offset=max(0, offset), cancel_event=cancel_event)
         except AuthRequired:
             self._mark_expired()
             raise
         except VKError as exc:
-            if exc.code == "AUTH_REQUIRED":
-                self._mark_expired()
+            self._record_vk_error(exc)
             raise
         for track in result.tracks:
             self._remember_cover(track)
@@ -776,8 +821,7 @@ class VKService:
                     updated=time.monotonic(),
                 )
         except VKError as exc:
-            if isinstance(exc, AuthRequired):
-                self._mark_expired()
+            self._record_vk_error(exc)
             message = sanitize(exc.message) or "Не удалось скачать трек VK"
             self._set_job(raw_id, cancel=cancel, status="error", message=message)
         except Exception as exc:

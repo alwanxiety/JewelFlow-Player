@@ -29,6 +29,7 @@ using TextUtils::trimCopy;
 // Флаг аварийной остановки: позволяет воркеру прервать сетевые попытки
 // при завершении приложения, не дожидаясь всех таймаутов WinHTTP.
 static std::atomic<bool> g_lyricsAbort{false};
+static thread_local bool t_lyricsHttpError = false;
 
 
 static void replaceAllInPlace(std::string& str, const std::string& from, const std::string& to) {
@@ -89,11 +90,17 @@ struct LyricsHttpClient {
         return c;
     }
 
-    std::string get(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"") {
+    std::string get(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"",
+                    bool* outFailed = nullptr) {
+        if (outFailed) *outFailed = false;
         std::lock_guard<std::mutex> lock(mutex);
         HINTERNET connect = ensureConnect(host);
-        if (!connect) return "";
+        if (!connect) {
+            if (outFailed) *outFailed = true;
+            return "";
+        }
 
+        bool failed = false;
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (g_lyricsAbort.load(std::memory_order_relaxed)) return "";
             if (attempt > 0) {
@@ -105,7 +112,10 @@ struct LyricsHttpClient {
                                                    nullptr, WINHTTP_NO_REFERER,
                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    WINHTTP_FLAG_SECURE);
-            if (!request) continue;
+            if (!request) {
+                failed = true;
+                continue;
+            }
 
             DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
@@ -127,6 +137,8 @@ struct LyricsHttpClient {
                 DWORD statusSize = sizeof(statusCode);
                 WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                     WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+            } else {
+                failed = true;
             }
 
             if (statusCode >= 200 && statusCode < 300) {
@@ -140,6 +152,7 @@ struct LyricsHttpClient {
                     DWORD downloaded = 0;
                     if (!WinHttpReadData(request, result.data() + oldSize, dwSize, &downloaded)) {
                         result.resize(oldSize);
+                        failed = true;
                         break;
                     }
                     result.resize(oldSize + downloaded);
@@ -151,17 +164,22 @@ struct LyricsHttpClient {
                 } while (dwSize > 0);
 
                 WinHttpCloseHandle(request);
+                if (outFailed) *outFailed = failed;
                 return result;
             }
 
             WinHttpCloseHandle(request);
             if (statusCode == 503 || statusCode == 429 || statusCode >= 500) {
+                failed = true;
                 continue;
             }
             if (statusCode >= 400 && statusCode < 500) {
+                if (outFailed) *outFailed = false;
                 return "";
             }
+            failed = true;
         }
+        if (outFailed) *outFailed = failed;
         return "";
     }
 };
@@ -169,7 +187,10 @@ struct LyricsHttpClient {
 static LyricsHttpClient g_lyricsHttp;
 
 static std::string httpGetUtf8(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"") {
-    return g_lyricsHttp.get(host, pathAndQuery, userAgent);
+    bool failed = false;
+    std::string result = g_lyricsHttp.get(host, pathAndQuery, userAgent, &failed);
+    if (failed) t_lyricsHttpError = true;
+    return result;
 }
 
 // Быстрый парсер JSON-строки по ключу (корректно обрабатывает экранирование \n, \", \\ и \uXXXX в UTF-8)
@@ -1075,7 +1096,9 @@ std::string LyricsFetcher::fetchGeniusSearchJson(const std::string& query) {
     const std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                             L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
     auto body = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(path), ua);
-    return body.empty() ? fetchGeniusWithSystemCurl(path, ua) : body;
+    if (body.empty()) body = fetchGeniusWithSystemCurl(path, ua);
+    if (body.empty()) t_lyricsHttpError = true;
+    return body;
 }
 
 bool LyricsFetcher::fetchLyricsFromUrl(const std::string& url, LyricsResult& outResult, std::string& outError) {
@@ -1209,6 +1232,7 @@ void LyricsFetcher::setManualLyrics(const std::wstring& widePath, const LyricsRe
         storeCachedLyrics(widePath, std::make_shared<const LyricsResult>(copy));
         m_queue.clear();
         m_lastQueuedPath.clear();
+        m_refresh = {};
         m_requestId.fetch_add(1);
     }
     m_cv.notify_all();
@@ -1405,6 +1429,7 @@ void LyricsFetcher::requestStop() {
         if (m_stopping) return;
         m_stopping = true;
         m_queue.clear();
+        m_refresh = {};
     }
     g_lyricsAbort.store(true, std::memory_order_relaxed);
     m_requestId.fetch_add(1);
@@ -1469,26 +1494,14 @@ void LyricsFetcher::requestLyrics(const std::wstring& widePath,
                                   bool hasEmbeddedLyrics,
                                   bool forceRefresh) {
     if (widePath.empty()) return;
+    if (forceRefresh) {
+        this->forceRefresh(widePath, title, artist, durationSec, hasEmbeddedLyrics);
+        return;
+    }
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (forceRefresh) {
-            bool preserveOld = false;
-            if (auto it = m_cache.find(widePath); it != m_cache.end() && it->second.result) {
-                const auto st = it->second.result->status;
-                preserveOld = st == LyricsStatus::FoundSynced || st == LyricsStatus::FoundPlain;
-                it->second.lastUse = ++m_cacheUse;
-            }
-            if (auto previous = m_cache.find(m_lastQueuedPath); m_lastQueuedPath != widePath &&
-                previous != m_cache.end() && previous->second.result->status == LyricsStatus::Loading) {
-                m_cache.erase(previous);
-            }
-            const uint64_t newId = m_requestId.fetch_add(1) + 1;
-            m_queue.clear();
-            m_queue.push_back(Request{newId, widePath, title, artist, hasEmbeddedLyrics,
-                                      durationSec, false, preserveOld});
-            m_lastQueuedPath = widePath;
-        } else {
+        if (m_refresh.outcome == LyricsRefreshOutcome::Pending && m_refresh.path == widePath) return;
         auto it = m_cache.find(widePath);
 
         const bool readDiskCache = it == m_cache.end();
@@ -1518,21 +1531,173 @@ void LyricsFetcher::requestLyrics(const std::wstring& widePath,
         m_queue.clear(); // актуален только последний запрос
         m_queue.push_back(Request{newId, widePath, title, artist, hasEmbeddedLyrics, durationSec, readDiskCache});
         m_lastQueuedPath = widePath;
-        }
+        m_refresh = {};
     }
     m_cv.notify_one();
 }
 
-void LyricsFetcher::forceRefresh(const std::wstring& widePath,
-                                 const std::string& title,
-                                 const std::string& artist,
-                                 int durationSec,
-                                 bool hasEmbeddedLyrics) {
-    if (widePath.empty()) return;
-    requestLyrics(widePath, title, artist, durationSec, hasEmbeddedLyrics, true);
+uint64_t LyricsFetcher::forceRefresh(const std::wstring& widePath,
+                                     const std::string& title,
+                                     const std::string& artist,
+                                     int durationSec,
+                                     bool hasEmbeddedLyrics) {
+    if (widePath.empty()) return 0;
+    uint64_t token = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopping) return 0;
+        if (m_refresh.outcome == LyricsRefreshOutcome::Pending &&
+            m_refresh.path == widePath &&
+            m_refresh.requestId == m_requestId.load()) {
+            return 0;
+        }
+
+        bool preserveOld = false;
+        std::shared_ptr<const LyricsResult> baseline;
+        if (auto it = m_cache.find(widePath); it != m_cache.end() && it->second.result) {
+            baseline = it->second.result;
+            const auto st = baseline->status;
+            preserveOld = st == LyricsStatus::FoundSynced || st == LyricsStatus::FoundPlain;
+            it->second.lastUse = ++m_cacheUse;
+        }
+        if (auto previous = m_cache.find(m_lastQueuedPath); m_lastQueuedPath != widePath &&
+            previous != m_cache.end() && previous->second.result->status == LyricsStatus::Loading) {
+            m_cache.erase(previous);
+        }
+
+        token = m_requestId.fetch_add(1) + 1;
+        m_queue.clear();
+        Request req;
+        req.id = token;
+        req.widePath = widePath;
+        req.title = title;
+        req.artist = artist;
+        req.hasEmbeddedLyrics = hasEmbeddedLyrics;
+        req.durationSec = durationSec;
+        req.readDiskCache = false;
+        req.preserveOldOnFailure = preserveOld;
+        req.refresh = true;
+        req.refreshBaseline = baseline;
+        m_queue.push_back(std::move(req));
+        m_lastQueuedPath = widePath;
+        m_refresh = RefreshState{widePath, token, LyricsRefreshOutcome::Pending};
+    }
+    m_cv.notify_one();
+    return token;
+}
+
+LyricsRefreshStatus LyricsFetcher::getRefreshStatus(const std::wstring& widePath) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_refresh.path != widePath) return {};
+    return LyricsRefreshStatus{m_refresh.requestId, m_refresh.outcome};
+}
+
+void LyricsFetcher::clearRefreshState(const std::wstring& widePath) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (widePath.empty() || m_refresh.path == widePath) m_refresh = {};
+}
+
+static std::string normalizeRefreshText(const LyricsResult& r) {
+    std::string raw;
+    if (!r.lines.empty()) {
+        for (const auto& line : r.lines) {
+            raw += line.text;
+            raw += '\n';
+        }
+    } else if (!r.untimedLines.empty()) {
+        for (const auto& line : r.untimedLines) {
+            raw += line;
+            raw += '\n';
+        }
+    } else {
+        raw = r.plainText;
+    }
+
+    std::string out;
+    std::string lineOut;
+    auto flushLine = [&]() {
+        if (!lineOut.empty()) {
+            if (!out.empty()) out += '\n';
+            out += lineOut;
+            lineOut.clear();
+        }
+    };
+    bool pendingSpace = false;
+    for (unsigned char ch : raw) {
+        if (ch == '\r' || ch == '\n') {
+            flushLine();
+            pendingSpace = false;
+            continue;
+        }
+        if (std::isspace(ch)) {
+            if (!lineOut.empty()) pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace) {
+            lineOut += ' ';
+            pendingSpace = false;
+        }
+        lineOut += static_cast<char>(ch);
+    }
+    flushLine();
+    return out;
+}
+
+static void refreshTextMetrics(const std::string& text, int& outLines, int& outChars) {
+    outLines = 0;
+    outChars = 0;
+    bool hasChar = false;
+    for (char ch : text) {
+        if (ch == '\n') {
+            if (hasChar) ++outLines;
+            hasChar = false;
+        } else if (!std::isspace(static_cast<unsigned char>(ch))) {
+            ++outChars;
+            hasChar = true;
+        }
+    }
+    if (hasChar) ++outLines;
+}
+
+LyricsRefreshOutcome LyricsFetcher::classifyRefreshResult(const LyricsResult& previous,
+                                                          const LyricsResult& candidate,
+                                                          bool serviceError) {
+    const bool candidateFound = candidate.status == LyricsStatus::FoundSynced ||
+                                candidate.status == LyricsStatus::FoundPlain;
+    if (!candidateFound) {
+        return serviceError ? LyricsRefreshOutcome::Error : LyricsRefreshOutcome::NoChange;
+    }
+    if (previous.manual) return LyricsRefreshOutcome::NoChange;
+
+    const bool previousFound = previous.status == LyricsStatus::FoundSynced ||
+                               previous.status == LyricsStatus::FoundPlain;
+    if (!previousFound) return LyricsRefreshOutcome::Updated;
+
+    const std::string prevText = normalizeRefreshText(previous);
+    const std::string candText = normalizeRefreshText(candidate);
+    int prevLines = 0, prevChars = 0, candLines = 0, candChars = 0;
+    refreshTextMetrics(prevText, prevLines, prevChars);
+    refreshTextMetrics(candText, candLines, candChars);
+
+    if (previous.status == LyricsStatus::FoundPlain) {
+        if (candidate.status == LyricsStatus::FoundSynced) return LyricsRefreshOutcome::Updated;
+        if (prevText == candText) return LyricsRefreshOutcome::NoChange;
+        const bool better = (candLines > prevLines) || (candLines == prevLines && candChars > prevChars);
+        return better ? LyricsRefreshOutcome::Updated : LyricsRefreshOutcome::NoChange;
+    }
+
+    // previous.status == FoundSynced
+    if (candidate.status != LyricsStatus::FoundSynced) return LyricsRefreshOutcome::NoChange;
+    if (prevText == candText) {
+        return candidate.annotations.size() > previous.annotations.size()
+            ? LyricsRefreshOutcome::Updated : LyricsRefreshOutcome::NoChange;
+    }
+    const bool worse = candLines < prevLines || (candLines == prevLines && candChars < prevChars);
+    return worse ? LyricsRefreshOutcome::NoChange : LyricsRefreshOutcome::Updated;
 }
 
 void LyricsFetcher::workerFunc(const Request& req) {
+    t_lyricsHttpError = false;
     const uint64_t reqId = req.id;
     const std::wstring& widePath = req.widePath;
     const std::string& title = req.title;
@@ -1561,9 +1726,37 @@ void LyricsFetcher::workerFunc(const Request& req) {
     auto commitResult = [&](LyricsResult r) {
         r.durationSearched = (durationSec > 0);
         auto snapshot = std::make_shared<const LyricsResult>(std::move(r));
+        LyricsRefreshOutcome refreshOutcome = LyricsRefreshOutcome::None;
+        if (req.refresh) {
+            static const LyricsResult emptyPrevious;
+            const LyricsResult& baseline = req.refreshBaseline ? *req.refreshBaseline : emptyPrevious;
+            refreshOutcome = classifyRefreshResult(baseline, *snapshot, t_lyricsHttpError);
+        }
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_requestId.load() != reqId) return;
+            if (req.refresh && m_refresh.requestId == reqId &&
+                (m_refresh.outcome == LyricsRefreshOutcome::Pending ||
+                 (m_refresh.outcome == LyricsRefreshOutcome::NoChange &&
+                  refreshOutcome == LyricsRefreshOutcome::Updated))) {
+                m_refresh.outcome = refreshOutcome;
+            }
+            if (req.refresh) {
+                if (refreshOutcome == LyricsRefreshOutcome::NoChange ||
+                    refreshOutcome == LyricsRefreshOutcome::Error) {
+                    auto old = m_cache.find(widePath);
+                    const bool hadFound = old != m_cache.end() && old->second.result &&
+                        (old->second.result->status == LyricsStatus::FoundSynced ||
+                         old->second.result->status == LyricsStatus::FoundPlain ||
+                         old->second.result->manual);
+                    if (hadFound) return;
+                    if (snapshot->status != LyricsStatus::FoundSynced &&
+                        snapshot->status != LyricsStatus::FoundPlain) {
+                        storeCachedLyrics(widePath, snapshot);
+                        return;
+                    }
+                }
+            }
             if (req.preserveOldOnFailure &&
                 snapshot->status != LyricsStatus::FoundSynced &&
                 snapshot->status != LyricsStatus::FoundPlain) {
@@ -1888,6 +2081,7 @@ void LyricsFetcher::workerFunc(const Request& req) {
                     std::string html = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(pagePath), browserUA);
                     if (m_requestId.load() != reqId) return;
                     if (html.empty()) html = fetchGeniusWithSystemCurl(pagePath, browserUA);
+                    if (html.empty()) t_lyricsHttpError = true;
                     if (m_requestId.load() != reqId) return;
 
                     std::string geniusLyrics = extractGeniusLyricsFromHtml(html);

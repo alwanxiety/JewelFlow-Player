@@ -116,6 +116,8 @@ bool g_editorLyricsApplyHasText = false;
 // Плавное появление/исчезновение окна редактора.
 float g_editorAnim = 0.0f;
 bool g_editorClosing = false;
+ImVec2 g_editorOriginMin(0.0f, 0.0f);
+ImVec2 g_editorOriginMax(0.0f, 0.0f);
 // Временная остановка воспроизведения на время записи тегов: файл нельзя
 // заменить, пока плеер держит его открытым. После записи вернём трек и позицию.
 bool g_editorResumePending = false;

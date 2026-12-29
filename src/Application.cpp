@@ -49,6 +49,7 @@
 #include <stdexcept>
 #include <utility>
 #include <optional>
+#include <ctime>
 
 #include "AudioEngine.hpp"
 #include "Animation.hpp"
@@ -91,6 +92,7 @@ std::string g_ymLastSearchQuery;
 std::string g_ymSubmittedQuery;
 bool g_onlineSearchDismissed = false;
 double g_ymLastSearchTypingTime = 0.0;
+SearchAuthFlowState g_searchAuthFlow;
 
 
 
@@ -100,6 +102,21 @@ std::vector<float> g_hoverWeights;
 std::vector<int> g_activeHover;
 static int g_lastHoverIndex = -1;
 std::vector<int> g_visibleIndices;
+std::vector<int> g_trackVisibleSlot;
+std::vector<ImDrawList*> g_settingsForegroundDrawLists;
+int findVisibleSlot(int trackIndex) {
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(g_trackVisibleSlot.size())) return -1;
+    const int slot = g_trackVisibleSlot[trackIndex];
+    return slot >= 0 && slot < static_cast<int>(g_visibleIndices.size()) &&
+           g_visibleIndices[slot] == trackIndex ? slot : -1;
+}
+void rebuildVisibleSlotMap() {
+    g_trackVisibleSlot.assign(g_playlist.size(), -1);
+    for (int slot = 0; slot < static_cast<int>(g_visibleIndices.size()); ++slot) {
+        const int idx = g_visibleIndices[slot];
+        if (idx >= 0 && idx < static_cast<int>(g_trackVisibleSlot.size())) g_trackVisibleSlot[idx] = slot;
+    }
+}
 std::deque<std::wstring> g_pendingLoadQueue;
 std::unordered_map<std::wstring, int> g_trackPaths; // -1 while metadata is loading.
 std::unordered_map<std::string, int> g_yandexTrackIndices;
@@ -356,13 +373,113 @@ bool g_showSettingsWindow = false;
 float g_settingsAnimProgress = 0.0f;
 bool g_miniLyricsEnabled = true;
 bool g_edgeArrowsEnabled = true;
+bool g_autostartEnabled = false;
+bool g_minimizeToTray = false;
+float g_settingsButtonGlow = 0.0f;
+static long long g_desktopShortcutPromptNextAt = 0;
+enum class ShortcutPromptPhase { Hidden, Opening, Open, Confirmed, ClosingAccept, ClosingRemind };
+static ShortcutPromptPhase g_shortcutPromptPhase = ShortcutPromptPhase::Hidden;
+static float g_shortcutPromptAnim = 0.0f;
+static float g_shortcutPromptConfirmT = 0.0f;
+static float g_shortcutPromptCloseT = 0.0f;
+static bool g_shortcutPromptPending = false;
 static WNDPROC g_origWndProc = nullptr;
 
+static constexpr UINT kTrayCallbackMessage = WM_APP + 0x51;
+static constexpr UINT kTrayMenuRestoreCommand = 0x5101;
+static constexpr UINT kTrayMenuExitCommand = 0x5102;
+static HWND g_trayWindow = nullptr;
+static HICON g_trayIconHandle = nullptr;
+static bool g_trayIconAdded = false;
+static bool g_trayRestoreRequested = false;
+static bool g_trayExitRequested = false;
+static bool g_hideToTrayRequested = false;
+static bool g_forceExitRequested = false;
+static bool g_hiddenToTray = false;
+static UINT g_taskbarCreatedMessage = 0;
+
+static HICON trayIconHandle() {
+    if (g_trayIconHandle) return g_trayIconHandle;
+    const fs::path iconFile = getExeDir() / L"jewelflow.ico";
+    if (fs::exists(iconFile)) {
+        g_trayIconHandle = static_cast<HICON>(LoadImageW(
+            nullptr, iconFile.c_str(), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE));
+    }
+    if (!g_trayIconHandle) g_trayIconHandle = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    return g_trayIconHandle;
+}
+
+static void addTrayIcon(HWND hwnd) {
+    if (!hwnd || g_trayIconAdded) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kTrayCallbackMessage;
+    nid.hIcon = trayIconHandle();
+    lstrcpynW(nid.szTip, L"JewelFlow Player", _countof(nid.szTip));
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        g_trayWindow = hwnd;
+        g_trayIconAdded = true;
+    }
+}
+
+static void removeTrayIcon() {
+    if (!g_trayIconAdded) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_trayWindow;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_trayIconAdded = false;
+    g_trayWindow = nullptr;
+}
+
+static void showTrayContextMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, kTrayMenuRestoreCommand, L"Открыть JewelFlow");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kTrayMenuExitCommand, L"Выход");
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
 
 static LRESULT CALLBACK CustomBorderlessWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     bool handled = false;
     LRESULT lr = SmtcManager::instance().handleWindowMessage(hwnd, msg, wParam, lParam, handled);
     if (handled) return lr;
+
+    if (msg == kTrayCallbackMessage) {
+        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+            g_trayRestoreRequested = true;
+        } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+            showTrayContextMenu(hwnd);
+        }
+        return 0;
+    }
+    if (msg == WM_COMMAND) {
+        const UINT command = LOWORD(wParam);
+        if (command == kTrayMenuRestoreCommand) {
+            g_trayRestoreRequested = true;
+            return 0;
+        }
+        if (command == kTrayMenuExitCommand) {
+            g_trayExitRequested = true;
+            return 0;
+        }
+    }
+    if (g_taskbarCreatedMessage != 0 && msg == g_taskbarCreatedMessage && g_trayIconAdded) {
+        g_trayIconAdded = false;
+        addTrayIcon(hwnd);
+        return 0;
+    }
 
     if (msg == WM_NCCALCSIZE && wParam == TRUE) {
         NCCALCSIZE_PARAMS* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
@@ -441,6 +558,9 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     out << "volumeNormalization=" << (audio.isVolumeNormalizationEnabled() ? 1 : 0) << "\n";
     out << "miniKaraoke=" << (g_miniLyricsEnabled ? 1 : 0) << "\n";
     out << "edgeArrows=" << (g_edgeArrowsEnabled ? 1 : 0) << "\n";
+    out << "autostart=" << (g_autostartEnabled ? 1 : 0) << "\n";
+    out << "minimizeToTray=" << (g_minimizeToTray ? 1 : 0) << "\n";
+    out << "shortcutPromptNextAt=" << g_desktopShortcutPromptNextAt << "\n";
     out << "mute=" << (audio.isMuted() ? 1 : 0) << "\n";
     const fs::path target = getSavedSettingsPath();
     std::error_code ec;
@@ -518,6 +638,12 @@ static AudioSettingsValues readSettingsFromDisk() {
                 g_miniLyricsEnabled = (std::stoi(val) != 0);
             } else if (key == "edgeArrows") {
                 g_edgeArrowsEnabled = (std::stoi(val) != 0);
+            } else if (key == "autostart") {
+                g_autostartEnabled = (std::stoi(val) != 0);
+            } else if (key == "minimizeToTray") {
+                g_minimizeToTray = (std::stoi(val) != 0);
+            } else if (key == "shortcutPromptNextAt") {
+                g_desktopShortcutPromptNextAt = std::stoll(val);
             } else if (key == "mute") {
                 values.muted = (std::stoi(val) != 0);
             }
@@ -924,31 +1050,48 @@ static void writeShortcutState(const std::filesystem::path& linkPath,
     }
 }
 
-static void ensureJewelFlowStartMenuShortcut() {
+static fs::path jewelFlowDesktopShortcutPath() {
+    wchar_t* raw = nullptr;
+    fs::path desktop;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw)) && raw) {
+        desktop = fs::path(raw);
+        CoTaskMemFree(raw);
+    } else {
+        wchar_t profile[MAX_PATH] = {};
+        const DWORD len = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) desktop = fs::path(profile) / L"Desktop";
+    }
+    return desktop.empty() ? fs::path{} : desktop / L"JewelFlow Player.lnk";
+}
+
+static fs::path jewelFlowStartMenuShortcutPath() {
     wchar_t appData[MAX_PATH] = {};
     const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return;
+    if (len == 0 || len >= MAX_PATH) return {};
+    return fs::path(appData) / L"Microsoft" / L"Windows" / L"Start Menu" / L"Programs" /
+           L"JewelFlow Player.lnk";
+}
+
+static bool ensureJewelFlowShortcutAt(const fs::path& linkPath, const fs::path& statePath) {
+    if (linkPath.empty()) return false;
     const fs::path exeDir = getExeDir();
     const std::wstring exePath = (exeDir / L"JewelPlayer.exe").wstring();
     const fs::path iconFile = exeDir / L"jewelflow.ico";
     const std::wstring iconPath = (fs::exists(iconFile) ? iconFile : exeDir / L"JewelPlayer.exe").wstring();
     const std::wstring workDir = exeDir.wstring();
-    const fs::path linkPath = fs::path(appData) / L"Microsoft" / L"Windows" / L"Start Menu" / L"Programs" /
-                              L"JewelFlow Player.lnk";
     std::error_code ec;
     fs::create_directories(linkPath.parent_path(), ec);
-    const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"shortcut-state.txt";
     if (fs::exists(linkPath, ec)) {
-        if (shortcutStateMatches(linkPath, statePath, exePath, workDir, iconPath)) return;
+        if (shortcutStateMatches(linkPath, statePath, exePath, workDir, iconPath)) return true;
         if (shortcutMatches(linkPath, exePath, workDir, iconPath)) {
             writeShortcutState(linkPath, statePath, exePath, workDir, iconPath);
-            return;
+            return true;
         }
     }
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
                                 reinterpret_cast<void**>(&link)))) {
-        return;
+        return false;
     }
     link->SetPath(exePath.c_str());
     link->SetWorkingDirectory(workDir.c_str());
@@ -971,6 +1114,75 @@ static void ensureJewelFlowStartMenuShortcut() {
     }
     link->Release();
     if (saved) writeShortcutState(linkPath, statePath, exePath, workDir, iconPath);
+    return saved;
+}
+
+bool ensureJewelFlowStartMenuShortcut() {
+    if (StoragePaths::isIsolatedMode()) return false;
+    const fs::path linkPath = jewelFlowStartMenuShortcutPath();
+    if (linkPath.empty()) return false;
+    const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"shortcut-state.txt";
+    return ensureJewelFlowShortcutAt(linkPath, statePath);
+}
+
+bool createJewelFlowDesktopShortcut() {
+    if (StoragePaths::isIsolatedMode()) return false;
+    const fs::path linkPath = jewelFlowDesktopShortcutPath();
+    if (linkPath.empty()) return false;
+    const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"desktop-shortcut-state.txt";
+    return ensureJewelFlowShortcutAt(linkPath, statePath);
+}
+
+bool isJewelFlowDesktopShortcutPresent() {
+    if (StoragePaths::isIsolatedMode()) return false;
+    const fs::path linkPath = jewelFlowDesktopShortcutPath();
+    if (linkPath.empty()) return false;
+    std::error_code ec;
+    return fs::exists(linkPath, ec);
+}
+
+bool isJewelFlowStartMenuShortcutPresent() {
+    if (StoragePaths::isIsolatedMode()) return false;
+    const fs::path linkPath = jewelFlowStartMenuShortcutPath();
+    if (linkPath.empty()) return false;
+    std::error_code ec;
+    return fs::exists(linkPath, ec);
+}
+
+static void updateExistingJewelFlowDesktopShortcut() {
+    if (StoragePaths::isIsolatedMode()) return;
+    const fs::path linkPath = jewelFlowDesktopShortcutPath();
+    if (linkPath.empty()) return;
+    std::error_code ec;
+    if (!fs::exists(linkPath, ec)) return;
+    const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"desktop-shortcut-state.txt";
+    ensureJewelFlowShortcutAt(linkPath, statePath);
+}
+
+static std::wstring jewelFlowAutostartCommand() {
+    return L"\"" + (getExeDir() / L"JewelPlayer.exe").wstring() + L"\"";
+}
+
+bool setJewelFlowAutostartEnabled(bool enabled) {
+    if (StoragePaths::isIsolatedMode()) return true;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
+                        nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    const wchar_t* valueName = L"JewelFlow Player";
+    LONG result = ERROR_SUCCESS;
+    if (enabled) {
+        const std::wstring command = jewelFlowAutostartCommand();
+        result = RegSetValueExW(key, valueName, 0, REG_SZ,
+                                reinterpret_cast<const BYTE*>(command.c_str()),
+                                static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    } else {
+        result = RegDeleteValueW(key, valueName);
+        if (result == ERROR_FILE_NOT_FOUND) result = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
 }
 
 static void applyJewelFlowWindowIdentity(HWND hwnd) {
@@ -1022,6 +1234,49 @@ static void registerJewelFlowAppIdentity() {
     RegCloseKey(key);
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+struct FrameWaitTimer {
+    HANDLE timer = nullptr;
+    FrameWaitTimer() {
+        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+    ~FrameWaitTimer() {
+        if (timer) CloseHandle(timer);
+    }
+    void waitUntil(double deadline) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const double remaining = deadline - glfwGetTime();
+            if (remaining <= 0.00005) return;
+            if (!timer) {
+                const DWORD ms = static_cast<DWORD>(std::ceil(remaining * 1000.0));
+                if (ms > 0) Sleep(ms);
+                return;
+            }
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(std::ceil(remaining * 10000000.0));
+            if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                const DWORD ms = static_cast<DWORD>(std::ceil(remaining * 1000.0));
+                if (ms > 0) Sleep(ms);
+                return;
+            }
+            const DWORD timeoutMs = static_cast<DWORD>(std::ceil(remaining * 1000.0)) + 20;
+            const DWORD result = WaitForSingleObject(timer, timeoutMs);
+            if (result != WAIT_OBJECT_0) {
+                const double left = deadline - glfwGetTime();
+                if (left > 0.00005) {
+                    const DWORD ms = static_cast<DWORD>(std::ceil(left * 1000.0));
+                    if (ms > 0) Sleep(ms);
+                }
+                return;
+            }
+        }
+    }
+};
+
 int runApplication() {
     AppLog("=== JewelFlow Starting ===");
     g_coverTextures.beginPlaceholderPreparation();
@@ -1029,6 +1284,7 @@ int runApplication() {
     const bool isolatedMode = StoragePaths::isIsolatedMode();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     timeBeginPeriod(1);
+    FrameWaitTimer frameTimer;
 
     if (StoragePaths::isDryRunRequested()) {
         StorageMigration::Options dryOptions;
@@ -1089,6 +1345,7 @@ int runApplication() {
         SetCurrentProcessExplicitAppUserModelID(L"JewelFlow.Player");
         registerJewelFlowAppIdentity();
         ensureJewelFlowStartMenuShortcut();
+        updateExistingJewelFlowDesktopShortcut();
     } else {
     }
 
@@ -1105,6 +1362,39 @@ int runApplication() {
     }
 
     const AudioSettingsValues audioSettings = readSettingsFromDisk();
+    if (!isolatedMode) {
+        setJewelFlowAutostartEnabled(g_autostartEnabled);
+        if (StoragePaths::isShortcutPromptForced()) {
+            g_shortcutPromptPending = true;
+        } else if (!isJewelFlowDesktopShortcutPresent()) {
+            const long long nowEpoch = static_cast<long long>(std::time(nullptr));
+            if (g_desktopShortcutPromptNextAt <= 0 || nowEpoch >= g_desktopShortcutPromptNextAt) {
+                g_shortcutPromptPending = true;
+            }
+        }
+    }
+    {
+        const int authHintPreview = StoragePaths::searchAuthHintPreview();
+        if (authHintPreview == 1 || authHintPreview == 2) {
+            const AuthHintService svc = authHintPreview == 1 ? AuthHintService::VK : AuthHintService::Yandex;
+            const SearchSource src = authHintPreview == 1 ? SearchSource::VK : SearchSource::Yandex;
+            auto& flow = g_searchAuthFlow;
+            flow = SearchAuthFlowState{};
+            flow.previewService = svc;
+            flow.hintVisible = true;
+            flow.hintService = svc;
+            flow.hintSource = src;
+            strncpy_s(flow.hintQuery, sizeof(flow.hintQuery), "music", _TRUNCATE);
+            g_searchSource = src;
+            strncpy_s(g_searchQuery, sizeof(g_searchQuery), "music", _TRUNCATE);
+            g_ymLastSearchQuery = g_searchQuery;
+            g_ymSubmittedQuery = g_searchQuery;
+            g_onlineSearchDismissed = false;
+            g_searchDirty = true;
+            g_ymLastSearchTypingTime = 0.0;
+        }
+    }
+
     AudioEngine audio;
     bool audioInitOk = false;
     std::thread audioInitThread([&]() { audioInitOk = audio.init(); });
@@ -1161,6 +1451,7 @@ int runApplication() {
 
     YandexMusicManager::instance().init(getExeDir());
     HWND hwnd = glfwGetWin32Window(window);
+    g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     if (!isolatedMode) applyJewelFlowWindowIdentity(hwnd);
     applyWindows11FrameStyle(hwnd);
     if (!isolatedMode) SmtcManager::instance().init(hwnd);
@@ -1178,7 +1469,13 @@ int runApplication() {
     glfwSwapInterval(1);
     glfwSetDropCallback(window, dropCallback);
     glfwSetScrollCallback(window, scrollCallback);
-    glfwSetWindowCloseCallback(window, [](GLFWwindow* w) { glfwHideWindow(w); });
+    glfwSetWindowCloseCallback(window, [](GLFWwindow* w) {
+        if (g_forceExitRequested) return;
+        if (g_minimizeToTray && !StoragePaths::isIsolatedMode()) {
+            glfwSetWindowShouldClose(w, GLFW_FALSE);
+            g_hideToTrayRequested = true;
+        }
+    });
     glfwSetWindowRefreshCallback(window, [](GLFWwindow*) { g_windowNeedsRedraw = true; });
     glfwSetFramebufferSizeCallback(window, [](GLFWwindow*, int, int) { g_windowNeedsRedraw = true; });
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress) || !GLAD_GL_VERSION_3_3) {
@@ -1471,6 +1768,33 @@ int runApplication() {
     FileDialog fileDialog = FileDialog::None;
     bool startupScrollPending = true;
     bool windowShown = false;
+    const auto hideWindowToTray = [&]() {
+        addTrayIcon(hwnd);
+        glfwHideWindow(window);
+        g_hiddenToTray = true;
+        g_windowNeedsRedraw = false;
+        g_windowOccluded = false;
+        g_lastOcclusionCheckTime = 0.0;
+        lastPresentedFrameStart = 0.0;
+        wasMeasuring = false;
+    };
+    const auto restoreWindowFromTray = [&]() {
+        g_hiddenToTray = false;
+        removeTrayIcon();
+        if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0) {
+            glfwRestoreWindow(window);
+        }
+        glfwShowWindow(window);
+        glfwFocusWindow(window);
+        SetForegroundWindow(hwnd);
+        lastTime = glfwGetTime();
+        lastActiveTime = lastTime;
+        lastPresentedFrameStart = 0.0;
+        wasMeasuring = false;
+        g_windowNeedsRedraw = true;
+        g_windowOccluded = false;
+        g_lastOcclusionCheckTime = 0.0;
+    };
 
     glm::vec3 currentThemeAccent(0.52f, 0.53f, 0.55f);
 
@@ -1492,12 +1816,10 @@ int runApplication() {
         const bool removingActiveTrack = (g_activePlayingTrack == index);
         int previousTrack = -1;
         if (removingActiveTrack && g_playlist.size() > 1) {
-            const auto findPreviousIn = [&](const std::vector<int>& list) -> int {
-                const auto it = std::find(list.begin(), list.end(), index);
-                if (it == list.end() || list.size() <= 1) return -1;
-                return it != list.begin() ? *(it - 1) : list.back();
-            };
-            previousTrack = findPreviousIn(g_visibleIndices);
+const int slot = findVisibleSlot(index);
+            if (slot >= 0 && g_visibleIndices.size() > 1) {
+                previousTrack = slot > 0 ? g_visibleIndices[slot - 1] : g_visibleIndices.back();
+            }
             if (previousTrack < 0) {
                 previousTrack = (index > 0) ? index - 1 : static_cast<int>(g_playlist.size()) - 1;
             }
@@ -1550,6 +1872,24 @@ int runApplication() {
     };
 
     while (!glfwWindowShouldClose(window)) {
+        if (g_trayExitRequested) {
+            g_trayExitRequested = false;
+            g_forceExitRequested = true;
+            removeTrayIcon();
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+            break;
+        }
+        if (g_trayRestoreRequested) {
+            g_trayRestoreRequested = false;
+            if (g_hiddenToTray) restoreWindowFromTray();
+        }
+        if (g_hideToTrayRequested) {
+            g_hideToTrayRequested = false;
+            if (g_minimizeToTray && !StoragePaths::isIsolatedMode()) {
+                hideWindowToTray();
+                continue;
+            }
+        }
         if (fileDialog != FileDialog::None) {
             switch (std::exchange(fileDialog, FileDialog::None)) {
                 case FileDialog::Tracks: openFileDialog(hwnd); break;
@@ -1579,8 +1919,9 @@ int runApplication() {
         }
         double frameStart = glfwGetTime();
 
-        bool isMinimized = windowShown && (IsIconic(hwnd) || (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0));
-        if (!windowShown || isMinimized) {
+        bool isMinimized = windowShown && !g_hiddenToTray &&
+            (IsIconic(hwnd) || (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0));
+        if (!windowShown || isMinimized || g_hiddenToTray) {
             g_windowOccluded = false;
             g_lastOcclusionCheckTime = 0.0;
         } else {
@@ -1592,7 +1933,7 @@ int runApplication() {
                 g_lastOcclusionCheckTime = nowCheck;
             }
         }
-        if (windowShown && (isMinimized || g_windowOccluded)) {
+        if (windowShown && (g_hiddenToTray || isMinimized || g_windowOccluded)) {
             lastPresentedFrameStart = 0.0;
             // Окно свёрнуто: ожидаем события SMTC / клики по кнопкам панели задач или таймаут 80 мс.
             // При клике в шторке Windows вызов PostMessage(hwnd, WM_NULL) мгновенно будит поток (0 мс задержки).
@@ -1649,6 +1990,90 @@ int runApplication() {
         const float settingsDuration = g_showSettingsWindow ? 0.28f : 0.21f;
         g_settingsAnimProgress = Animation::advance(g_settingsAnimProgress, targetSettings, dt / settingsDuration);
 
+        if (g_searchAuthFlow.highlightTime > 0.0f) {
+            g_searchAuthFlow.highlightTime = std::max(0.0f, g_searchAuthFlow.highlightTime - dt);
+            lastActiveTime = now;
+        }
+        if (g_searchAuthFlow.settingsFlow) {
+            auto& ym = YandexMusicManager::instance();
+            if (g_searchAuthFlow.closePending) {
+                if (!g_showSettingsWindow && g_settingsAnimProgress <= 0.001f) {
+                    const bool shouldResume = g_searchAuthFlow.resumePending &&
+                        g_searchAuthFlow.settingsQuery[0] != '\0';
+                    g_searchSource = g_searchAuthFlow.settingsSource;
+                    strncpy_s(g_searchQuery, sizeof(g_searchQuery), g_searchAuthFlow.settingsQuery, _TRUNCATE);
+                    g_searchDirty = true;
+                    g_searchAuthFlow = SearchAuthFlowState{};
+                    if (shouldResume) {
+                        submitYandexSearch();
+                    }
+                    lastActiveTime = now;
+                }
+            } else {
+                const bool authOk = g_searchAuthFlow.settingsService == AuthHintService::VK
+                    ? (ym.isVkAuthenticated() && !ym.isVkSessionExpired())
+                    : ym.isAuthenticated();
+                if (authOk && g_searchAuthFlow.autoClose) {
+                    g_showSettingsWindow = false;
+                    g_searchAuthFlow.closePending = true;
+                    g_searchAuthFlow.resumePending = true;
+                    g_searchAuthFlow.scrollRequested = false;
+                    lastActiveTime = now;
+                } else if (!g_showSettingsWindow && g_settingsAnimProgress <= 0.001f) {
+                    g_searchAuthFlow.settingsFlow = false;
+                    g_searchAuthFlow.closePending = false;
+                    g_searchAuthFlow.resumePending = false;
+                    g_searchAuthFlow.scrollRequested = false;
+                    g_searchAuthFlow.highlightTime = 0.0f;
+                }
+            }
+        }
+
+        bool shortcutPromptAnimating = false;
+        if (g_shortcutPromptPending) {
+            g_shortcutPromptPending = false;
+            g_shortcutPromptPhase = ShortcutPromptPhase::Opening;
+            g_shortcutPromptAnim = 0.0f;
+            g_shortcutPromptConfirmT = 0.0f;
+        }
+        if (g_shortcutPromptPhase == ShortcutPromptPhase::Opening) {
+            g_shortcutPromptAnim = std::min(1.0f, g_shortcutPromptAnim + dt / 0.28f);
+            shortcutPromptAnimating = true;
+            if (g_shortcutPromptAnim >= 1.0f) {
+                g_shortcutPromptAnim = 1.0f;
+                g_shortcutPromptPhase = ShortcutPromptPhase::Open;
+            }
+        } else if (g_shortcutPromptPhase == ShortcutPromptPhase::Confirmed) {
+            g_shortcutPromptConfirmT = std::min(1.0f, g_shortcutPromptConfirmT + dt / 0.66f);
+            shortcutPromptAnimating = true;
+            if (g_shortcutPromptConfirmT >= 1.0f) {
+                g_shortcutPromptCloseT = 0.0f;
+                g_shortcutPromptPhase = ShortcutPromptPhase::ClosingAccept;
+            }
+        } else if (g_shortcutPromptPhase == ShortcutPromptPhase::ClosingAccept) {
+            g_shortcutPromptCloseT = std::min(1.0f, g_shortcutPromptCloseT + dt / 0.24f);
+            shortcutPromptAnimating = true;
+            if (g_shortcutPromptCloseT >= 1.0f) {
+                g_shortcutPromptCloseT = 0.0f;
+                g_shortcutPromptConfirmT = 0.0f;
+                g_shortcutPromptAnim = 0.0f;
+                g_shortcutPromptPhase = ShortcutPromptPhase::Hidden;
+            }
+        } else if (g_shortcutPromptPhase == ShortcutPromptPhase::ClosingRemind) {
+            g_shortcutPromptCloseT = std::min(1.0f, g_shortcutPromptCloseT + dt / 0.62f);
+            shortcutPromptAnimating = true;
+            if (g_shortcutPromptCloseT >= 1.0f) {
+                g_shortcutPromptCloseT = 0.0f;
+                g_shortcutPromptAnim = 0.0f;
+                g_shortcutPromptPhase = ShortcutPromptPhase::Hidden;
+                g_settingsButtonGlow = 1.0f;
+            }
+        }
+        if (g_settingsButtonGlow > 0.0f) {
+            g_settingsButtonGlow = std::max(0.0f, g_settingsButtonGlow - dt / 0.95f);
+            shortcutPromptAnimating = true;
+        }
+
         // Мгновенная обработка команд SMTC и панели задач в активном режиме
         processMediaActions(audio, now, lastActiveTime);
 
@@ -1663,7 +2088,9 @@ int runApplication() {
                 g_ymLastSearchTypingTime = now;
                 g_ymLastSearchQuery = curQuery;
             }
-            if (curQuery.length() >= 2 && now - g_ymLastSearchTypingTime > 0.28 && g_ymSubmittedQuery != curQuery) {
+            const double searchDebounce = g_searchSource == SearchSource::VK ? 0.60 : 0.28;
+            if (!g_searchAuthFlow.settingsFlow && !g_searchAuthFlow.closePending &&
+                curQuery.length() >= 2 && now - g_ymLastSearchTypingTime > searchDebounce && g_ymSubmittedQuery != curQuery) {
                 submitYandexSearch();
             }
         }
@@ -1754,12 +2181,16 @@ int runApplication() {
 
         // Плавная анимация 3D-разворота бокса (Lyrics / Караоке на задней стороне)
         float targetInspect = (g_lyricsInspectMode && !g_playlist.empty()) ? 1.0f : 0.0f;
-        // Даём окну текста полностью погаснуть, пока бокс ещё развёрнут.
         if (targetInspect == 0.0f && g_lyricsWindowProgress > 0.001f) {
             targetInspect = 1.0f;
         }
         if (g_inspectProgress != targetInspect) {
-            const float duration = targetInspect == 1.0f ? 0.34f : 0.29f;
+            const int inspectTrackIdx = (g_activePlayingTrack >= 0 && g_activePlayingTrack < static_cast<int>(g_playlist.size()))
+                ? g_activePlayingTrack : 0;
+            const bool offscreenInspect = renderer.isInspectTrackOffscreen(inspectTrackIdx, g_visibleIndices, g_shelfScroll);
+            const float duration = targetInspect == 1.0f
+                ? (offscreenInspect ? 0.32f : 0.52f)
+                : (offscreenInspect ? 0.27f : 0.40f);
             g_inspectProgress = Animation::advance(g_inspectProgress, targetInspect, dt / duration);
             lastActiveTime = now;
         }
@@ -1818,6 +2249,7 @@ int runApplication() {
             removalPhase == RemovalPhase::Idle && !g_roulette.active && !g_lyricsInspectMode &&
             g_inspectProgress < 0.01f && !g_showSettingsWindow && g_settingsAnimProgress <= 0.001f &&
             !g_showTrackEditor && !g_showHotkeysDialog && fileDialog == FileDialog::None &&
+            g_shortcutPromptPhase == ShortcutPromptPhase::Hidden &&
             g_pendingPlayback.path.empty() && !edgePopupOpen && !io.WantTextInput;
         const bool edgeArrowsAllowed = sceneControlsAllowed && g_edgeArrowsEnabled;
         const float edgeUiScale = std::clamp(std::min(static_cast<float>(w) / 1380.0f,
@@ -2103,11 +2535,11 @@ int runApplication() {
             return x >= zoneMin.x && x <= zoneMax.x && y >= zoneMin.y && y <= zoneMax.y;
         };
         const auto captureRemovalPose = [&](int track) {
-            const auto slot = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), track);
-            if (slot == g_visibleIndices.end()) return false;
+            const int slot = findVisibleSlot(track);
+            if (slot < 0) return false;
             const float lift = track == g_activePlayingTrack
                 ? (1.0f - std::cos(static_cast<float>(now) * 6.4f)) * 0.011f : 0.0f;
-            removal = renderer.removalPose(track, static_cast<int>(slot - g_visibleIndices.begin()),
+            removal = renderer.removalPose(track, slot,
                                            g_shelfScroll, g_hoverWeights[track], lift);
             return true;
         };
@@ -2120,8 +2552,7 @@ int runApplication() {
         };
 
         if (visibleTracksChanged && removal.track >= 0) {
-            const auto slot = std::find(g_visibleIndices.begin(), g_visibleIndices.end(), removal.track);
-            removal.slot = slot == g_visibleIndices.end() ? -1 : static_cast<int>(slot - g_visibleIndices.begin());
+            removal.slot = findVisibleSlot(removal.track);
         }
 
         if (removalPhase == RemovalPhase::Idle && !io.WantCaptureMouse && !g_edgeArrowHovered &&
@@ -2345,6 +2776,7 @@ int runApplication() {
                                          isScrolling ||
                                          g_roulette.active ||
                                          g_settingsAnimProgress != targetSettings ||
+                                         shortcutPromptAnimating ||
                                          (g_showTrackEditor && g_editorAnim != (g_editorClosing ? 0.0f : 1.0f)) ||
                                          (discFlightProgress < 1.0f && g_selectedTrack != -1);
 
@@ -2397,10 +2829,18 @@ int runApplication() {
                                  static_cast<float>(now), targetAccent, removal, dockCoverCenter, dockCoverSize, renderProfiler);
         };
         // A modal editor keeps the settled backdrop while its controls are rendered live.
-        const bool stableBackdrop = removalPhase == RemovalPhase::Idle &&
-                                    g_showTrackEditor && !g_editorClosing && g_editorAnim >= 1.0f && !themeMoving &&
-                                    !libraryChanged && !visibleTracksChanged && !visibleTexturesPending &&
+        const bool editorStable = removalPhase == RemovalPhase::Idle &&
+                                  g_showTrackEditor && !g_editorClosing && g_editorAnim >= 1.0f && !themeMoving &&
+                                  !libraryChanged && !visibleTracksChanged && !visibleTexturesPending &&
+                                  !renderer.isAccentTransitioning() && !isScrolling;
+        const bool settingsStable = removalPhase == RemovalPhase::Idle &&
+                                    g_showSettingsWindow && g_settingsAnimProgress >= 1.0f &&
+                                    g_shortcutPromptPhase == ShortcutPromptPhase::Hidden &&
+                                    !g_showTrackEditor && !g_showDebugOverlay && !audio.isPlaying() &&
+                                    !renderer.hasVisiblePlayingCase() && !themeMoving && !libraryChanged &&
+                                    !visibleTracksChanged && !visibleTexturesPending &&
                                     !renderer.isAccentTransitioning() && !isScrolling;
+        const bool stableBackdrop = editorStable || settingsStable;
         const bool reuseBackdrop = stableBackdrop && g_screenBlur.reusable &&
                                    g_screenBlur.w == w && g_screenBlur.h == h &&
                                    g_screenBlur.activeTrack == g_activePlayingTrack &&
@@ -2436,7 +2876,8 @@ int runApplication() {
                 g_showSettingsWindow = false;
             lastActiveTime = now;
         }
-        if (!g_showSettingsWindow && g_settingsAnimProgress == 0.0f && !io.WantTextInput) {
+        if (!g_showSettingsWindow && g_settingsAnimProgress == 0.0f && !io.WantTextInput &&
+            g_shortcutPromptPhase == ShortcutPromptPhase::Hidden) {
             bool ctrl = io.KeyCtrl;
             bool shift = io.KeyShift;
 
@@ -2588,6 +3029,7 @@ int runApplication() {
         drawPlayerDock(DockUIContext{w, h, displayTrackIdx, dockX, dockY, dockW, dockH, dockCoverSize, dockCoverInset, hudAlpha, discFlightProgress, themeEase, now, lastActiveTime, renderer, audio, io});
         const bool dockVisible = hudAlpha > 0.01f && !g_playlist.empty();
         const bool miniLyricsSuppressed = settingsOverScene || g_showTrackEditor || g_showHotkeysDialog ||
+            g_shortcutPromptPhase != ShortcutPromptPhase::Hidden ||
             fileDialog != FileDialog::None || !g_pendingPlayback.path.empty() || g_lyricsInspectMode ||
             g_inspectProgress > 0.01f ||
             ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
@@ -2814,6 +3256,10 @@ int runApplication() {
                     g_coverFetcher.requestCover(ct.widePath, ct.artist, ct.title, ct.album, true);
                 }
                 if (RoundedMenuItem("Редактор трека", menuAccent)) {
+                    const ImVec2 itemMin = ImGui::GetItemRectMin();
+                    const ImVec2 itemMax = ImGui::GetItemRectMax();
+                    g_editorOriginMin = ImVec2(itemMin.x, itemMin.y);
+                    g_editorOriginMax = ImVec2(itemMax.x, itemMax.y);
                     openTrackEditor(g_contextMenuTrack);
                 }
             }
@@ -2867,8 +3313,7 @@ int runApplication() {
         const ImVec4 dialogField = CalmGlassField(themeEase, 1.8f);
         const auto pushDialogPalette = [&] {
             ImGui::PushStyleColor(ImGuiCol_PopupBg, dialogBg);
-            ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg,
-                                  dialogSurface(ImVec4(0.02f, 0.025f, 0.04f, 0.50f), ImVec4(0.06f, 0.07f, 0.10f, 0.32f)));
+            ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
             ImGui::PushStyleColor(ImGuiCol_Border, dialogBorder);
             ImGui::PushStyleColor(ImGuiCol_Separator, dialogBorder);
             ImGui::PushStyleColor(ImGuiCol_Text, dialogInk);
@@ -2909,12 +3354,15 @@ int runApplication() {
         bool editorFinishedClosing = false;
         if (g_showTrackEditor) {
             const float editorTarget = g_editorClosing ? 0.0f : 1.0f;
-            const float editorDuration = g_editorClosing ? 0.18f : 0.24f;
+            const float editorDuration = g_editorClosing ? 0.26f : 0.34f;
             g_editorAnim = Animation::advance(g_editorAnim, editorTarget, dt / editorDuration);
         } else {
             g_editorAnim = 0.0f;
         }
         const float editorEased = Animation::smoothStep(g_editorAnim);
+        const float editorSurfaceAlpha = glm::smoothstep(0.0f, 0.65f, g_editorAnim);
+        const float editorContentAlpha = glm::smoothstep(0.42f, 0.95f, g_editorAnim);
+        const float editorDimAlpha = glm::smoothstep(0.0f, 0.55f, g_editorAnim);
 
         if (g_showTrackEditor && !s_editorWasOpen) {
             ImGui::OpenPopup("Редактор трека##TrackEditor");
@@ -2933,8 +3381,7 @@ int runApplication() {
             const float coverSide = std::clamp(std::floor((width - paddingX * 2.0f) * 0.31f), 154.0f, 238.0f);
             const float contentHeight = 166.0f + coverSide + buttonHeight * 2.0f + actionGap + 8.0f;
             const float height = std::min(contentHeight, std::max(300.0f, io.DisplaySize.y - 28.0f));
-            const float slide = (1.0f - editorEased) * 18.0f;
-            ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f + slide),
+            ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
                                     ImGuiCond_Always, ImVec2(0.5f, 0.5f));
             ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(paddingX, paddingY));
@@ -2942,13 +3389,62 @@ int runApplication() {
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 11.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
             pushDialogPalette();
+            const bool editorGlassReady = g_screenBlur.ensure(w, h);
 
             if (ImGui::BeginPopupModal("Редактор трека##TrackEditor", &g_showTrackEditor,
                                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings)) {
-                DrawWindowMaterial(themeEase, editorEased);
+                                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings |
+                                       ImGuiWindowFlags_NoBackground)) {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 g_editorForegroundDrawLists.push_back(dl);
+
+                const ImVec2 finalMin = ImGui::GetWindowPos();
+                const ImVec2 finalSize = ImGui::GetWindowSize();
+                const ImVec2 finalMax(finalMin.x + finalSize.x, finalMin.y + finalSize.y);
+                ImVec2 originMin = g_editorOriginMin;
+                ImVec2 originMax = g_editorOriginMax;
+                if (originMax.x <= originMin.x || originMax.y <= originMin.y) {
+                    const ImVec2 center((finalMin.x + finalMax.x) * 0.5f,
+                                        (finalMin.y + finalMax.y) * 0.5f);
+                    originMin = center;
+                    originMax = center;
+                }
+                const ImVec2 panelMin(originMin.x + (finalMin.x - originMin.x) * editorEased,
+                                      originMin.y + (finalMin.y - originMin.y) * editorEased);
+                const ImVec2 panelMax(originMax.x + (finalMax.x - originMax.x) * editorEased,
+                                      originMax.y + (finalMax.y - originMax.y) * editorEased);
+                const float startRounding = std::min(18.0f,
+                    std::min(originMax.x - originMin.x, originMax.y - originMin.y) * 0.5f);
+                const float panelRounding = startRounding + (18.0f - startRounding) * editorEased;
+
+                dl->PushClipRect(ImVec2(0.0f, 0.0f), io.DisplaySize, false);
+                if (editorDimAlpha > 0.001f) {
+                    ImVec4 scrim = dialogSurface(ImVec4(0.02f, 0.025f, 0.04f, 0.50f),
+                                                 ImVec4(0.06f, 0.07f, 0.10f, 0.32f));
+                    scrim.w *= editorDimAlpha;
+                    dl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, ImGui::GetColorU32(scrim));
+                }
+                if (editorGlassReady && g_screenBlur.smallTex[0] != 0 && editorSurfaceAlpha > 0.001f) {
+                    const ImVec2 uvMin(panelMin.x / io.DisplaySize.x, 1.0f - panelMin.y / io.DisplaySize.y);
+                    const ImVec2 uvMax(panelMax.x / io.DisplaySize.x, 1.0f - panelMax.y / io.DisplaySize.y);
+                    dl->AddImageRounded((ImTextureID)(intptr_t)g_screenBlur.smallTex[0], panelMin, panelMax,
+                        uvMin, uvMax,
+                        ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, editorSurfaceAlpha)),
+                        panelRounding, ImDrawFlags_RoundCornersAll);
+                }
+                if (editorSurfaceAlpha > 0.001f) {
+                    const ImVec4 panelSurface(dialogBg.x, dialogBg.y, dialogBg.z,
+                                              dialogBg.w * editorSurfaceAlpha);
+                    dl->AddRectFilled(panelMin, panelMax, ImGui::GetColorU32(panelSurface), panelRounding);
+                    const ImVec4 panelBorder(dialogBorder.x, dialogBorder.y, dialogBorder.z,
+                                             dialogBorder.w * editorSurfaceAlpha);
+                    dl->AddRect(ImVec2(panelMin.x + 0.5f, panelMin.y + 0.5f),
+                                ImVec2(panelMax.x - 0.5f, panelMax.y - 0.5f),
+                                ImGui::GetColorU32(panelBorder), panelRounding, 0, 1.0f);
+                }
+                dl->PopClipRect();
+                const int contentVtxBegin = dl->VtxBuffer.Size;
+                ImGui::PushClipRect(panelMin, panelMax, true);
                 const ImVec4 accent(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1);
                 const float left = ImGui::GetCursorPosX();
                 const float contentWidth = ImGui::GetContentRegionAvail().x;
@@ -3108,7 +3604,19 @@ int runApplication() {
                     ImGui::PopStyleColor();
                 }
 
-                if (g_editorClosing && g_editorAnim <= 0.01f) {
+                const int contentVtxEnd = dl->VtxBuffer.Size;
+                ImGui::PopClipRect();
+                if (editorContentAlpha < 0.999f) {
+                    const int contentAlpha = static_cast<int>(
+                        std::clamp(editorContentAlpha, 0.0f, 1.0f) * 255.0f);
+                    for (int i = contentVtxBegin; i < contentVtxEnd; ++i) {
+                        ImDrawVert& v = dl->VtxBuffer[i];
+                        const ImU32 a = ((v.col >> IM_COL32_A_SHIFT) & 0xFF) * contentAlpha / 255;
+                        v.col = (v.col & ~(0xFFu << IM_COL32_A_SHIFT)) |
+                                (static_cast<ImU32>(a) << IM_COL32_A_SHIFT);
+                    }
+                }
+                if (g_editorClosing && g_editorAnim <= 0.001f) {
                     editorFinishedClosing = true;
                     ImGui::CloseCurrentPopup();
                 }
@@ -3127,7 +3635,8 @@ int runApplication() {
             fileDialog != FileDialog::None) {
             frameRate = FrameRate::Active;
         } else if (miniLyricsAnimating || caseBobbing || g_lyricsInspectMode || g_showSettingsWindow ||
-                   g_showTrackEditor || io.WantTextInput || now < g_noticeUntil) {
+                   g_showTrackEditor || g_shortcutPromptPhase != ShortcutPromptPhase::Hidden ||
+                   io.WantTextInput || now < g_noticeUntil) {
             frameRate = FrameRate::Panel;
         } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || !g_pendingLoadQueue.empty() ||
                    visibleTexturesPending || yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
@@ -3135,15 +3644,305 @@ int runApplication() {
         }
         if (renderProfiler) g_renderProfiler.setFrameContext(now, static_cast<int>(frameRate));
         renderDebugOverlay(frameRate, currentThemeAccent, w, h);
-        drawSettingsScreen(SettingsUIContext{w, h, io, now, lastActiveTime, themeEase, topBarY, topBarH, leftCtrlW, setPillX, setPillY, renderer, audio, settingsAAExpanded, fileDialog});
+        g_settingsForegroundDrawLists.clear();
+        drawSettingsScreen(SettingsUIContext{w, h, io, now, lastActiveTime, themeEase, topBarY, topBarH, leftCtrlW, setPillX, setPillY, renderer, audio, settingsAAExpanded, fileDialog, settingsStable});
         if (settingsOverScene)
             drawWindowControls(WindowControlsContext{hwnd, w, h, topBarY, topBarH, themeEase, true, renderer});
+
+        if (g_shortcutPromptPhase != ShortcutPromptPhase::Hidden) {
+            constexpr float kPromptW = 460.0f;
+            constexpr float kPromptH = 236.0f;
+            constexpr float kPromptPad = 18.0f;
+            constexpr float kPromptIcon = 40.0f;
+            constexpr float kPromptIconY = 16.0f;
+            constexpr float kPromptTitleY = 64.0f;
+            constexpr float kPromptBodyY = 96.0f;
+            constexpr float kPromptBodyLineGap = 27.0f;
+            constexpr float kPromptButtonH = 38.0f;
+            constexpr float kPromptButtonGap = 10.0f;
+            constexpr float kPromptAcceptW = 112.0f;
+            constexpr float kPromptRemindW = 176.0f;
+            constexpr float kPromptButtonY = kPromptH - kPromptPad - kPromptButtonH;
+            constexpr float kPromptButtonsW = kPromptRemindW + kPromptButtonGap + kPromptAcceptW;
+            constexpr float kPromptRemindX = (kPromptW - kPromptButtonsW) * 0.5f;
+            constexpr float kPromptAcceptX = kPromptRemindX + kPromptRemindW + kPromptButtonGap;
+
+            ImVec2 promptCenter(w * 0.5f, h * 0.5f - 6.0f);
+            float promptScale = 1.0f;
+            float promptAlpha = 1.0f;
+            float promptOffsetY = 0.0f;
+            if (g_shortcutPromptPhase == ShortcutPromptPhase::Opening) {
+                const float e = Animation::smoothStep(g_shortcutPromptAnim);
+                promptScale = 0.94f + 0.06f * e;
+                promptAlpha = glm::smoothstep(0.0f, 0.80f, g_shortcutPromptAnim);
+                promptOffsetY = (1.0f - e) * 12.0f;
+            } else if (g_shortcutPromptPhase == ShortcutPromptPhase::ClosingAccept) {
+                const float e = Animation::smoothStep(g_shortcutPromptCloseT);
+                promptScale = 1.0f - 0.05f * e;
+                promptAlpha = 1.0f - e;
+                promptOffsetY = e * 8.0f;
+            } else if (g_shortcutPromptPhase == ShortcutPromptPhase::ClosingRemind) {
+                const float e = Animation::smootherStep(g_shortcutPromptCloseT);
+                const float topScale = topBarH / 46.0f;
+                const ImVec2 target(setPillX + leftCtrlW * 0.5f, topBarY + topBarH * 0.5f);
+                const float targetScale = std::clamp((30.0f * topScale) / kPromptH, 0.09f, 0.16f);
+                promptCenter.x = promptCenter.x + (target.x - promptCenter.x) * e;
+                promptCenter.y = promptCenter.y + (target.y - promptCenter.y) * e;
+                promptScale = 1.0f + (targetScale - 1.0f) * e;
+                promptAlpha = 1.0f - glm::smoothstep(0.18f, 0.94f, g_shortcutPromptCloseT);
+            }
+            if (promptAlpha > 0.001f) {
+                const ImVec2 panelMin(promptCenter.x - kPromptW * 0.5f * promptScale,
+                                      promptCenter.y - kPromptH * 0.5f * promptScale + promptOffsetY);
+                const ImVec2 panelMax(promptCenter.x + kPromptW * 0.5f * promptScale,
+                                      promptCenter.y + kPromptH * 0.5f * promptScale + promptOffsetY);
+                const float rounding = 22.0f * promptScale;
+                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+                ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+                ImGui::Begin("##ShortcutPromptLayer", nullptr,
+                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                    ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav);
+                ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+                ImDrawList* promptDl = ImGui::GetWindowDrawList();
+                const ImVec4 ink = ImLerp(ImVec4(0.95f, 0.96f, 0.99f, 1.0f), ImVec4(0.16f, 0.19f, 0.25f, 1.0f), themeEase);
+                const ImVec4 muted = ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1.0f), ImVec4(0.36f, 0.40f, 0.48f, 1.0f), themeEase);
+                const ImVec4 accent4(currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b, 1.0f);
+                const auto promptColor = [&](const ImVec4& c, float alphaMul = 1.0f) {
+                    return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * promptAlpha * alphaMul));
+                };
+                const ImVec4 scrim = ImLerp(ImVec4(0.02f, 0.025f, 0.04f, 0.38f), ImVec4(0.06f, 0.07f, 0.10f, 0.30f), themeEase);
+                promptDl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, promptColor(scrim));
+                ImVec4 promptGlass = CalmGlassSurface(themeEase);
+        promptGlass = ImLerp(promptGlass, ImVec4(0.925f, 0.94f, 0.965f, 0.90f), themeEase);
+                promptGlass.w *= promptAlpha;
+                DrawFrostedBackdropSurface(*promptDl, panelMin, panelMax, rounding, 0, promptGlass, promptAlpha, w, h);
+                const ImVec4 darkPanelBorder = CalmGlassBorder(0.0f, promptAlpha * 1.35f);
+        const ImVec4 lightPanelBorder(0.14f, 0.18f, 0.26f, 0.18f * promptAlpha);
+        const ImVec4 border = ImLerp(darkPanelBorder, lightPanelBorder, themeEase);
+                promptDl->AddRect(ImVec2(panelMin.x + 0.5f, panelMin.y + 0.5f),
+                                  ImVec2(panelMax.x - 0.5f, panelMax.y - 0.5f),
+                                  ImGui::GetColorU32(border), rounding, 0, 1.0f);
+                const auto P = [&](float x, float y) {
+                    return ImVec2(panelMin.x + x * promptScale, panelMin.y + y * promptScale);
+                };
+                promptDl->PushClipRect(panelMin, panelMax, true);
+
+                const float iconLeft = (kPromptW - kPromptIcon) * 0.5f;
+                const ImVec2 iconMin = P(iconLeft, kPromptIconY);
+                const ImVec2 iconMax = P(iconLeft + kPromptIcon, kPromptIconY + kPromptIcon);
+                promptDl->AddRectFilled(iconMin, iconMax, promptColor(ImVec4(accent4.x, accent4.y, accent4.z, 0.16f)),
+                                        13.0f * promptScale);
+                promptDl->AddRect(iconMin, iconMax, promptColor(ImVec4(accent4.x, accent4.y, accent4.z, 0.34f)),
+                                  13.0f * promptScale, 0, 1.0f);
+                const ImVec4 iconInk = ImLerp(ink, accent4, 0.55f);
+                const float ix = iconLeft + 10.0f;
+                const float iy = kPromptIconY + 11.0f;
+                promptDl->AddRect(P(ix, iy), P(ix + 20.0f, iy + 13.0f), promptColor(iconInk),
+                                  2.0f * promptScale, 0, 1.4f * promptScale);
+                promptDl->AddLine(P(ix + 10.0f, iy + 13.0f), P(ix + 10.0f, iy + 17.0f),
+                                  promptColor(iconInk), 1.4f * promptScale);
+                promptDl->AddLine(P(ix + 4.0f, iy + 17.0f), P(ix + 16.0f, iy + 17.0f),
+                                  promptColor(iconInk), 1.4f * promptScale);
+
+                const auto centeredTextPos = [&](ImFont* font, float fontSize, const char* text, float localY) {
+                    const ImVec2 extent = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+                    return ImVec2(std::round(panelMin.x + (kPromptW * promptScale - extent.x) * 0.5f),
+                                  std::round(panelMin.y + localY * promptScale));
+                };
+                ImFont* titleFont = g_fontTitleBold ? g_fontTitleBold
+                    : (g_fontSettingsBold ? g_fontSettingsBold
+                    : (g_fontArtistMed ? g_fontArtistMed : ImGui::GetFont()));
+                const float titleSize = titleFont->FontSize * promptScale;
+                const char* titleText = "Создать ярлык на рабочем столе?";
+                promptDl->AddText(titleFont, titleSize,
+                                  centeredTextPos(titleFont, titleSize, titleText, kPromptTitleY),
+                                  promptColor(ink), titleText);
+                ImFont* bodyFont = g_fontMainMed ? g_fontMainMed : (g_fontMain ? g_fontMain : ImGui::GetFont());
+                const float bodySize = bodyFont->FontSize * promptScale;
+                const char* bodyLine1 = "Создать ярлык на рабочем столе, чтобы";
+                const char* bodyLine2 = "запускать плеер в один клик?";
+                promptDl->AddText(bodyFont, bodySize,
+                                  centeredTextPos(bodyFont, bodySize, bodyLine1, kPromptBodyY),
+                                  promptColor(muted), bodyLine1);
+                promptDl->AddText(bodyFont, bodySize,
+                                  centeredTextPos(bodyFont, bodySize, bodyLine2, kPromptBodyY + kPromptBodyLineGap),
+                                  promptColor(muted), bodyLine2);
+
+                const bool promptInteractive = g_shortcutPromptPhase == ShortcutPromptPhase::Open;
+                const bool promptAcceptedVisual = g_shortcutPromptPhase == ShortcutPromptPhase::Confirmed ||
+                                                  g_shortcutPromptPhase == ShortcutPromptPhase::ClosingAccept;
+                const float acceptMorph = promptAcceptedVisual
+                    ? Animation::smoothStep(std::clamp(g_shortcutPromptConfirmT / 0.38f, 0.0f, 1.0f))
+                    : 0.0f;
+                const auto promptButton = [&](const char* id, const char* label, float localX,
+                                              float localW, bool primary, bool acceptButton = false) {
+                    const ImVec2 bMin = P(localX, kPromptButtonY);
+                    const ImVec2 bMax = P(localX + localW, kPromptButtonY + kPromptButtonH);
+                    bool hovered = false;
+                    bool held = false;
+                    bool pressed = false;
+                    if (promptInteractive) {
+                        ImGui::SetCursorScreenPos(bMin);
+                        pressed = ImGui::InvisibleButton(id, ImVec2(bMax.x - bMin.x, bMax.y - bMin.y));
+                        hovered = ImGui::IsItemHovered();
+                        held = ImGui::IsItemActive();
+                    }
+                    const float buttonRounding = 12.0f * promptScale;
+                    ImVec4 fill;
+                    ImVec4 buttonBorder;
+                    if (primary) {
+                        const ImVec4 base = ImLerp(ImVec4(0.17f, 0.19f, 0.24f, 1.0f),
+                            ImVec4(0.82f, 0.84f, 0.88f, 1.0f), themeEase);
+                        const float idleMix = 0.25f + 0.10f * themeEase;
+                        const float hoverMix = 0.37f + 0.10f * themeEase;
+                        const float heldMix = 0.48f + 0.09f * themeEase;
+                        fill = held ? ImLerp(base, accent4, heldMix)
+                                : (hovered ? ImLerp(base, accent4, hoverMix) : ImLerp(base, accent4, idleMix));
+                        buttonBorder = ImVec4(accent4.x, accent4.y, accent4.z, 0.52f + 0.08f * themeEase);
+                        if (acceptButton && promptAcceptedVisual) {
+                            fill = ImLerp(base, accent4, 0.25f + 0.10f * themeEase + 0.18f * acceptMorph);
+                            buttonBorder = ImVec4(accent4.x, accent4.y, accent4.z,
+                                0.52f + 0.08f * themeEase + 0.28f * acceptMorph - 0.16f * themeEase * acceptMorph);
+                        }
+                    } else {
+                        const float neutralAlpha = held ? 0.24f : (hovered ? 0.17f : 0.09f);
+                        const ImVec4 lightFill(0.18f, 0.22f, 0.30f, held ? 0.22f : (hovered ? 0.17f : 0.12f));
+                        fill = ImLerp(ImVec4(1.0f, 1.0f, 1.0f, neutralAlpha), lightFill, themeEase);
+                        const ImVec4 lightBorder(0.18f, 0.22f, 0.30f, held ? 0.32f : (hovered ? 0.26f : 0.20f));
+                        buttonBorder = ImLerp(CalmGlassBorder(0.0f, 1.35f), lightBorder, themeEase);
+                    }
+                    if (acceptButton && promptAcceptedVisual && acceptMorph > 0.001f) {
+                        const float glowSpread = (1.5f + 2.5f * acceptMorph) * promptScale;
+                        promptDl->AddRectFilled(ImVec2(bMin.x - glowSpread, bMin.y - glowSpread),
+                                                ImVec2(bMax.x + glowSpread, bMax.y + glowSpread),
+                                                promptColor(accent4, 0.10f * acceptMorph),
+                                                buttonRounding + glowSpread);
+                    }
+                    promptDl->AddRectFilled(bMin, bMax, promptColor(fill), buttonRounding);
+                    promptDl->AddRect(bMin, bMax, promptColor(buttonBorder), buttonRounding, 0, 1.0f);
+                    ImFont* buttonFont = g_fontSettingsBold ? g_fontSettingsBold
+                        : (g_fontMainBold ? g_fontMainBold : ImGui::GetFont());
+                    const float buttonFontSize = buttonFont->FontSize * promptScale;
+                    float inkMinX = 1e30f, inkMaxX = -1e30f;
+                    float inkMinY = 1e30f, inkMaxY = -1e30f;
+                    float cursorX = 0.0f;
+                    const float fontScale = buttonFontSize / buttonFont->FontSize;
+                    const unsigned char* p = reinterpret_cast<const unsigned char*>(label);
+                    while (*p) {
+                        unsigned int c = *p;
+                        if (c < 0x80) {
+                            ++p;
+                        } else if ((c & 0xE0) == 0xC0 && p[1]) {
+                            c = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+                            p += 2;
+                        } else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+                            c = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+                            p += 3;
+                        } else if ((c & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+                            c = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+                            p += 4;
+                        } else {
+                            ++p;
+                            continue;
+                        }
+                        if (c < 32) continue;
+                        const ImFontGlyph* glyph = buttonFont->FindGlyph(static_cast<ImWchar>(c));
+                        if (!glyph) continue;
+                        if (glyph->Visible) {
+                            inkMinX = (std::min)(inkMinX, cursorX + glyph->X0 * fontScale);
+                            inkMaxX = (std::max)(inkMaxX, cursorX + glyph->X1 * fontScale);
+                            inkMinY = (std::min)(inkMinY, glyph->Y0 * fontScale);
+                            inkMaxY = (std::max)(inkMaxY, glyph->Y1 * fontScale);
+                        }
+                        cursorX += glyph->AdvanceX * fontScale;
+                    }
+                    ImVec2 textPos;
+                    if (inkMinX <= inkMaxX && inkMinY <= inkMaxY) {
+                        textPos = ImVec2(std::round((bMin.x + bMax.x) * 0.5f - (inkMinX + inkMaxX) * 0.5f),
+                                         std::round((bMin.y + bMax.y) * 0.5f - (inkMinY + inkMaxY) * 0.5f));
+                    } else {
+                        const ImVec2 textSize = buttonFont->CalcTextSizeA(buttonFontSize, FLT_MAX, 0.0f, label);
+                        textPos = ImVec2(std::round(bMin.x + (bMax.x - bMin.x - textSize.x) * 0.5f),
+                                         std::round(bMin.y + (bMax.y - bMin.y - textSize.y) * 0.5f));
+                    }
+                    if (acceptButton && promptAcceptedVisual) {
+                        const float labelFade = 1.0f - Animation::smoothStep(
+                            std::clamp(acceptMorph / 0.55f, 0.0f, 1.0f));
+                        if (labelFade > 0.001f) {
+                            const ImVec2 labelPos(textPos.x, textPos.y + (1.0f - labelFade) * 4.0f * promptScale);
+                            promptDl->AddText(buttonFont, buttonFontSize, labelPos,
+                                              promptColor(ink, labelFade), label);
+                        }
+                        const float checkIn = Animation::smoothStep(
+                            std::clamp((acceptMorph - 0.25f) / 0.75f, 0.0f, 1.0f));
+                        if (checkIn > 0.001f) {
+                            const ImVec2 c((bMin.x + bMax.x) * 0.5f, (bMin.y + bMax.y) * 0.5f);
+                            const ImVec2 p0(c.x - 7.4f * promptScale, c.y + 0.4f * promptScale);
+                            const ImVec2 p1(c.x - 2.0f * promptScale, c.y + 5.6f * promptScale);
+                            const ImVec2 p2(c.x + 8.2f * promptScale, c.y - 5.4f * promptScale);
+                            const ImU32 checkCol = promptColor(ImVec4(ink.x, ink.y, ink.z, 1.0f));
+                            const float thickness = 2.4f * promptScale;
+                            const float first = std::clamp(checkIn / 0.48f, 0.0f, 1.0f);
+                            const float second = std::clamp((checkIn - 0.42f) / 0.58f, 0.0f, 1.0f);
+                            if (second > 0.001f) {
+                                const ImVec2 end(p1.x + (p2.x - p1.x) * second,
+                                                 p1.y + (p2.y - p1.y) * second);
+                                const ImVec2 points[3] = {p0, p1, end};
+                                promptDl->AddPolyline(points, 3, checkCol, 0, thickness);
+                            } else if (first > 0.001f) {
+                                const ImVec2 end(p0.x + (p1.x - p0.x) * first,
+                                                 p0.y + (p1.y - p0.y) * first);
+                                const ImVec2 points[2] = {p0, end};
+                                promptDl->AddPolyline(points, 2, checkCol, 0, thickness);
+                            }
+                        }
+                    } else {
+                        promptDl->AddText(buttonFont, buttonFontSize, textPos, promptColor(ink), label);
+                    }
+                    return pressed;
+                };
+                const bool remindPressed = promptButton("##PromptRemindLater", "Напомнить позже",
+                                                         kPromptRemindX, kPromptRemindW, false);
+                const bool acceptPressed = promptButton("##PromptAccept", "Хорошо",
+                                                        kPromptAcceptX, kPromptAcceptW, true, true);
+                promptDl->PopClipRect();
+                ImGui::End();
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar(2);
+
+                if (acceptPressed) {
+                    if (createJewelFlowDesktopShortcut()) {
+                        g_desktopShortcutPromptNextAt = 0;
+                        saveSettingsToDisk(audio);
+                        g_shortcutPromptPhase = ShortcutPromptPhase::Confirmed;
+                        g_shortcutPromptConfirmT = 0.0f;
+                        g_shortcutPromptCloseT = 0.0f;
+                    } else {
+                        showNotice("Не удалось создать ярлык на рабочем столе");
+                    }
+                    lastActiveTime = now;
+                } else if (remindPressed) {
+                    g_desktopShortcutPromptNextAt =
+                        static_cast<long long>(std::time(nullptr)) + 7LL * 24LL * 60LL * 60LL;
+                    saveSettingsToDisk(audio);
+                    g_shortcutPromptPhase = ShortcutPromptPhase::ClosingRemind;
+                    g_shortcutPromptCloseT = 0.0f;
+                    g_shortcutPromptConfirmT = 0.0f;
+                    lastActiveTime = now;
+                }
+            }
+        }
 
         // Красивое размытие фона под редактором вместо стандартного затемнения.
         // Сначала выясняем, получится ли подготовить blur-текстуры, чтобы не
         // оставить фон без затемнения и без размытия.
         const bool editorGlassActive = g_showTrackEditor && !g_editorForegroundDrawLists.empty() &&
                                        g_screenBlur.ensure(w, h);
+        const bool settingsGlassActive = settingsStable && !g_settingsForegroundDrawLists.empty() && g_screenBlur.ensure(w, h);
         ImGui::Render();
 
         const auto renderInterface = [&](ImDrawData* data) {
@@ -3158,17 +3957,18 @@ int runApplication() {
 
         ImDrawData* mainDrawData = ImGui::GetDrawData();
         int foregroundStart = mainDrawData->CmdListsCount;
-        if (!g_editorForegroundDrawLists.empty()) {
-            for (int i = 0; i < mainDrawData->CmdListsCount; ++i) {
-                if (std::find(g_editorForegroundDrawLists.begin(), g_editorForegroundDrawLists.end(),
-                              mainDrawData->CmdLists[i]) != g_editorForegroundDrawLists.end()) {
-                    foregroundStart = (std::min)(foregroundStart, i);
-                }
+        for (int i = 0; i < mainDrawData->CmdListsCount; ++i) {
+            ImDrawList* list = mainDrawData->CmdLists[i];
+            if (std::find(g_editorForegroundDrawLists.begin(), g_editorForegroundDrawLists.end(), list) !=
+                    g_editorForegroundDrawLists.end() ||
+                std::find(g_settingsForegroundDrawLists.begin(), g_settingsForegroundDrawLists.end(), list) !=
+                    g_settingsForegroundDrawLists.end()) {
+                foregroundStart = (std::min)(foregroundStart, i);
             }
         }
 
         if (foregroundStart < mainDrawData->CmdListsCount &&
-            (editorGlassActive || editorFinishedClosing)) {
+            (editorGlassActive || settingsGlassActive || editorFinishedClosing)) {
             ImDrawData backgroundData;
             backgroundData.Valid = true;
             backgroundData.DisplayPos = mainDrawData->DisplayPos;
@@ -3189,20 +3989,6 @@ int runApplication() {
                     renderInterface(&backgroundData);
                 }
             } else {
-                // Плавно проявляем/скрываем всё содержимое редактора через альфу вершин.
-                if (editorEased < 0.999f) {
-                    const int animAlpha = static_cast<int>(
-                        std::clamp(editorEased, 0.0f, 1.0f) * 255.0f);
-                    for (int i = foregroundStart; i < mainDrawData->CmdListsCount; ++i) {
-                        ImDrawList* dl = mainDrawData->CmdLists[i];
-                        for (ImDrawVert& v : dl->VtxBuffer) {
-                            const ImU32 a = ((v.col >> IM_COL32_A_SHIFT) & 0xFF) * animAlpha / 255;
-                            v.col = (v.col & ~(0xFFu << IM_COL32_A_SHIFT)) |
-                                    (static_cast<ImU32>(a) << IM_COL32_A_SHIFT);
-                        }
-                    }
-                }
-
                 ImDrawData foregroundData;
                 foregroundData.Valid = true;
                 foregroundData.DisplayPos = mainDrawData->DisplayPos;
@@ -3219,7 +4005,7 @@ int runApplication() {
                     }
                     {
                         RenderProfiler::Scope timing(renderProfiler, RenderStage::Blur);
-                        g_screenBlur.capture();
+                        g_screenBlur.capture(true);
                     }
                     g_screenBlur.reusable = stableBackdrop && !g_editorClosing;
                     g_screenBlur.activeTrack = g_activePlayingTrack;
@@ -3228,10 +4014,9 @@ int runApplication() {
                     g_screenBlur.reflections = renderer.isReflectionsEnabled();
                     g_screenBlur.coverRevision = g_coverTextures.revision();
                     g_screenBlur.badgeRevision = g_badgeRevision;
-                }
-                {
+                } else {
                     RenderProfiler::Scope timing(renderProfiler, RenderStage::Blur);
-                    g_screenBlur.present();
+                    g_screenBlur.presentSharp();
                 }
                 if (foregroundData.CmdListsCount > 0) {
                     renderInterface(&foregroundData);
@@ -3366,11 +4151,11 @@ int runApplication() {
             // Resume animation with a normal frame step after a long wait.
             lastTime = std::max(lastTime, glfwGetTime() - 1.0 / 60.0);
         } else {
-            const double remaining = nextFrameTime - glfwGetTime();
-            if (remaining >= 0.001) Sleep(static_cast<DWORD>(remaining * 1000.0));
+            frameTimer.waitUntil(nextFrameTime);
         }
     }
 
+    removeTrayIcon();
     glfwHideWindow(window);
     if (g_gpuQueriesInitialized && glDeleteQueries != nullptr) {
         glDeleteQueries(kGpuQueryCount, g_gpuQueries);

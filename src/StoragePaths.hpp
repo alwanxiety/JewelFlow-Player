@@ -30,6 +30,8 @@ struct Layout {
 void initializeFromProcess();
 bool isIsolatedMode();
 bool isDryRunRequested();
+bool isShortcutPromptForced();
+int searchAuthHintPreview();
 const Layout& layout();
 Layout makeLayout(const std::wstring& root);
 const Layout& layoutFromRoot(const std::wstring& root);

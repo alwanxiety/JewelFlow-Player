@@ -25,6 +25,7 @@ struct SettingsUIContext {
     AudioEngine& audio;
     bool& settingsAAExpanded;
     FileDialog& fileDialog;
+    bool cachedBackdrop = false;
 };
 
 void drawSettingsScreen(const SettingsUIContext& ctx);

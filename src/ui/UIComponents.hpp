@@ -40,6 +40,8 @@ struct ScreenBlur {
     static constexpr int kLevels = 4;
     GLuint smallFBO[kLevels] = {};
     GLuint smallTex[kLevels] = {};
+    GLuint bgFBO = 0;
+    GLuint bgTex = 0;
     int w = 0;
     int h = 0;
     int sw[kLevels] = {};
@@ -53,7 +55,7 @@ struct ScreenBlur {
     uint64_t badgeRevision = 0;
 
     size_t bytes() const {
-        size_t total = 0;
+        size_t total = static_cast<size_t>(w) * h;
         for (int i = 0; i < kLevels; ++i)
             total += static_cast<size_t>(sw[i]) * sh[i];
         return 4 * total;
@@ -64,12 +66,16 @@ struct ScreenBlur {
             if (smallFBO[i]) glDeleteFramebuffers(1, &smallFBO[i]);
             if (smallTex[i]) glDeleteTextures(1, &smallTex[i]);
         }
+        if (bgFBO) glDeleteFramebuffers(1, &bgFBO);
+        if (bgTex) glDeleteTextures(1, &bgTex);
         for (int i = 0; i < kLevels; ++i) {
             smallFBO[i] = 0;
             smallTex[i] = 0;
             sw[i] = 0;
             sh[i] = 0;
         }
+        bgFBO = 0;
+        bgTex = 0;
         w = 0;
         h = 0;
         reusable = false;
@@ -98,6 +104,10 @@ struct ScreenBlur {
         destroy();
         w = width;
         h = height;
+        if (!makeTarget(&bgTex, &bgFBO, w, h)) {
+            destroy();
+            return false;
+        }
         const int divisors[kLevels] = {4, 8, 16, 32};
         for (int i = 0; i < kLevels; ++i) {
             sw[i] = (std::max)(1, w / divisors[i]);
@@ -124,8 +134,11 @@ struct ScreenBlur {
         glDisable(GL_BLEND);
     }
 
-    void capture() {
+    void capture(bool cacheSharp = false) {
         disableBlitClipping();
+        if (cacheSharp && bgFBO) {
+            blit(0, w, h, bgFBO, w, h);
+        }
         // The default back buffer has zero samples. Downsample it directly.
         blit(0, w, h, smallFBO[0], sw[0], sh[0]);
         for (int i = 1; i < kLevels; ++i)
@@ -134,12 +147,12 @@ struct ScreenBlur {
         // Вверх по пирамиде: результат остаётся в smallTex[0].
         for (int i = kLevels - 2; i >= 0; --i)
             blit(smallFBO[i + 1], sw[i + 1], sh[i + 1], smallFBO[i], sw[i], sh[i]);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
-    void present() {
+    void presentSharp() {
         disableBlitClipping();
-        blit(smallFBO[0], sw[0], sh[0], 0, w, h);
-
+        if (bgFBO) blit(bgFBO, w, h, 0, w, h);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 };
@@ -157,6 +170,15 @@ bool CustomScrubber(const char* label, float* value, float max_val, float width,
 void showItemTooltip(const char* text);
 bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, float alpha, float lightSurface, float scale = 1.0f);
 bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f, bool dockStyle = false);
+struct RefreshButtonVisual {
+    float morph = 0.0f;
+    int resultKind = 0;
+    float rotation = 0.0f;
+    float iconScale = 1.0f;
+    ImVec4 resultColor = ImVec4(1, 1, 1, 1);
+    float colorMix = 0.0f;
+};
+bool RefreshLyricsButton(const char* idStr, ImVec2 size, const ImVec4& accent, float alpha, float lightSurface, bool allowPress, const RefreshButtonVisual& visual);
 int findTrackByYmId(const std::string& ymId);
 ImVec4 CalmGlassSurface(float light, float opacity = 1.0f, bool modal = false);
 ImVec4 CalmGlassBorder(float light, float opacity = 1.0f);
@@ -169,6 +191,6 @@ void DrawAccountStatusLine(const char* text, int state, float light, ImFont* fon
 void DrawPanelDepth(ImVec2 min, ImVec2 max, float rounding, float light, float opacity, bool joinedAtTop = false);
 void DrawWindowMaterial(float light, float opacity = 1.0f);
 bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, float itemH, float lightSurface);
-void DrawFrostedBackdropSurface(ImDrawList& draw, const ImVec2& pMin, const ImVec2& pMax, float rounding, ImDrawFlags flags, const ImVec4& surface, float imageAlpha, int fbWidth, int fbHeight);
+void DrawFrostedBackdropSurface(ImDrawList& draw, const ImVec2& pMin, const ImVec2& pMax, float rounding, ImDrawFlags flags, const ImVec4& surface, float imageAlpha, int fbWidth, int fbHeight, bool captureBackdrop = true);
 void DrawFrostedBackdrop(ImDrawList& draw, const ImVec2& pMin, const ImVec2& pMax, float rounding, ImDrawFlags flags, float light, const glm::vec3& accent, int fbWidth, int fbHeight);
 bool RoundedMenuItem(const char* label, const glm::vec3& accent, const bool* check = nullptr);

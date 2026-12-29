@@ -6,6 +6,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "Renderer.hpp"
 
@@ -15,6 +16,27 @@ enum class SearchSource {
     SoundCloud,
     VK
 };
+
+enum class AuthHintService { None, VK, Yandex };
+
+struct SearchAuthFlowState {
+    bool hintVisible = false;
+    AuthHintService hintService = AuthHintService::None;
+    char hintQuery[256] = {};
+    SearchSource hintSource = SearchSource::Local;
+    bool settingsFlow = false;
+    AuthHintService settingsService = AuthHintService::None;
+    char settingsQuery[256] = {};
+    SearchSource settingsSource = SearchSource::Local;
+    bool closePending = false;
+    bool resumePending = false;
+    bool scrollRequested = false;
+    float highlightTime = 0.0f;
+    AuthHintService previewService = AuthHintService::None;
+    bool autoClose = true;
+};
+
+extern SearchAuthFlowState g_searchAuthFlow;
 
 struct PendingPlayback {
     std::wstring path;
@@ -83,6 +105,17 @@ extern bool g_showSettingsWindow;
 extern float g_settingsAnimProgress;
 extern bool g_miniLyricsEnabled;
 extern bool g_edgeArrowsEnabled;
+extern bool g_autostartEnabled;
+extern bool g_minimizeToTray;
+extern float g_settingsButtonGlow;
 extern double g_noticeUntil;
 
 void showNotice(std::string message);
+extern std::vector<int> g_trackVisibleSlot;
+int findVisibleSlot(int trackIndex);
+void rebuildVisibleSlotMap();
+bool ensureJewelFlowStartMenuShortcut();
+bool createJewelFlowDesktopShortcut();
+bool isJewelFlowDesktopShortcutPresent();
+bool isJewelFlowStartMenuShortcutPresent();
+bool setJewelFlowAutostartEnabled(bool enabled);

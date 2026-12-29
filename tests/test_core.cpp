@@ -19,9 +19,12 @@
 #include "TextUtils.hpp"
 #include <winsqlite/winsqlite3.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -333,6 +336,137 @@ int main(int argc, char** argv) {
         CHECK(Animation::advance(0.02f, 0.0f, 0.05f) == 0.0f);
         CHECK(Animation::smootherStep(0.0f) == 0.0f);
         CHECK(Animation::smootherStep(1.0f) == 1.0f);
+    }
+
+    // Refresh outcome classification preserves existing quality and detects real improvements.
+    {
+        using Outcome = LyricsRefreshOutcome;
+        auto result = [](LyricsStatus status, std::string text, int annotationCount = 0) {
+            LyricsResult r;
+            r.status = status;
+            r.plainText = std::move(text);
+            for (int i = 0; i < annotationCount; ++i) {
+                LyricAnnotation a;
+                a.text = "note";
+                r.annotations.push_back(std::move(a));
+            }
+            return r;
+        };
+
+        CHECK(LyricsFetcher::classifyRefreshResult(result(LyricsStatus::NotFound, ""),
+                                                    result(LyricsStatus::FoundPlain, "one\ntwo\n"), false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(result(LyricsStatus::NotFound, ""),
+                                                    result(LyricsStatus::NotFound, ""), true) == Outcome::Error);
+        CHECK(LyricsFetcher::classifyRefreshResult(result(LyricsStatus::NotFound, ""),
+                                                    result(LyricsStatus::NotFound, ""), false) == Outcome::NoChange);
+
+        const auto oldPlain = result(LyricsStatus::FoundPlain, "line one\r\nline two\r\n");
+        CHECK(LyricsFetcher::classifyRefreshResult(oldPlain,
+              result(LyricsStatus::FoundPlain, "  line one  \nline two\n"), false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldPlain,
+              result(LyricsStatus::FoundSynced, "line one\nline two\n"), false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldPlain,
+              result(LyricsStatus::FoundPlain, "line one\nline two\nline three\n"), false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldPlain,
+              result(LyricsStatus::FoundPlain, "line one\n"), false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldPlain,
+              result(LyricsStatus::NotFound, ""), true) == Outcome::Error);
+
+        const auto oldSynced = result(LyricsStatus::FoundSynced, "line one\nline two\n", 1);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldSynced,
+              result(LyricsStatus::FoundPlain, "line one\nline two\nline three\n"), false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldSynced,
+              result(LyricsStatus::FoundSynced, "line one\nline two\n", 1), false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldSynced,
+              result(LyricsStatus::FoundSynced, "line one\nline two\n", 2), false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldSynced,
+              result(LyricsStatus::FoundSynced, "line one\nline two\nline three\n"), false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldSynced,
+              result(LyricsStatus::FoundSynced, "line one\n"), false) == Outcome::NoChange);
+
+        auto manual = oldPlain;
+        manual.manual = true;
+        CHECK(LyricsFetcher::classifyRefreshResult(manual,
+              result(LyricsStatus::FoundSynced, "line one\nline two\nline three\n"), false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(oldSynced,
+              result(LyricsStatus::FoundSynced, "line one\nline two\nline three\n"), true) == Outcome::Updated);
+    }
+
+    // Refresh requests reject duplicates, preserve old text on no-change, and report real improvements.
+    {
+        using namespace std::chrono_literals;
+        const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::wstring path = L"C:\\__jewelflow_refresh_test__\\track_" + std::to_wstring(id) + L".mp3";
+
+        LyricsFetcher fetcher;
+        std::string nextText = "line one\nline two\n";
+        fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return nextText; });
+        fetcher.requestLyrics(path, "Refresh Test", "Mock Artist", 120, false, false);
+
+        const auto waitFor = [](const std::function<bool()>& pred, int timeoutMs = 3000) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (pred()) return true;
+                std::this_thread::sleep_for(5ms);
+            }
+            return pred();
+        };
+
+        CHECK(waitFor([&] { return fetcher.getLyrics(path)->status == LyricsStatus::FoundPlain; }));
+        const auto baseline = fetcher.getLyrics(path);
+
+        // Identical plain text leaves both the cached result and the visible text untouched.
+        nextText = "line one\nline two\n";
+        const uint64_t sameToken = fetcher.forceRefresh(path, "Refresh Test", "Mock Artist", 120, false);
+        CHECK(sameToken != 0);
+        CHECK(waitFor([&] {
+            const auto status = fetcher.getRefreshStatus(path);
+            return status.requestId == sameToken && status.outcome == LyricsRefreshOutcome::NoChange;
+        }));
+        CHECK(fetcher.getLyrics(path).get() == baseline.get());
+        CHECK(fetcher.getLyrics(path)->status == LyricsStatus::FoundPlain);
+        CHECK(fetcher.getLyrics(path)->plainText == baseline->plainText);
+
+        // Synced karaoke replacing plain text counts as an improvement, even with identical lyrics.
+        nextText = "[00:01.00]line one\n[00:02.00]line two\n";
+        const uint64_t betterToken = fetcher.forceRefresh(path, "Refresh Test", "Mock Artist", 120, false);
+        CHECK(betterToken != 0);
+        CHECK(waitFor([&] {
+            const auto status = fetcher.getRefreshStatus(path);
+            return status.requestId == betterToken && status.outcome == LyricsRefreshOutcome::Updated;
+        }));
+        CHECK(fetcher.getLyrics(path)->status == LyricsStatus::FoundSynced);
+        CHECK(!fetcher.getLyrics(path)->lines.empty());
+
+        // Duplicate requests are rejected while a refresh is pending, and clearing hides the stale result.
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool gateOpen = false;
+        std::atomic<bool> entered{false};
+        fetcher.setDownloadedLyricsProvider([&](const std::wstring&) {
+            entered.store(true);
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait(lock, [&] { return gateOpen; });
+            return std::string("line one\nline two\nline three\n");
+        });
+        const uint64_t pendingToken = fetcher.forceRefresh(path, "Refresh Test", "Mock Artist", 120, false);
+        CHECK(pendingToken != 0);
+        CHECK(fetcher.forceRefresh(path, "Refresh Test", "Mock Artist", 120, false) == 0);
+        CHECK(fetcher.getRefreshStatus(path).outcome == LyricsRefreshOutcome::Pending);
+        CHECK(waitFor([&] { return entered.load(); }));
+        fetcher.clearRefreshState(path);
+        {
+            const auto cleared = fetcher.getRefreshStatus(path);
+            CHECK(cleared.requestId == 0 && cleared.outcome == LyricsRefreshOutcome::None);
+        }
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            gateOpen = true;
+        }
+        gateCv.notify_all();
+        CHECK(waitFor([&] { return fetcher.getLyrics(path)->status == LyricsStatus::FoundSynced; }));
+        const auto afterClear = fetcher.getRefreshStatus(path);
+        CHECK(afterClear.requestId == 0 && afterClear.outcome == LyricsRefreshOutcome::None);
     }
 
     // Imported editions with the same artist and title keep their own cover.

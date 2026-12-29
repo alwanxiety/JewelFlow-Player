@@ -2,6 +2,7 @@
 #include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <vector>
+#include <array>
 #include "Metadata.hpp"
 
 class CoverTextureCache;
@@ -100,6 +101,8 @@ public:
     // Возвращает экранную область внутри задней крышки в текущей позе.
     glm::vec4 getInspectBoxScreenRect() const;
     glm::vec4 getFinalInspectBoxScreenRect() const;
+    std::array<glm::vec2, 4> getInspectBackdropQuad() const;
+    bool isInspectTrackOffscreen(int trackIdx, const std::vector<int>& visibleIndices, float shelfScroll) const;
 
     // Статус и текущий цвет плавного заполнения фона акцентом
     bool isAccentTransitioning() const { return m_accentTransitionProg < 1.0f; }

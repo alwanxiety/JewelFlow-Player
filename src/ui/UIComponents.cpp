@@ -745,6 +745,132 @@ bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState,
     return pressed;
 }
 
+bool RefreshLyricsButton(const char* idStr, ImVec2 size, const ImVec4& accent, float alpha, float lightSurface, bool allowPress, const RefreshButtonVisual& visual) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) return false;
+
+    const ImGuiID id = window->GetID(idStr);
+    const ImVec2 pos = window->DC.CursorPos;
+    const ImRect bb(pos, ImVec2(pos.x + size.x, pos.y + size.y));
+    ImGui::ItemSize(size, 0.0f);
+    if (!ImGui::ItemAdd(bb, id)) return false;
+
+    bool hovered = false;
+    bool held = false;
+    bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held);
+    if (!allowPress) {
+        pressed = false;
+        held = false;
+    }
+
+    const float dt = g_controlAnimation.dt;
+    ButtonAnimState& st = s_btnAnimMap[id];
+    st.hover = Animation::follow(st.hover, hovered ? 1.0f : 0.0f, dt, g_controlAnimation.hoverWeight);
+    st.press = Animation::follow(st.press, held ? 1.0f : 0.0f, dt, g_controlAnimation.pressWeight);
+    st.clickBounce = std::max(0.0f, st.clickBounce - 13.0f * dt);
+    if (pressed) st.clickBounce = 1.0f;
+
+    ImDrawList* dl = window->DrawList;
+    ImVec2 c(std::floor((bb.Min.x + bb.Max.x) * 0.5f), std::floor((bb.Min.y + bb.Max.y) * 0.5f));
+
+    const float bounce = std::sin(st.clickBounce * 3.14159265f) * 0.035f;
+    const float scale = 1.0f + st.hover * 0.045f - st.press * 0.06f + bounce;
+    const float morph = std::clamp(visual.morph, 0.0f, 1.0f);
+    const float colorMix = std::clamp(visual.colorMix, 0.0f, 1.0f);
+
+    if (st.hover > 0.01f || colorMix > 0.01f) {
+        const float glowR = (size.y * 0.5f) * (1.0f + st.hover * 0.20f + colorMix * 0.08f);
+        const float glowAlpha = 0.14f * st.hover + 0.10f * colorMix;
+        const ImVec4 glowColor = ImLerp(ImVec4(accent.x, accent.y, accent.z, glowAlpha * alpha),
+                                        ImVec4(visual.resultColor.x * 1.08f, visual.resultColor.y * 1.08f,
+                                               visual.resultColor.z * 1.08f, glowAlpha * alpha),
+                                        colorMix);
+        dl->AddCircleFilled(c, glowR, ImColor(glowColor), 24);
+    }
+
+    const ImVec2 curMin(c.x - size.x * 0.5f * scale, c.y - size.y * 0.5f * scale);
+    const ImVec2 curMax(c.x + size.x * 0.5f * scale, c.y + size.y * 0.5f * scale);
+    const float bgAlpha = held ? 0.32f : (hovered ? 0.22f : 0.08f * st.hover);
+    const ImVec4 bg = ImLerp(ImVec4(1, 1, 1, bgAlpha * alpha),
+                             ImVec4(0.10f, 0.13f, 0.18f, bgAlpha * alpha), lightSurface);
+    if (bgAlpha > 0.005f) {
+        dl->AddRectFilled(curMin, curMax, ImColor(bg), size.y * 0.42f * scale);
+    }
+
+    const ImU32 baseFg = ImColor(ImLerp(ImVec4(0.92f, 0.94f, 0.98f, (0.80f + 0.20f * st.hover) * alpha),
+                                        ImVec4(0.12f, 0.15f, 0.21f, alpha), lightSurface));
+    const ImVec4 baseFgVec = ImGui::ColorConvertU32ToFloat4(baseFg);
+    const ImVec4 resultFg(visual.resultColor.x, visual.resultColor.y, visual.resultColor.z,
+                          visual.resultColor.w * alpha);
+    const ImU32 fg = ImColor(ImLerp(baseFgVec, resultFg, colorMix));
+
+    const float totalScale = scale * visual.iconScale;
+    const float angle = visual.rotation;
+    const float cosA = std::cos(angle);
+    const float sinA = std::sin(angle);
+    const auto xform = [&](const ImVec2& p) -> ImVec2 {
+        const float dx = (p.x - c.x) * totalScale;
+        const float dy = (p.y - c.y) * totalScale;
+        return ImVec2(c.x + dx * cosA - dy * sinA, c.y + dx * sinA + dy * cosA);
+    };
+
+    constexpr int kSamples = 17;
+    ImVec2 refreshA[kSamples];
+    ImVec2 refreshB[kSamples];
+    ImVec2 targetA[kSamples];
+    ImVec2 targetB[kSamples];
+
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSamples - 1);
+        const float a = 1.04f + t * 5.24f;
+        refreshA[i] = ImVec2(c.x + 5.2f * std::cos(a), c.y + 5.2f * std::sin(a));
+
+        if (i <= 8) {
+            const float u = static_cast<float>(i) / 8.0f;
+            refreshB[i] = ImVec2(c.x + 5.2f, c.y + (-4.2f) + u * 4.2f);
+        } else {
+            const float u = static_cast<float>(i - 8) / 8.0f;
+            refreshB[i] = ImVec2(c.x + 5.2f + u * (-4.4f), c.y);
+        }
+    }
+
+    ImVec2 a0(-5.0f, 0.0f), a1(-1.6f, 3.4f);
+    ImVec2 b0(-1.6f, 3.4f), b1(5.0f, -3.8f);
+    if (visual.resultKind == 2) {
+        a0 = ImVec2(-3.6f, -3.6f); a1 = ImVec2(3.6f, 3.6f);
+        b0 = ImVec2(3.6f, -3.6f); b1 = ImVec2(-3.6f, 3.6f);
+    } else if (visual.resultKind == 3) {
+        a0 = ImVec2(0.0f, -4.4f); a1 = ImVec2(0.0f, 1.3f);
+        b0 = ImVec2(0.0f, 4.15f); b1 = ImVec2(0.0f, 3.55f);
+    }
+
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSamples - 1);
+        targetA[i] = ImVec2(c.x + a0.x + (a1.x - a0.x) * t, c.y + a0.y + (a1.y - a0.y) * t);
+        targetB[i] = ImVec2(c.x + b0.x + (b1.x - b0.x) * t, c.y + b0.y + (b1.y - b0.y) * t);
+    }
+
+    const float morphEase = Animation::smoothStep(morph);
+    const float baseThickness = 1.6f + 0.18f * morphEase;
+    const float dotThickness = visual.resultKind == 3
+        ? baseThickness + 1.15f * Animation::smoothStep(std::clamp((morph - 0.45f) / 0.45f, 0.0f, 1.0f))
+        : baseThickness;
+
+    for (int i = 0; i < kSamples; ++i) {
+        dl->PathLineTo(xform(ImVec2(refreshA[i].x + (targetA[i].x - refreshA[i].x) * morphEase,
+                                    refreshA[i].y + (targetA[i].y - refreshA[i].y) * morphEase)));
+    }
+    dl->PathStroke(fg, 0, baseThickness * totalScale);
+
+    for (int i = 0; i < kSamples; ++i) {
+        dl->PathLineTo(xform(ImVec2(refreshB[i].x + (targetB[i].x - refreshB[i].x) * morphEase,
+                                    refreshB[i].y + (targetB[i].y - refreshB[i].y) * morphEase)));
+    }
+    dl->PathStroke(fg, 0, dotThickness * totalScale);
+
+    return pressed;
+}
+
 int findTrackByYmId(const std::string& ymId) {
     const auto found = g_yandexTrackIndices.find(ymId);
     return found == g_yandexTrackIndices.end() ? -1 : found->second;
@@ -927,16 +1053,19 @@ ScreenBlur g_screenBlur;
 
 void DrawFrostedBackdropSurface(ImDrawList& draw, const ImVec2& pMin, const ImVec2& pMax,
                                        float rounding, ImDrawFlags flags, const ImVec4& surface,
-                                       float imageAlpha, int fbWidth, int fbHeight) {
+                                       float imageAlpha, int fbWidth, int fbHeight, bool captureBackdrop) {
     const ImVec2 viewport = ImGui::GetIO().DisplaySize;
-    if (viewport.x > 0.0f && viewport.y > 0.0f && imageAlpha > 0.001f && g_screenBlur.ensure(fbWidth, fbHeight)) {
+    if (viewport.x > 0.0f && viewport.y > 0.0f && imageAlpha > 0.001f &&
+        g_screenBlur.ensure(fbWidth, fbHeight)) {
         const ImVec2 uvMin(pMin.x / viewport.x, 1.0f - pMin.y / viewport.y);
         const ImVec2 uvMax(pMax.x / viewport.x, 1.0f - pMax.y / viewport.y);
-        draw.AddCallback([](const ImDrawList*, const ImDrawCmd*) {
-            g_screenBlur.capture();
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        }, nullptr);
-        draw.AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+        if (captureBackdrop) {
+            draw.AddCallback([](const ImDrawList*, const ImDrawCmd*) {
+                g_screenBlur.capture();
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }, nullptr);
+            draw.AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+        }
         draw.AddImageRounded((ImTextureID)(intptr_t)g_screenBlur.smallTex[0], pMin, pMax, uvMin, uvMax,
                              ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, imageAlpha)), rounding, flags);
     }

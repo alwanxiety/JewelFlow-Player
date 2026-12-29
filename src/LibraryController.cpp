@@ -187,11 +187,17 @@ static void appendTrack(TrackData track) {
         track.accentColor = MetadataParser::fallbackAccent(index);
         g_coverFetcher.requestCover(track.widePath, track.artist, track.title, track.album);
     }
+    bool visibleAdded = false;
     if (!g_sortShelfByArtist && !g_searchDirty && (g_lastSearchSource != SearchSource::Local ||
                           track.searchKeyLower.find(g_localSearchKey) != std::wstring::npos)) {
         g_visibleIndices.push_back(index);
+        visibleAdded = true;
     }
     g_playlist.push_back(std::move(track));
+    g_trackVisibleSlot.resize(g_playlist.size(), -1);
+    if (visibleAdded) {
+        g_trackVisibleSlot[index] = static_cast<int>(g_visibleIndices.size()) - 1;
+    }
     if (g_sortShelfByArtist) g_searchDirty = true;
     g_hoverWeights.push_back(0.0f);
     g_texTracked.push_back(0);
@@ -549,6 +555,7 @@ bool rebuildVisibleIndicesIfNeeded() {
         });
     }
 
+    rebuildVisibleSlotMap();
     return true;
 }
 

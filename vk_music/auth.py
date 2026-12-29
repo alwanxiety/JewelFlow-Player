@@ -101,6 +101,32 @@ def cookie_header_for(cookies: list[dict[str, Any]], host: str, path: str = "/",
     return "; ".join(pairs) if pairs else None
 
 
+def _default_browser_channels(winreg_module=None) -> tuple[str, str]:
+    """Choose Playwright Chromium channel order from Windows default https browser."""
+    fallback = ("msedge", "chrome")
+    try:
+        if winreg_module is None:
+            import winreg as winreg_module
+    except ImportError:
+        return fallback
+    prog_id = ""
+    for scheme in ("https", "http"):
+        try:
+            path = rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoice"
+            with winreg_module.OpenKey(winreg_module.HKEY_CURRENT_USER, path) as key:
+                value, _ = winreg_module.QueryValueEx(key, "ProgId")
+            if isinstance(value, str) and value.strip():
+                prog_id = value.strip().lower()
+                break
+        except OSError:
+            continue
+    if prog_id == "chromehtml" or prog_id.startswith("chromehtml."):
+        return ("chrome", "msedge")
+    if prog_id == "msedgehtm" or prog_id.startswith("msedgehtm."):
+        return ("msedge", "chrome")
+    return fallback
+
+
 class AuthManager:
     def __init__(self, data_dir: Optional[Path] = None) -> None:
         self.data_dir = Path(data_dir) if data_dir else DATA_DIR
@@ -130,7 +156,14 @@ class AuthManager:
             return None
 
     def save_session(self, cookies: list[dict[str, Any]], account_id: Optional[int] = None) -> None:
-        filtered = filter_cookies(cookies)
+        now = time.time()
+        filtered = []
+        for cookie in filter_cookies(cookies):
+            value = str(cookie.get("value", ""))
+            expires = float(cookie.get("expires", -1) or -1)
+            if not value or (expires > 0 and expires <= now):
+                continue
+            filtered.append(cookie)
         if not filtered:
             raise VKError("AUTH_EMPTY", "Не удалось получить cookies авторизации VK", stage="auth")
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -230,75 +263,6 @@ class AuthManager:
             self.save_session(list(merged.values()), self._account_id)
             return True
 
-    def refresh_from_browser(
-        self,
-        authenticate_callback: Callable[[list[dict[str, Any]]], Optional[int]],
-        timeout: int = 12,
-    ) -> Optional[int]:
-        """Пробует тихо обновить cookie из сохранённого профиля браузера без ввода пароля."""
-        if not self.profile_dir.exists():
-            return None
-        try:
-            from playwright.sync_api import Error as PWError
-            from playwright.sync_api import sync_playwright
-        except Exception as exc:
-            raise VKError(
-                "AUTH_NO_PLAYWRIGHT",
-                "Playwright не установлен для обновления VK",
-                stage="auth",
-            ) from exc
-        context = None
-        try:
-            with sync_playwright() as p:
-                for channel in ("msedge", "chrome"):
-                    try:
-                        context = p.chromium.launch_persistent_context(
-                            str(self.profile_dir),
-                            channel=channel,
-                            headless=True,
-                        )
-                        break
-                    except PWError:
-                        context = None
-                if context is None:
-                    return None
-                try:
-                    page = context.pages[0] if context.pages else context.new_page()
-                    try:
-                        page.goto("https://vk.ru/", wait_until="domcontentloaded", timeout=10000)
-                    except PWError:
-                        pass
-                    deadline = time.time() + timeout
-                    rejected = 0
-                    while time.time() < deadline:
-                        try:
-                            if not context.pages:
-                                return None
-                            cookies = filter_cookies(context.cookies())
-                        except PWError:
-                            return None
-                        names = {c["name"].lower() for c in cookies}
-                        if any(any(hint in n for hint in _AUTH_COOKIE_HINTS) for n in names):
-                            account = authenticate_callback(cookies)
-                            if account:
-                                self.save_session(cookies, account)
-                                return account
-                            rejected += 1
-                            if rejected >= 3:
-                                return None
-                        try:
-                            page.wait_for_timeout(300)
-                        except PWError:
-                            time.sleep(0.3)
-                    return None
-                finally:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
-        except Exception:
-            return None
-
     def clear_session(self) -> None:
         self._cookies = None
         self._account_id = None
@@ -348,7 +312,7 @@ class AuthManager:
         with sync_playwright() as p:
             context = None
             last_error = None
-            for channel in ("msedge", "chrome"):
+            for channel in _default_browser_channels():
                 try:
                     context = p.chromium.launch_persistent_context(
                         str(self.profile_dir),
@@ -374,6 +338,8 @@ class AuthManager:
                 except PWError:
                     pass
                 deadline = time.time() + timeout
+                last_cookies_signature = None
+                last_auth_attempt = 0.0
                 while time.time() < deadline:
                     if cancel_event is not None and cancel_event.is_set():
                         raise AuthCancelled("Вход отменён")
@@ -386,11 +352,17 @@ class AuthManager:
                     cookies = filter_cookies(raw_cookies)
                     names = {c["name"].lower() for c in cookies}
                     if any(any(hint in n for hint in _AUTH_COOKIE_HINTS) for n in names):
-                        account = authenticate_callback(cookies)
-                        if account:
-                            self.save_session(cookies, account)
-                            progress("Вход подтверждён, сессия сохранена в защищённом хранилище.")
-                            return {"account_id": account, "cookies_count": len(cookies)}
+                        signature = tuple(sorted((str(c.get("name", "")), str(c.get("value", "")),
+                                                  str(c.get("expires", ""))) for c in cookies))
+                        now = time.time()
+                        if signature != last_cookies_signature and now - last_auth_attempt >= 2.0:
+                            last_cookies_signature = signature
+                            last_auth_attempt = now
+                            account = authenticate_callback(cookies)
+                            if account:
+                                self.save_session(cookies, account)
+                                progress("Вход подтверждён, сессия сохранена в защищённом хранилище.")
+                                return {"account_id": account, "cookies_count": len(cookies)}
                     for _ in range(4):
                         if cancel_event is not None and cancel_event.is_set():
                             raise AuthCancelled("Вход отменён")

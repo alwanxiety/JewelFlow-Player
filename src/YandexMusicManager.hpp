@@ -47,6 +47,7 @@ public:
     std::string getVkUserName() const;
     std::string getVkAuthMessage() const;
     bool isVkAuthBusy() const;
+    bool isVkSessionExpired() const;
 
     void submitTokenAsync(const std::string& tokenOrUrl, std::function<void(bool success, const std::string& msg)> onDone = nullptr);
     void logoutAsync(std::function<void()> onDone = nullptr);

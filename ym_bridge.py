@@ -156,6 +156,8 @@ configure_helper_hash()
 # Клиент yandex_music не потокобезопасен при переавторизации:
 # все замены g_client выполняются под этим замком.
 CLIENT_LOCK = threading.RLock()
+_VK_SEARCH_LOCK = threading.Lock()
+_VK_SEARCH_CANCEL = None
 THUMBNAIL_LOCK = threading.Lock()
 THUMBNAIL_URLS = OrderedDict()
 THUMBNAIL_LIMIT = 512
@@ -1103,7 +1105,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path == "/status":
-            vk_state = VK_SERVICE.status(playwright_ready=(query.get("vk_playwright_ready", [""])[0] == "1"))
+            vk_state = VK_SERVICE.status()
             with CLIENT_LOCK:
                 self.send_json({
                     "status": "ok",
@@ -1114,7 +1116,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "vk_user": vk_state.get("user", ""),
                     "vk_message": vk_state.get("message", ""),
                     "vk_busy": bool(vk_state.get("busy")),
-                    "vk_playwright_needed": bool(vk_state.get("playwright_needed")),
+                    "vk_session_expired": bool(vk_state.get("session_expired")),
                     "bridge_version": BRIDGE_VERSION,
                     "pid": os.getpid(),
                     "features": ["tag", "shutdown", "soundcloud", "vk"],
@@ -1232,8 +1234,14 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 offset = max(0, int(query.get("offset", ["0"])[0]))
             except (TypeError, ValueError):
                 offset = 0
+            with _VK_SEARCH_LOCK:
+                global _VK_SEARCH_CANCEL
+                if _VK_SEARCH_CANCEL is not None:
+                    _VK_SEARCH_CANCEL.set()
+                search_cancel = threading.Event()
+                _VK_SEARCH_CANCEL = search_cancel
             try:
-                res = VK_SERVICE.search(q, limit=limit, offset=offset)
+                res = VK_SERVICE.search(q, limit=limit, offset=offset, cancel_event=search_cancel)
                 results = []
                 for track in res.tracks:
                     results.append({

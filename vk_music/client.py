@@ -5,7 +5,10 @@ import base64
 import html
 import json
 import re
+import threading
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -216,6 +219,114 @@ def _search_block_id(html_text: str) -> Optional[str]:
     return None
 
 
+_MIN_REQUEST_INTERVAL = 0.35
+_RATE_LOCK = threading.Lock()
+_RATE_NEXT = 0.0
+_CAPTCHA_MARKERS = (b'id="captcha"', b"id='captcha'", b'class="captcha', b'"captcha":true',
+                    b'"captcha": true', b'captcha.php')
+_BLOCK_MARKERS = (b'account is blocked', b'access denied', b'suspicious activity',
+                  b'account_blocked', b'user_blocked', b'profile is blocked',
+                  "заблокирован".encode("utf-8"),
+                  "подозрительн".encode("utf-8"))
+
+
+def _reset_rate_limit_for_tests() -> None:
+    global _RATE_NEXT
+    with _RATE_LOCK:
+        _RATE_NEXT = 0.0
+
+
+def _defer_rate_limit(seconds: float) -> None:
+    global _RATE_NEXT
+    with _RATE_LOCK:
+        _RATE_NEXT = max(_RATE_NEXT, time.monotonic() + max(0.0, seconds))
+
+
+def _wait_cancellable(seconds: float, stage: str, cancel_event: Optional[threading.Event] = None) -> None:
+    if seconds <= 0:
+        return
+    if cancel_event is not None:
+        if cancel_event.wait(seconds):
+            raise VKError("CANCELLED", "Запрос отменён", stage=stage, retryable=False)
+    else:
+        time.sleep(seconds)
+
+
+def _wait_for_rate_slot(stage: str, cancel_event: Optional[threading.Event] = None) -> None:
+    global _RATE_NEXT
+    while True:
+        with _RATE_LOCK:
+            now = time.monotonic()
+            wait = _RATE_NEXT - now
+            if wait <= 0:
+                _RATE_NEXT = now + _MIN_REQUEST_INTERVAL
+                return
+        _wait_cancellable(min(wait, 0.25), stage, cancel_event)
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def _structured_refusal_from_json(value: object) -> tuple[Optional[str], Optional[str]]:
+    if not isinstance(value, dict):
+        return None, None
+    error = value.get("error")
+    texts: list[str] = []
+    code = 0
+    if isinstance(error, dict):
+        try:
+            code = int(error.get("error_code") or 0)
+        except (TypeError, ValueError):
+            code = 0
+        texts.extend(str(error.get(k) or "") for k in ("error_msg", "error_description", "message"))
+    elif isinstance(error, str):
+        texts.append(error)
+    for key in ("error_msg", "error_description", "message", "captcha_sid", "captcha_img"):
+        if value.get(key):
+            texts.append(str(value.get(key)))
+    if value.get("captcha_sid") or value.get("captcha_img") or code == 14:
+        return "CAPTCHA", "VK требует пройти CAPTCHA"
+    text = " ".join(texts).lower()
+    if "captcha" in text:
+        return "CAPTCHA", "VK требует пройти CAPTCHA"
+    if "blocked" in text or "suspicious" in text:
+        return "ACCOUNT_BLOCKED", "VK заблокировал доступ или ограничил действия"
+    if "access denied" in text:
+        return "ACCESS_DENIED", "VK запретил доступ к запрошенному ресурсу"
+    return None, None
+
+
+def _detect_vk_refusal(status_code: int, content: bytes) -> tuple[Optional[str], Optional[str]]:
+    """Only structured/JSON errors for HTTP 403. Never scan normal HTML words."""
+    if status_code != 403:
+        return None, None
+    raw = (content or b"")[:300000].strip()
+    if raw.startswith(b"{"):
+        try:
+            value = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            value = None
+        code, message = _structured_refusal_from_json(value)
+        if code:
+            return code, message
+    return "ACCESS_DENIED", "VK запретил доступ к запрошенному ресурсу"
+
 class VKClient:
     def __init__(self, auth: AuthManager, diag: Optional[Diagnostics] = None, timeout: float = 15.0, retries: int = 2) -> None:
         self.auth = auth
@@ -360,6 +471,8 @@ class VKClient:
         allow_redirects: bool = False,
         headers: Optional[dict[str, str]] = None,
         retries: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        update_cookies: bool = True,
     ) -> requests.Response:
         import requests
         host = (urlsplit(url).hostname or "").lower()
@@ -381,6 +494,9 @@ class VKClient:
         attempts = self.retries if retries is None else retries
         last_exc: Optional[Exception] = None
         for attempt in range(attempts + 1):
+            _wait_for_rate_slot(stage, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise VKError("CANCELLED", "Запрос отменён", stage=stage, retryable=False)
             t0 = time.perf_counter()
             self.request_count += 1
             try:
@@ -395,18 +511,43 @@ class VKClient:
                 ms = round((time.perf_counter() - t0) * 1000, 1)
                 self.diag.emit(f"{stage}:http", True, ms, method=method, host=host, path=urlsplit(url).path, status=resp.status_code, bytes=len(resp.content), attempt=attempt + 1)
                 loc = (resp.headers.get("Location") or "").lower()
-                if resp.status_code in (301, 302, 303, 307, 308) and ("login.vk" in loc or "login" in loc or not loc):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise VKError("CANCELLED", "Запрос отменён", stage=stage, retryable=False)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    if "captcha" in loc:
+                        raise VKError("CAPTCHA", "VK требует пройти CAPTCHA", stage=stage,
+                                      http_status=resp.status_code, retryable=False)
+                    if any(marker in loc for marker in ("blocked", "suspended", "banned")):
+                        raise VKError("ACCOUNT_BLOCKED", "VK заблокировал доступ или ограничил действия",
+                                      stage=stage, http_status=resp.status_code, retryable=False)
+                    if "login.vk" in loc or "login" in loc or not loc:
+                        raise AuthRequired()
+                if resp.status_code == 401:
                     raise AuthRequired()
-                if resp.status_code in (401, 403):
-                    raise AuthRequired()
-                if resp.status_code >= 500 or resp.status_code == 429:
-                    if attempt < attempts:
-                        time.sleep(0.4 * (attempt + 1))
+                refusal_code, refusal_message = _detect_vk_refusal(resp.status_code, resp.content)
+                if refusal_code:
+                    self.diag.emit(f"{stage}:refusal", False, code=refusal_code,
+                                   status=resp.status_code, bytes=len(resp.content))
+                    raise VKError(refusal_code, refusal_message or "Отказ VK", stage=stage,
+                                  http_status=resp.status_code, retryable=False)
+                if resp.status_code == 429:
+                    retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                    delay = max(0.4 * (attempt + 1), retry_after if retry_after is not None else 0.0)
+                    _defer_rate_limit(delay)
+                    if attempt < attempts and delay <= 30.0:
+                        _wait_cancellable(delay, stage, cancel_event)
                         continue
-                    raise VKError("HTTP_ERROR", f"Сервер VK вернул HTTP {resp.status_code}", stage=stage, http_status=resp.status_code, retryable=True)
+                    raise VKError("RATE_LIMITED", "VK ограничил частоту запросов. Повторите позже.",
+                                  stage=stage, http_status=429, retryable=True,
+                                  details={"retry_after": delay})
+                if resp.status_code >= 500:
+                    if attempt < attempts:
+                        _wait_cancellable(0.4 * (attempt + 1), stage, cancel_event)
+                        continue
+                    raise VKError("HTTP_ERROR", f"Ответ VK содержит HTTP {resp.status_code}", stage=stage, http_status=resp.status_code, retryable=True)
                 if resp.status_code != 200:
-                    raise VKError("HTTP_ERROR", f"Сервер VK вернул HTTP {resp.status_code}", stage=stage, http_status=resp.status_code)
-                if self._override_cookies is None:
+                    raise VKError("HTTP_ERROR", f"Ответ VK содержит HTTP {resp.status_code}", stage=stage, http_status=resp.status_code)
+                if update_cookies and self._override_cookies is None:
                     try:
                         self.auth.update_from_response(resp.cookies)
                     except Exception:
@@ -436,7 +577,7 @@ class VKClient:
                 self.diag.emit(f"{stage}:http", False, round((time.perf_counter() - t0) * 1000, 1), error=type(exc).__name__, host=host, attempt=attempt + 1)
                 if attempt >= attempts:
                     raise VKError("NETWORK_ERROR", "Сетевая ошибка при запросе к VK", stage=stage, retryable=True) from exc
-            time.sleep(0.4 * (attempt + 1))
+            _wait_cancellable(0.4 * (attempt + 1), stage, cancel_event)
         raise VKError("NETWORK_ERROR", "Не удалось выполнить запрос к VK", stage=stage) from last_exc
 
     @staticmethod
@@ -449,15 +590,20 @@ class VKClient:
         except UnicodeDecodeError:
             return resp.content.decode("cp1251", errors="replace")
 
-    def _post(self, url: str, data: dict[str, str], stage: str) -> Any:
-        resp = self._raw_request("POST", url, data=data, stage=stage)
+    def _post(self, url: str, data: dict[str, str], stage: str,
+              cancel_event: Optional[threading.Event] = None) -> Any:
+        resp = self._raw_request("POST", url, data=data, stage=stage, cancel_event=cancel_event)
         text = self._decode_text(resp).lstrip()
         if text.startswith("<!--"):
             text = text[4:]
         try:
-            return json.loads(text)
+            value = json.loads(text)
         except Exception as exc:
             raise VKError("INVALID_RESPONSE", "VK вернул не-JSON ответ", stage=stage) from exc
+        code, message = _structured_refusal_from_json(value)
+        if code:
+            raise VKError(code, message or "Отказ VK", stage=stage, retryable=False)
+        return value
 
     @staticmethod
     def _account_from_html(text: str) -> Optional[int]:
@@ -483,7 +629,7 @@ class VKClient:
         try:
             for url, route in ((MOBILE_AUDIO, "mobile"), (DESKTOP_AUDIO, "desktop")):
                 try:
-                    resp = self._raw_request("GET", url, stage="auth", retries=0)
+                    resp = self._raw_request("GET", url, stage="auth", retries=0, update_cookies=False)
                 except AuthRequired:
                     continue
                 html_text = self._decode_text(resp)
@@ -491,6 +637,11 @@ class VKClient:
                 if account:
                     self.account_id = account
                     self.route = route
+                    if cookies is None:
+                        try:
+                            self.auth.update_from_response(resp.cookies)
+                        except Exception:
+                            pass
                     self.diag.emit("auth", True, account_id=account, route=route)
                     return account
             self.diag.emit("auth", False, error="not_authenticated")
@@ -506,7 +657,8 @@ class VKClient:
         return self.account_id
 
     # ---------- Поиск ----------
-    def _search_first_page(self, query: str, count: int) -> tuple[list[Track], Optional[str], Optional[str], int]:
+    def _search_first_page(self, query: str, count: int,
+                           cancel_event: Optional[threading.Event] = None) -> tuple[list[Track], Optional[str], Optional[str], int]:
         account = self.require_auth()
         q = query.strip()
         if not q or len(q.encode("utf-8")) > 2048 or any(ord(c) < 32 for c in q):
@@ -517,7 +669,7 @@ class VKClient:
             "al": "1", "act": "section", "claim": "0", "is_layer": "0",
             "owner_id": str(account), "section": "search", "q": q, "count": str(count),
         }
-        value = self._post(DESKTOP_AUDIO, data, "search")
+        value = self._post(DESKTOP_AUDIO, data, "search", cancel_event=cancel_event)
         try:
             html_text = value["payload"][1][0]
             metadata = value["payload"][1][1]
@@ -553,12 +705,13 @@ class VKClient:
         self.diag.emit("search", True, ms, query_len=len(q), tracks=len(tracks), next_offset=bool(next_offset))
         return tracks, next_offset, playlist_id, owner
 
-    def _search_next_page(self, owner: int, playlist_id: str, offset: str, count: int) -> tuple[list[Track], Optional[str]]:
+    def _search_next_page(self, owner: int, playlist_id: str, offset: str, count: int,
+                          cancel_event: Optional[threading.Event] = None) -> tuple[list[Track], Optional[str]]:
         data = {
             "al": "1", "act": "load_section", "owner_id": str(owner),
             "playlist_id": playlist_id, "offset": str(offset), "type": "search", "count": str(max(1, min(count, 100))),
         }
-        value = self._post(DESKTOP_AUDIO, data, "search")
+        value = self._post(DESKTOP_AUDIO, data, "search", cancel_event=cancel_event)
         if not isinstance(value, dict) or (isinstance(value.get("payload"), list) and value["payload"] and value["payload"][0] not in (0, None)):
             raise VKError("INVALID_RESPONSE", "VK отклонил загрузку следующей страницы поиска", stage="search")
         payload = value.get("payload")
@@ -580,16 +733,21 @@ class VKClient:
         self.diag.emit("search", True, tracks=len(tracks), next_offset=bool(nxt), page=2)
         return tracks, nxt
 
-    def search(self, query: str, limit: int = 20, offset: int = 0) -> SearchResult:
-        """Поиск с постраничной загрузкой; limit ограничивает итоговый список."""
+    def search(self, query: str, limit: int = 20, offset: int = 0,
+               cancel_event: Optional[threading.Event] = None) -> SearchResult:
+        """Search with on-demand pagination; next pages are fetched only when requested."""
         limit = max(1, min(int(limit), 500))
         offset = max(0, int(offset))
-        page_size = min(100, limit)
-        tracks, next_offset, playlist_id, owner = self._search_first_page(query, page_size)
+        tracks, next_offset, playlist_id, owner = self._search_first_page(
+            query, min(100, max(limit, 20)), cancel_event=cancel_event)
         all_tracks = list(tracks)
         cursor = next_offset
         while cursor is not None and playlist_id is not None and len(all_tracks) < offset + limit:
-            more, cursor = self._search_next_page(owner, playlist_id, cursor, min(100, max(limit - len(all_tracks), 1)))
+            if cancel_event is not None and cancel_event.is_set():
+                raise VKError("CANCELLED", "Поиск отменён", stage="search", retryable=False)
+            more, cursor = self._search_next_page(
+                owner, playlist_id, cursor, min(100, max(limit - len(all_tracks), 1)),
+                cancel_event=cancel_event)
             if not more:
                 if cursor is None:
                     break

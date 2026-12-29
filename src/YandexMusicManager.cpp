@@ -459,7 +459,7 @@ struct YandexMusicManager::Impl {
     std::string vkUserName;
     std::string vkAuthMessage;
     std::atomic<bool> isVkAuthBusy{false};
-    std::atomic<bool> vkPlaywrightNeeded{false};
+    std::atomic<bool> isVkSessionExpired{false};
     std::atomic<uint64_t> authEpoch{0};
     mutable std::mutex authMutex;
 
@@ -665,11 +665,9 @@ struct YandexMusicManager::Impl {
         }
     }
 
-    void queryStatusDirect(bool playwrightReady = false) {
+    void queryStatusDirect() {
         const uint64_t epoch = authEpoch.load();
-        std::string json = httpGetLocalUtf8(bridgePort,
-                                            playwrightReady ? L"/status?vk_playwright_ready=1" : L"/status",
-                                            100, bridgeKey);
+        std::string json = httpGetLocalUtf8(bridgePort, L"/status", 100, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning.store(true);
             bool auth = extractJsonBool(json, "authenticated");
@@ -678,7 +676,7 @@ struct YandexMusicManager::Impl {
             std::string vkUser = extractJsonString(json, "vk_user");
             std::string vkMessage = extractJsonString(json, "vk_message");
             bool vkBusy = extractJsonBool(json, "vk_busy");
-            bool vkNeed = extractJsonBool(json, "vk_playwright_needed");
+            bool vkExpired = extractJsonBool(json, "vk_session_expired");
             {
                 std::lock_guard<std::mutex> lock(authMutex);
                 if (authEpoch.load() == epoch) {
@@ -694,7 +692,7 @@ struct YandexMusicManager::Impl {
                 vkUserName = vkUser;
                 vkAuthMessage = vkMessage;
                 isVkAuthBusy = vkBusy;
-                vkPlaywrightNeeded = vkNeed;
+                isVkSessionExpired = vkExpired;
             }
         }
     }
@@ -737,36 +735,14 @@ void YandexMusicManager::init(const fs::path& exeDir) {
                     return m_impl->shutdownRequested.load();
                 });
             };
-            bool playwrightExtractionAttempted = false;
-            const auto preparePlaywrightIfNeeded = [&]() {
-                if (m_impl->shutdownRequested.load() || !m_impl->isBridgeRunning.load() ||
-                    !m_impl->vkPlaywrightNeeded.load() || playwrightExtractionAttempted) {
-                    return;
-                }
-                playwrightExtractionAttempted = true;
-                if (ensureEmbeddedPlaywrightRuntime(&m_impl->shutdownRequested).empty()) {
-                    if (!m_impl->shutdownRequested.load()) {
-                        std::lock_guard<std::mutex> lock(m_impl->authMutex);
-                        m_impl->vkAuthMessage = "Не удалось подготовить компонент входа VK";
-                    }
-                } else if (!m_impl->shutdownRequested.load()) {
-                    m_impl->queryStatusDirect(true);
-                    m_impl->vkPlaywrightNeeded.store(false);
-                }
-            };
             for (int i = 0; i < 60 && !m_impl->shutdownRequested; ++i) {
                 m_impl->queryStatusDirect();
-                preparePlaywrightIfNeeded();
-                if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy &&
-                    !m_impl->vkPlaywrightNeeded.load()) break;
+                if (m_impl->isBridgeRunning && !m_impl->isVkAuthBusy) break;
                 if (waitUnlessStopping(std::chrono::milliseconds(i < 20 ? 50 : 300))) return;
             }
             while (!m_impl->shutdownRequested) {
                 if (waitUnlessStopping(std::chrono::milliseconds(10000))) return;
-                if (!m_impl->shutdownRequested) {
-                    m_impl->queryStatusDirect();
-                    preparePlaywrightIfNeeded();
-                }
+                if (!m_impl->shutdownRequested) m_impl->queryStatusDirect();
             }
         });
     });
@@ -839,6 +815,10 @@ bool YandexMusicManager::isVkAuthBusy() const {
     return m_impl ? m_impl->isVkAuthBusy.load() : false;
 }
 
+bool YandexMusicManager::isVkSessionExpired() const {
+    return m_impl ? m_impl->isVkSessionExpired.load() : false;
+}
+
 void YandexMusicManager::importVkSessionAsync(const std::wstring& sessionPath,
                                               std::function<void(bool, const std::string&)> onDone) {
     if (!m_impl) return;
@@ -861,6 +841,7 @@ void YandexMusicManager::importVkSessionAsync(const std::wstring& sessionPath,
                 {
                     std::lock_guard<std::mutex> lock(m_impl->authMutex);
                     m_impl->isVkAuthenticated = auth;
+                    m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
                     m_impl->vkUserName = user;
                     m_impl->vkAuthMessage = auth
                         ? ("Успешно авторизован VK как: " + (user.empty() ? std::string("аккаунт VK") : user))
@@ -894,6 +875,7 @@ void YandexMusicManager::logoutVkAsync(std::function<void()> onDone) {
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
             m_impl->isVkAuthenticated = false;
+            m_impl->isVkSessionExpired = false;
             m_impl->vkUserName.clear();
             m_impl->vkAuthMessage = "Вы вышли из аккаунта VK";
         }
@@ -941,6 +923,7 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
             m_impl->isVkAuthenticated = authenticated;
+            m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
             m_impl->vkUserName = user;
             if (!statusMsg.empty()) m_impl->vkAuthMessage = statusMsg;
         }
@@ -957,6 +940,7 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
             {
                 std::lock_guard<std::mutex> lock(m_impl->authMutex);
                 m_impl->isVkAuthenticated = authenticated;
+                m_impl->isVkSessionExpired = extractJsonBool(st, "vk_session_expired");
                 m_impl->vkUserName = user;
                 if (!statusMsg.empty()) m_impl->vkAuthMessage = statusMsg;
             }
@@ -971,6 +955,7 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
             m_impl->isVkAuthenticated = authenticated;
+            if (authenticated) m_impl->isVkSessionExpired = false;
             m_impl->vkUserName = user;
             m_impl->vkAuthMessage = statusMsg;
         }
@@ -1118,7 +1103,7 @@ void YandexMusicManager::searchAsync(const std::string& query, bool soundCloud, 
         std::string encoded = urlEncodeUtf8(query);
         std::wstring path;
         if (vkMusic) {
-            path = L"/vk/search?q=" + MetadataParser::utf8ToWide(encoded) + L"&limit=30";
+            path = L"/vk/search?q=" + MetadataParser::utf8ToWide(encoded) + L"&limit=20";
         } else {
             path = (soundCloud ? L"/soundcloud/search?q=" : L"/search?q=") + MetadataParser::utf8ToWide(encoded);
         }

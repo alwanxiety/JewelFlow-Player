@@ -4,6 +4,7 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -91,6 +92,8 @@ std::pair<int, int> CoverTextureCache::sourceSize(std::wstring_view path) const 
 void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
     ++m_frame;
     m_missing.clear();
+    std::unordered_set<std::wstring_view> seen;
+    seen.reserve(paths.size());
     for (const auto path : paths) {
         if (path.empty()) continue;
         auto it = m_textures.find(path);
@@ -101,36 +104,48 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
         }
         if (it != m_textures.end()) {
             it->second.lastFrame = m_frame;
-        } else if (std::find(m_missing.begin(), m_missing.end(), path) == m_missing.end()) {
+        } else if (seen.insert(path).second) {
             m_missing.push_back(path);
         }
     }
 
-    const auto wanted = [&](std::wstring_view path) {
-        return std::find(m_missing.begin(), m_missing.end(), path) != m_missing.end();
-    };
+    const std::unordered_set<std::wstring_view> wanted(m_missing.begin(), m_missing.end());
     const auto started = std::chrono::steady_clock::now();
     std::vector<Decoded> uploads;
     uploads.reserve(kMaxUploadsPerFrame);
     if (m_workRequested || !m_missing.empty()) {
         {
             std::lock_guard lock(m_mutex);
-            std::erase_if(m_decoded, [&](const Decoded& entry) { return !wanted(entry.path); });
-            while (!m_decoded.empty() && uploads.size() < kMaxUploadsPerFrame) {
-                uploads.push_back(std::move(m_decoded.front()));
-                m_decoded.pop_front();
+            std::erase_if(m_decoded, [&](const Decoded& entry) { return !wanted.contains(entry.path); });
+            for (auto& entry : m_decoding) {
+                if (!wanted.contains(entry.path)) entry.discard = true;
+                else entry.discard = false;
             }
+            for (const auto path : m_missing) {
+                if (uploads.size() >= kMaxUploadsPerFrame) break;
+                const auto it = std::find_if(m_decoded.begin(), m_decoded.end(),
+                    [&](const Decoded& entry) { return entry.path == path; });
+                if (it != m_decoded.end()) {
+                    uploads.push_back(std::move(*it));
+                    m_decoded.erase(it);
+                }
+            }
+            const auto hasDecoded = [&](std::wstring_view path) {
+                return std::any_of(m_decoded.begin(), m_decoded.end(),
+                    [&](const Decoded& entry) { return entry.path == path; });
+            };
             m_jobs.clear();
             for (const auto path : m_missing) {
-                if (std::any_of(uploads.begin(), uploads.end(),
-                    [&](const Decoded& entry) { return entry.path == path; }) ||
-                    std::any_of(m_decoding.begin(), m_decoding.end(),
-                    [&](const InFlight& entry) { return entry.path == path; }) ||
-                    std::any_of(m_decoded.begin(), m_decoded.end(),
-                    [&](const Decoded& entry) { return entry.path == path; })) continue;
+                const bool inUploads = std::any_of(uploads.begin(), uploads.end(),
+                    [&](const Decoded& entry) { return entry.path == path; });
+                const bool inFlights = std::any_of(m_decoding.begin(), m_decoding.end(),
+                    [&](const InFlight& entry) { return entry.path == path; });
+                if (inUploads || inFlights || hasDecoded(path)) continue;
                 m_jobs.emplace_back(path);
             }
-            m_workRequested = !m_missing.empty() || !m_decoding.empty();
+            size_t activeDecoding = 0;
+            for (const auto& entry : m_decoding) if (!entry.discard) ++activeDecoding;
+            m_workRequested = !m_missing.empty() || !m_decoded.empty() || activeDecoding > 0 || !m_jobs.empty();
         }
         m_ready.notify_all();
     }
@@ -165,9 +180,11 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
             m_decoded.push_front(std::move(*it));
         }
     }
-    if (uploadedCount > 0) {
+    if (uploadedCount > 0 || !leftover.empty()) {
         std::lock_guard lock(m_mutex);
-        m_workRequested = !m_missing.empty() || !m_decoding.empty() || !leftover.empty();
+        size_t activeDecoding = 0;
+        for (const auto& entry : m_decoding) if (!entry.discard) ++activeDecoding;
+        m_workRequested = !m_missing.empty() || !m_decoded.empty() || activeDecoding > 0 || !m_jobs.empty();
     }
     trim();
 }
@@ -215,11 +232,12 @@ void CoverTextureCache::run(std::stop_token stop) {
         {
             std::unique_lock lock(m_mutex);
             if (!m_ready.wait(lock, stop, [this] {
-                    if (m_jobs.empty() ||
-                        m_decoded.size() + m_decoding.size() >= kMaxDecodedCovers) return false;
+                    if (m_jobs.empty()) return false;
+                    size_t activeDecoding = 0;
+                    for (const auto& entry : m_decoding) if (!entry.discard) ++activeDecoding;
+                    if (m_decoded.size() + activeDecoding >= kMaxDecodedCovers) return false;
                     size_t queuedBytes = 0;
                     for (const auto& entry : m_decoded) queuedBytes += entry.cover.pixels.size();
-                    // Finish the next decode only while there is room in the staging queue.
                     return queuedBytes < kDecodedQueueBudget;
                 }) ||
                 stop.stop_requested()) return;

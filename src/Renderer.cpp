@@ -13,6 +13,8 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+extern int findVisibleSlot(int trackIndex);
+
 struct Vertex {
     glm::vec3 pos;
     glm::vec3 norm;
@@ -288,12 +290,24 @@ vec3 acrylicFrame(vec3 insertColor, vec2 uv, float facing, float hingeSide) {
 )JFS"
 R"JFS(
 vec3 lyricBackdrop(vec2 uv, vec3 accent) {
-    // Приближение 64x64 размытой обложки из окна текста для 3D-оборота бокса.
-    vec3 blur = textureLod(uTex, uv, 3.6).rgb * 0.36;
-    blur += textureLod(uTex, uv + vec2(0.045, 0.0), 3.2).rgb * 0.16;
-    blur += textureLod(uTex, uv - vec2(0.045, 0.0), 3.2).rgb * 0.16;
-    blur += textureLod(uTex, uv + vec2(0.0, 0.045), 3.2).rgb * 0.16;
-    blur += textureLod(uTex, uv - vec2(0.0, 0.045), 3.2).rgb * 0.16;
+    // Smooth high-detail blur tied to the 3D box back face so it rotates with the case.
+    vec3 blur = textureLod(uTex, uv, 2.2).rgb * 0.18;
+    blur += textureLod(uTex, uv + vec2(0.020, 0.0), 2.4).rgb * 0.08;
+    blur += textureLod(uTex, uv - vec2(0.020, 0.0), 2.4).rgb * 0.08;
+    blur += textureLod(uTex, uv + vec2(0.0, 0.020), 2.4).rgb * 0.08;
+    blur += textureLod(uTex, uv - vec2(0.0, 0.020), 2.4).rgb * 0.08;
+    blur += textureLod(uTex, uv + vec2(0.018, 0.018), 2.6).rgb * 0.05;
+    blur += textureLod(uTex, uv + vec2(-0.018, 0.018), 2.6).rgb * 0.05;
+    blur += textureLod(uTex, uv + vec2(0.018, -0.018), 2.6).rgb * 0.05;
+    blur += textureLod(uTex, uv + vec2(-0.018, -0.018), 2.6).rgb * 0.05;
+    blur += textureLod(uTex, uv + vec2(0.042, 0.0), 2.8).rgb * 0.045;
+    blur += textureLod(uTex, uv - vec2(0.042, 0.0), 2.8).rgb * 0.045;
+    blur += textureLod(uTex, uv + vec2(0.0, 0.042), 2.8).rgb * 0.045;
+    blur += textureLod(uTex, uv - vec2(0.0, 0.042), 2.8).rgb * 0.045;
+    blur += textureLod(uTex, uv + vec2(0.030, 0.030), 3.0).rgb * 0.03;
+    blur += textureLod(uTex, uv + vec2(-0.030, 0.030), 3.0).rgb * 0.03;
+    blur += textureLod(uTex, uv + vec2(0.030, -0.030), 3.0).rgb * 0.03;
+    blur += textureLod(uTex, uv + vec2(-0.030, -0.030), 3.0).rgb * 0.03;
     float avgLuma = dot(textureLod(uTex, vec2(0.5), 6.0).rgb, vec3(0.299, 0.587, 0.114));
     float darken = 0.38 + 0.11 * (1.0 - clamp(avgLuma, 0.0, 1.0));
     float luma = dot(blur, vec3(0.299, 0.587, 0.114));
@@ -1361,6 +1375,37 @@ glm::vec4 Renderer::getFinalInspectBoxScreenRect() const {
     return projectInspectBoxRect(m_proj * m_view * finalModel, m_width, m_height);
 }
 
+bool Renderer::isInspectTrackOffscreen(int trackIdx, const std::vector<int>& visibleIndices, float shelfScroll) const {
+    if (m_width <= 0 || m_height <= 0 || visibleIndices.empty()) return false;
+    const int inspectSlot = findVisibleSlot(trackIdx);
+    const float aspect = static_cast<float>(m_width) / static_cast<float>(m_height);
+    const float halfW = 1.40f * aspect;
+    const float minCullX = -halfW - 1.45f;
+    const float maxCullX = halfW + 0.40f;
+    const int slotCount = static_cast<int>(visibleIndices.size());
+    int firstSlot = static_cast<int>(std::floor((minCullX + shelfScroll - kStartX) / kSpacing)) - 1;
+    int lastSlot = static_cast<int>(std::ceil((maxCullX + shelfScroll - kStartX) / kSpacing)) + 1;
+    firstSlot = std::max(0, firstSlot);
+    lastSlot = std::min(slotCount - 1, lastSlot);
+    return inspectSlot < firstSlot || inspectSlot > lastSlot;
+}
+
+std::array<glm::vec2, 4> Renderer::getInspectBackdropQuad() const {
+    const glm::mat4 mvp = m_proj * m_view * m_inspectModel;
+    const auto project = [&](float x, float y) {
+        const glm::vec4 clip = mvp * glm::vec4(x, y, -kBoxD * 0.5f, 1.0f);
+        const float w = std::abs(clip.w) > 1.0e-5f ? clip.w : 1.0e-5f;
+        return glm::vec2((1.0f + clip.x / w) * (m_width * 0.5f),
+                         (1.0f - clip.y / w) * (m_height * 0.5f));
+    };
+    const float inset = 0.015f;
+    const float leftX = kBoxW * (1.0f - inset);
+    const float rightX = kBoxW * inset;
+    const float topY = kBoxH * (0.5f - inset);
+    const float bottomY = -kBoxH * (0.5f - inset);
+    return { project(leftX, topY), project(rightX, topY), project(rightX, bottomY), project(leftX, bottomY) };
+}
+
 glm::vec3 Renderer::getCurrentAccent() const {
     if (m_accentTransitionProg >= 1.0f) {
         return m_targetAccent;
@@ -1581,7 +1626,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         if (inspectProgress > 0.01f) {
             m_accentOrigin = glm::vec2(0.5f, 0.46f);
         } else if (currentTrack >= 0 && currentTrack < static_cast<int>(playlist.size())) {
-            const int visibleSlot = PlaybackLogic::findVisibleSlot(visibleIndices, currentTrack);
+            const int visibleSlot = findVisibleSlot(currentTrack);
             if (visibleSlot >= 0) {
                 glm::vec2 boxPt = getBoxTopScreenPos(visibleSlot, 0.0f, shelfScroll);
                 float u = boxPt.x / static_cast<float>(m_width);
@@ -1650,9 +1695,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         lastSlot = std::min(slotCount - 1, lastSlot + (removal.gap > 0.0f ? 1 : 0));
 
         auto findSlot = [&](int trackIdx) -> int {
-            const auto slot = std::find(visibleIndices.begin(), visibleIndices.end(), trackIdx);
-            return slot != visibleIndices.end() && *slot == trackIdx
-                ? static_cast<int>(slot - visibleIndices.begin()) : -1;
+            return findVisibleSlot(trackIdx);
         };
 
         const bool inspecting = inspectProgress > 0.0f;
@@ -2029,32 +2072,63 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
 
     // 4. КИНЕМАТОГРАФИЧНЫЙ 3D-ВЫЛЕТ И РАЗВОРОТ БОКСА НА 180° ЗАДНЕЙ СТОРОНОЙ К ЗРИТЕЛЮ (Режим Lyrics / Караоке)
     if (inspecting && inspectTrackIdx >= 0 && inspectTrackIdx < static_cast<int>(playlist.size())) {
-        const float ease = Animation::smootherStep(inspectProgress);
-
-        float shelfX = (inspectSlot >= 0)
+        const float rawShelfX = (inspectSlot >= 0)
             ? (kStartX + static_cast<float>(inspectSlot) * kSpacing - shelfScroll)
             : 0.0f;
-        if (inspectSlot < firstSlot || inspectSlot > lastSlot) {
-            shelfX = std::clamp(shelfX, -1.8f, 1.8f);
-        }
+        const bool offscreenInspect = inspectSlot < firstSlot || inspectSlot > lastSlot;
+        const float offscreenSide = (inspectSlot >= 0 && inspectSlot < firstSlot) ? -1.0f : 1.0f;
 
-        // На полке центр бокса смещён от точки опоры (0,0,0) на повёрнутый вектор (kBoxW*0.5, 0, 0)
+        const float ease = Animation::smootherStep(inspectProgress);
+
         glm::vec3 shelfCenter(
-            shelfX + (kBoxW * 0.5f) * kCos45,
+            rawShelfX + (kBoxW * 0.5f) * kCos45,
             shelfLift(inspectTrackIdx),
             -(kBoxW * 0.5f) * kCos45
         );
-        glm::vec3 curCenter = glm::mix(shelfCenter, kInspectCenter, ease);
-        // Лёгкая дуга вверх при вылете с полки
+        if (offscreenInspect) {
+            // Невидимый бокс не летит через всю сцену с полки: он сразу появляется
+            // у ближнего края экрана с соответствующей стороны.
+            const float edgeX = (5.6f - kInspectCenter.z) * 0.24933f * aspect + 0.40f;
+            shelfCenter = glm::vec3(offscreenSide * edgeX, kInspectCenter.y, kInspectCenter.z);
+        }
+        glm::vec3 curCenter;
         const float arc = 4.0f * ease * (1.0f - ease);
-        curCenter.y += arc * 0.12f;
+        const float targetYaw = glm::mix(180.0f, 0.0f, Animation::smoothStep(inspectFrontFlip));
+        float curYaw;
+        float curScale = glm::mix(1.0f, kInspectTargetScale, ease);
 
-        // Угол разворота: с 45° на полке до 180° (задняя сторона с текстом песни)
-        float targetYaw = glm::mix(180.0f, 0.0f, Animation::smoothStep(inspectFrontFlip));
-        float curYaw = glm::mix(45.0f, targetYaw, ease);
-        float curScale = glm::mix(1.0f, kInspectTargetScale, ease) + arc * 0.025f;
+        if (offscreenInspect) {
+            curCenter = glm::mix(shelfCenter, kInspectCenter, ease);
+            curCenter.y += arc * 0.07f;
+            curScale += arc * 0.025f;
+            curYaw = glm::mix(45.0f, targetYaw, ease);
+        } else {
+            // Плавная дуга: карточка выскальзывает из ряда влево-вперёд,
+            // рано начинает разворот и без остановки выходит в центр.
+            const float frontBlend = glm::clamp((180.0f - targetYaw) / 180.0f, 0.0f, 1.0f);
+            const float blendArc = 4.0f * frontBlend * (1.0f - frontBlend);
+            const glm::vec3 p1 = shelfCenter + glm::mix(
+                glm::vec3(-1.491f, 0.0f, 1.236f),
+                glm::vec3(-2.382f, 0.0f, 2.051f),
+                frontBlend) + blendArc * glm::vec3(-kCos45, 0.0f, kCos45) * 0.20f;
+            const glm::vec3 p2 = glm::mix(
+                glm::vec3(0.270f + 1.160f * shelfCenter.x, 0.0f, 1.398f - 0.074f * shelfCenter.x),
+                glm::vec3(0.209f + 1.094f * shelfCenter.x, 0.0f, 0.073f - 0.004f * shelfCenter.x),
+                frontBlend);
+            const float q = 1.0f - ease;
+            const float b0 = q * q * q;
+            const float b1 = 3.0f * q * q * ease;
+            const float b2 = 3.0f * q * ease * ease;
+            const float b3 = ease * ease * ease;
+            curCenter = glm::vec3(
+                b0 * shelfCenter.x + b1 * p1.x + b2 * p2.x + b3 * kInspectCenter.x,
+                glm::mix(shelfCenter.y, kInspectCenter.y, ease),
+                b0 * shelfCenter.z + b1 * p1.z + b2 * p2.z + b3 * kInspectCenter.z);
+            const float yawEase = Animation::smoothStep(
+                std::clamp((inspectProgress - 0.20f) / 0.72f, 0.0f, 1.0f));
+            curYaw = glm::mix(45.0f, targetYaw, yawEase);
+        }
 
-        // Кинематографичная тень под развёрнутым боксом в режиме осмотра
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);

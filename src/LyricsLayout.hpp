@@ -20,9 +20,9 @@ public:
     };
 
     void update(const std::shared_ptr<const LyricsResult>& lyrics, float width, int tier,
-                ImFont* normal, ImFont* heading, int activeIndex = -1, ImFont* activeFont = nullptr) {
+                ImFont* normal, ImFont* heading, int activeIndex = -1, ImFont* activeFont = nullptr, bool plainEnhanced = false) {
         if (m_lyrics == lyrics && m_width == width && m_tier == tier && m_normal == normal &&
-            m_heading == heading && m_activeIndex == activeIndex && m_activeFont == activeFont) return;
+            m_heading == heading && m_activeIndex == activeIndex && m_activeFont == activeFont && m_plainEnhanced == plainEnhanced) return;
         m_lyrics = lyrics;
         m_width = width;
         m_tier = tier;
@@ -30,17 +30,26 @@ public:
         m_heading = heading;
         m_activeIndex = activeIndex;
         m_activeFont = activeFont;
+        m_plainEnhanced = plainEnhanced;
         m_rows.clear();
         m_spans.clear();
         m_rows.reserve(lyrics->lines.size());
         m_totalHeight = 0;
-        const float gap = tier == 2 ? 8.0f : 6.0f;
         const bool synced = lyrics->status == LyricsStatus::FoundSynced;
+        m_lineSpacing = synced ? kLineSpacing : (plainEnhanced ? kPlainLineSpacing : kLineSpacing);
+        const float gap = synced ? (tier == 2 ? 8.0f : 6.0f) : (plainEnhanced ? 9.0f : 5.0f);
+        const auto isHeadingLine = [](const std::string& text) {
+            const char* begin = text.c_str();
+            const char* end = begin + text.size();
+            while (begin < end && (*begin == ' ' || *begin == '\t' || *begin == '\r')) ++begin;
+            while (end > begin && (*(end - 1) == ' ' || *(end - 1) == '\t' || *(end - 1) == '\r')) --end;
+            return begin < end && *begin == '[' && *(end - 1) == ']';
+        };
         for (size_t index = 0; index < lyrics->lines.size(); ++index) {
             const auto& line = lyrics->lines[index];
             Row row;
             row.offset = m_totalHeight;
-            row.heading = !synced && !line.text.empty() && line.text.front() == '[' && line.text.back() == ']';
+            row.heading = !synced && isHeadingLine(line.text);
             if (synced) {
                 const bool isActive = static_cast<int>(index) == activeIndex;
                 ImFont* rowFont = (isActive && activeFont) ? activeFont : normal;
@@ -51,18 +60,18 @@ public:
                 row.endSpan = m_spans.size();
                 const size_t lineCount = row.endSpan - row.firstSpan;
                 const float textHeight = lineCount > 0
-                    ? rowFont->FontSize + static_cast<float>(lineCount - 1) * rowFont->FontSize * kLineSpacing
+                    ? rowFont->FontSize + static_cast<float>(lineCount - 1) * rowFont->FontSize * m_lineSpacing
                     : rowFont->FontSize;
                 row.text.y = textHeight;
                 row.height = textHeight + (14.0f + (tier == 2 ? 6.0f : 2.0f * tier)) +
                              (isActive ? (tier >= 1 ? 8.0f : 6.0f) : 0.0f);
             } else if (line.text.empty()) {
-                row.height = 14.0f;
+                row.height = 10.0f;
             } else {
                 row.firstSpan = m_spans.size();
                 row.text = wrap(row.heading ? heading : normal, line.text);
                 row.endSpan = m_spans.size();
-                row.height = row.text.y + (row.heading ? 22.0f : 0.0f);
+                row.height = row.text.y;
             }
             m_totalHeight += row.height + gap;
             m_rows.push_back(row);
@@ -95,7 +104,7 @@ public:
             const Span& span = m_spans[i];
             draw->AddText(font, size, ImVec2(std::round(x), std::round(y)),
                           color, text + span.first, text + span.last);
-            y += size * kLineSpacing;
+            y += size * m_lineSpacing;
         }
     }
 
@@ -110,7 +119,7 @@ public:
             const float spanWidth = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text + span.first, text + span.last).x;
             draw->AddText(font, size, ImVec2(std::round(centerX - spanWidth * 0.5f), std::round(y)),
                           color, text + span.first, text + span.last);
-            y += size * kLineSpacing;
+            y += size * m_lineSpacing;
         }
     }
 
@@ -121,6 +130,7 @@ private:
         float width;
     };
     static constexpr float kLineSpacing = 1.14f;
+    static constexpr float kPlainLineSpacing = 1.30f;
 
     ImVec2 wrap(ImFont* font, const std::string& text) {
         const float size = font->FontSize;
@@ -138,7 +148,7 @@ private:
             m_spans.push_back({static_cast<size_t>(begin - text.data()),
                                static_cast<size_t>(last - text.data()), width});
             measured.x = std::max(measured.x, width);
-            if (hasSpan) measured.y += size * kLineSpacing;
+            if (hasSpan) measured.y += size * m_lineSpacing;
             hasSpan = true;
             begin = next;
             while (begin < end && (*begin == ' ' || *begin == '\t')) ++begin;
@@ -156,4 +166,6 @@ private:
     int m_tier = -1;
     int m_activeIndex = -1;
     ImFont* m_activeFont = nullptr;
+    float m_lineSpacing = kLineSpacing;
+    bool m_plainEnhanced = false;
 };

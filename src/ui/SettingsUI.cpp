@@ -39,6 +39,8 @@ extern char g_ymTokenInput[4096];
 std::string AppGetClipboardUtf8Clean();
 void saveSettingsToDisk(const AudioEngine& audio);
 
+extern std::vector<ImDrawList*> g_settingsForegroundDrawLists;
+
 void drawSettingsScreen(const SettingsUIContext& ctx) {
     const int w = ctx.w;
     const int h = ctx.h;
@@ -60,6 +62,10 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
             static float s_settingsScrollTarget = 0.0f;
             static bool s_settingsScrollInit = false;
             static float s_settingsThumbOpacity = 0.70f;
+            static float s_accountsScrollY = 0.0f;
+            static bool s_accountsScrollReady = false;
+            static ImRect s_vkAccountRect;
+            static ImRect s_ymAccountRect;
             if (!g_showSettingsWindow) {
                 settingsAAExpanded = false;
                 if (g_settingsAnimProgress <= 0.0f) {
@@ -67,6 +73,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     s_settingsScrollTarget = 0.0f;
                     s_settingsScrollInit = false;
                     s_settingsThumbOpacity = 0.70f;
+                    s_accountsScrollReady = false;
                 }
             }
             if (!g_showSettingsWindow && g_settingsAnimProgress <= 0.0f) return;
@@ -94,15 +101,17 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
             ImDrawList* backdrop = ImGui::GetWindowDrawList();
+            g_settingsForegroundDrawLists.push_back(backdrop);
             // Матовое стекло как у островков: нейтрально-серое, с едва заметным акцентом и плотнее панелей.
             ImVec4 settingsGlass = SettingsGlassSurface(settingsLight, setAcc);
             settingsGlass.w *= surfaceAlpha;
-            DrawFrostedBackdropSurface(*backdrop, start, end, rounding, 0, settingsGlass, surfaceAlpha, w, h);
+            DrawFrostedBackdropSurface(*backdrop, start, end, rounding, 0, settingsGlass, surfaceAlpha, w, h, !ctx.cachedBackdrop);
 
             const float contentAlpha = glm::smoothstep(0.42f, 0.95f, progress);
             const float uiScale = std::clamp(std::min(viewport.x / 1380.0f, viewport.y / 800.0f), 1.0f, 1.45f);
             ImGuiWindow* settingsListWindow = nullptr;
             if (contentAlpha > 0.0f) {
+                s_accountsScrollReady = false;
                 const float pageWidth = std::min(840.0f * uiScale, std::max(1.0f, viewport.x - 48.0f * uiScale));
                 const float pageLeft = (viewport.x - pageWidth) * 0.5f;
                 const float contentOffset = 12.0f * uiScale * (1.0f - reveal);
@@ -138,6 +147,8 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 }
                 ImGui::PopStyleColor(3);
                 ImGui::SetCursorPos(ImVec2(pageLeft, 66.0f * uiScale + contentOffset));
+                ImVec2 listViewportMin(0.0f, 0.0f);
+                ImVec2 listViewportMax(0.0f, 0.0f);
                 ImGui::BeginChild("##SettingsList", ImVec2(pageWidth, 0), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
                 settingsListWindow = ImGui::GetCurrentWindow();
                 ImGui::PushFont(g_fontTitleLarge ? g_fontTitleLarge : ImGui::GetFont());
@@ -335,7 +346,10 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     showItemTooltip("Студийный Crystalizer (воздух и прозрачность) + 32-bit Soft Limiter (защита от клиппинга)");
                 }
 
+                const float accountsSectionY = ImGui::GetCursorPosY();
                 category("Аккаунты");
+                s_accountsScrollY = accountsSectionY;
+                s_accountsScrollReady = true;
                 static GLuint vkAccountIconTex = 0;
                 static GLuint ymAccountIconTex = 0;
                 if (vkAccountIconTex == 0) {
@@ -473,6 +487,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 };
 
                 ImGui::PushID("VkMusicAccount");
+                ImGui::BeginGroup();
                 {
                     const bool vkConnected = accounts.isVkAuthenticated();
                     const bool vkBusy = accounts.isVkAuthBusy();
@@ -510,9 +525,12 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                         ImGui::PopStyleColor();
                     }
                 }
+                ImGui::EndGroup();
+                s_vkAccountRect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
                 ImGui::PopID();
 
                 ImGui::PushID("YandexMusicAccount");
+                ImGui::BeginGroup();
                 {
                     const bool ymConnected = accounts.isAuthenticated();
                     const bool ymBusy = accounts.isAuthBusy();
@@ -607,10 +625,114 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                         }
                     }
                 }
+                ImGui::EndGroup();
+                s_ymAccountRect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
                 ImGui::PopID();
 
+                category("Система");
+                auto systemButton = [&](const char* id, const char* label, ImVec2 buttonSize) {
+                    const bool pressed = ImGui::InvisibleButton(id, buttonSize);
+                    const bool hovered = ImGui::IsItemHovered();
+                    const bool held = ImGui::IsItemActive();
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    const ImVec2 bmin = ImGui::GetItemRectMin();
+                    const ImVec2 bmax = ImGui::GetItemRectMax();
+                    const float rounding = 12.0f * uiScale;
+                    const ImVec4 fill = (hovered || held) ? hover : field;
+                    dl->AddRectFilled(bmin, bmax, ImGui::GetColorU32(fill), rounding);
+                    dl->AddRect(bmin, bmax, ImGui::GetColorU32(border), rounding, 0, 1.0f);
+                    ImFont* font = accountButtonFont ? accountButtonFont : ImGui::GetFont();
+                    const ImVec2 textSize = font->CalcTextSizeA(font->FontSize, 1e9f, 0.0f, label);
+                    const ImVec2 textPos(std::floor(bmin.x + (buttonSize.x - textSize.x) * 0.5f),
+                                         std::floor(bmin.y + (buttonSize.y - textSize.y) * 0.5f));
+                    dl->AddText(font, font->FontSize, textPos, ImGui::GetColorU32(ink), label);
+                    return pressed;
+                };
+                const float systemControlW = accountButtonW;
+                const bool desktopShortcutExists = isJewelFlowDesktopShortcutPresent();
+                settingsRow("Ярлык на рабочем столе", "Быстрый запуск JewelFlow с рабочего стола.", systemControlW);
+                if (systemButton("##CreateDesktopShortcut",
+                                 desktopShortcutExists ? "Ярлык создан" : "Создать ярлык",
+                                 ImVec2(systemControlW, accountButtonH))) {
+                    if (createJewelFlowDesktopShortcut()) {
+                        showNotice(desktopShortcutExists ? "Ярлык на рабочем столе обновлён"
+                                                         : "Ярлык на рабочем столе создан");
+                    } else {
+                        showNotice("Не удалось создать ярлык на рабочем столе");
+                    }
+                    lastActiveTime = now;
+                }
+                const bool startMenuShortcutExists = isJewelFlowStartMenuShortcutPresent();
+                settingsRow("Ярлык в меню «Пуск»", "Быстрый поиск и запуск JewelFlow из меню «Пуск».", systemControlW);
+                if (systemButton("##CreateStartMenuShortcut",
+                                 startMenuShortcutExists ? "Ярлык создан" : "Создать ярлык",
+                                 ImVec2(systemControlW, accountButtonH))) {
+                    if (ensureJewelFlowStartMenuShortcut()) {
+                        showNotice(startMenuShortcutExists ? "Ярлык в меню «Пуск» обновлён"
+                                                           : "Ярлык в меню «Пуск» создан");
+                    } else {
+                        showNotice("Не удалось создать ярлык в меню «Пуск»");
+                    }
+                    lastActiveTime = now;
+                }
+                bool autostartOn = g_autostartEnabled;
+                if (settingsToggle("Запускать вместе с Windows",
+                                   "Автоматически запускать JewelFlow при входе в систему.",
+                                   "##AutostartToggle", autostartOn)) {
+                    if (setJewelFlowAutostartEnabled(autostartOn)) {
+                        g_autostartEnabled = autostartOn;
+                        showNotice(autostartOn ? "Автозапуск включён" : "Автозапуск выключен");
+                    } else {
+                        showNotice("Не удалось изменить автозапуск");
+                    }
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
+                if (settingsToggle("Сворачивать в системный трей при закрытии",
+                                   "При закрытии окна плеер продолжит работу в трее без отрисовки.",
+                                   "##TrayOnCloseToggle", g_minimizeToTray)) {
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
+
+                listViewportMin = ImGui::GetWindowPos();
+                listViewportMax = ImVec2(listViewportMin.x + ImGui::GetWindowSize().x,
+                                         listViewportMin.y + ImGui::GetWindowSize().y);
                 ImGui::Dummy(ImVec2(0, 20.0f));
                 ImGui::EndChild();
+                if (contentAlpha > 0.01f && g_searchAuthFlow.settingsFlow &&
+                    g_searchAuthFlow.highlightTime > 0.0f &&
+                    g_searchAuthFlow.settingsService != AuthHintService::None) {
+                    const ImRect& accountRect = g_searchAuthFlow.settingsService == AuthHintService::VK
+                        ? s_vkAccountRect : s_ymAccountRect;
+                    if (accountRect.GetWidth() > 1.0f && accountRect.GetHeight() > 1.0f) {
+                        const float elapsed = 1.6f - g_searchAuthFlow.highlightTime;
+                        const float fadeIn = std::clamp(elapsed / 0.22f, 0.0f, 1.0f);
+                        const float fadeOut = std::clamp(g_searchAuthFlow.highlightTime / 0.45f, 0.0f, 1.0f);
+                        const float pulse = 0.82f + 0.18f * std::sin(elapsed * 9.0f);
+                        const float strength = fadeIn * fadeOut * pulse;
+                        ImRect glowRect = accountRect;
+                        glowRect.Expand(6.0f * uiScale);
+                        const ImVec4 glowAccent(setAcc.r, setAcc.g, setAcc.b, 1.0f);
+                        backdrop->PushClipRect(ImVec2(0.0f, listViewportMin.y),
+                                               ImVec2(static_cast<float>(w), listViewportMax.y), true);
+                        backdrop->AddRectFilled(glowRect.Min, glowRect.Max,
+                            ImGui::ColorConvertFloat4ToU32(ImVec4(glowAccent.x, glowAccent.y, glowAccent.z, 0.075f * strength)),
+                            14.0f * uiScale);
+                        backdrop->AddRect(glowRect.Min, glowRect.Max,
+                            ImGui::ColorConvertFloat4ToU32(ImVec4(glowAccent.x, glowAccent.y, glowAccent.z, 0.07f * strength)),
+                            14.0f * uiScale, 0, 5.0f * uiScale);
+                        backdrop->AddRect(glowRect.Min, glowRect.Max,
+                            ImGui::ColorConvertFloat4ToU32(ImVec4(glowAccent.x, glowAccent.y, glowAccent.z, 0.22f * strength)),
+                            14.0f * uiScale, 0, 2.5f * uiScale);
+                        backdrop->AddRect(glowRect.Min, glowRect.Max,
+                            ImGui::ColorConvertFloat4ToU32(ImVec4(glowAccent.x, glowAccent.y, glowAccent.z, 0.65f * strength)),
+                            14.0f * uiScale, 0, 1.2f * uiScale);
+                        backdrop->PopClipRect();
+                        lastActiveTime = now;
+                    }
+                }
+
                 ImGui::PopClipRect();
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar(3);
@@ -636,6 +758,12 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     const float dt = std::clamp(io.DeltaTime, 0.001f, 0.05f);
                     s_settingsScrollTarget = std::clamp(s_settingsScrollTarget, 0.0f, scrollMaxY);
                     s_settingsScroll = std::clamp(s_settingsScroll, 0.0f, scrollMaxY);
+                    if (g_searchAuthFlow.settingsFlow && g_searchAuthFlow.scrollRequested && s_accountsScrollReady && scrollMaxY > 0.5f) {
+                        s_settingsScrollTarget = std::clamp(s_accountsScrollY - 4.0f * uiScale, 0.0f, scrollMaxY);
+                        g_searchAuthFlow.scrollRequested = false;
+                        g_searchAuthFlow.highlightTime = 1.6f;
+                        lastActiveTime = now;
+                    }
 
                     const float trackX = viewport.x - kRightMargin - kTrackW;
                     const float hitX = trackX + (kTrackW - kHitW) * 0.5f;
@@ -729,5 +857,11 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     ImGui::End();
                     ImGui::PopStyleVar(2);
                 }
+            }
+            if (contentAlpha > 0.01f && g_searchAuthFlow.settingsFlow && g_searchAuthFlow.scrollRequested &&
+                s_accountsScrollReady) {
+                g_searchAuthFlow.scrollRequested = false;
+                g_searchAuthFlow.highlightTime = 1.6f;
+                lastActiveTime = now;
             }
 }
