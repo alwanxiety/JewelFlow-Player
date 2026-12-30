@@ -12,7 +12,7 @@
 #include <string>
 #include <unordered_map>
 
-enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Minimize, Maximize, Restore, Refresh, CloseWin };
+enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Expand, Minimize, Maximize, Restore, Refresh, CloseWin };
 
 void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU32 color);
 

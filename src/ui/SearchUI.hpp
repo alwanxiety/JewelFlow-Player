@@ -26,6 +26,7 @@ struct SearchUIContext {
     AudioEngine& audio;
     FileDialog& fileDialog;
     bool& yandexSearchPending;
+    float visibility = 1.0f;
 };
 
 void drawSearchUI(const SearchUIContext& ctx);

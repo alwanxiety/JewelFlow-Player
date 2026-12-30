@@ -26,6 +26,9 @@ credentials.json
 *.key
 *.pem
 
+# verification artifacts
+verification/
+
 # runtime data and caches
 covers_cache/
 yandex_cache/

@@ -3,6 +3,7 @@
 #include <glm/glm.hpp>
 #include <vector>
 #include <array>
+#include <string>
 #include "Metadata.hpp"
 
 class CoverTextureCache;
@@ -18,6 +19,8 @@ using InvalidateFramebufferProc = void (APIENTRY *)(GLenum, GLsizei, const GLenu
 
 class Renderer {
 public:
+    static constexpr float kShelfRowGap = 2.60f;
+
     Renderer();
     ~Renderer();
 
@@ -44,6 +47,10 @@ public:
 
     void setParallaxEnabled(bool enabled) { m_parallaxEnabled = enabled; }
     void setThemeProgress(float progress) { m_themeProgress = progress; }
+    void setOverviewZoom(float progress);
+    void setOverviewCamera(float departureV, float betweenB);
+    void setPrimaryRowPresentation(float rowY, float pushZ, float opacity,
+                                   float rowHighlight, const glm::vec3& highlightColor);
     bool hasVisiblePlayingCase() const { return m_visiblePlayingCase; }
     bool isParallaxEnabled() const { return m_parallaxEnabled; }
     void updateParallax(float normMouseX, float normMouseY, float dt, bool active = true);
@@ -63,6 +70,26 @@ public:
     glm::vec2 removalCenter(const ShelfRemoval& removal, float distance) const;
     float removalDistance(const ShelfRemoval& removal, float screenX) const;
 
+    struct ShelfRowView {
+        const std::vector<TrackData>* playlist = nullptr;
+        const CoverTextureCache* covers = nullptr;
+        const std::vector<int>* visibleIndices = nullptr;
+        const std::vector<float>* hoverWeights = nullptr;
+        float shelfScroll = 0.0f;
+        int selectedIndex = -1;
+        int activePlayingIndex = -1;
+        int rouletteHighlightIndex = -1;
+        float rowY = 0.0f;
+        float pushZ = 0.0f;
+        float opacity = 1.0f;
+        float rowHighlight = 0.0f;
+        glm::vec3 highlightColor{0.52f, 0.53f, 0.55f};
+        const std::vector<int>* statusKinds = nullptr;
+        const std::vector<float>* statusProgress = nullptr;
+        const std::vector<int>* statusPrevKinds = nullptr;
+        const std::vector<float>* statusBlend = nullptr;
+    };
+
     void renderShelf(const std::vector<TrackData>& playlist,
                      const CoverTextureCache& covers,
                      const std::vector<int>& visibleIndices,
@@ -79,7 +106,18 @@ public:
                      const ShelfRemoval& removal,
                      const glm::vec2& dockCoverCenter,
                      float dockCoverSize,
-                     RenderProfiler* profiler = nullptr);
+                     RenderProfiler* profiler = nullptr,
+                     const std::vector<int>* shelfStatusKinds = nullptr,
+                     const std::vector<float>* shelfStatusProgress = nullptr,
+                     const std::vector<int>* shelfStatusPrevKinds = nullptr,
+                     const std::vector<float>* shelfStatusBlend = nullptr,
+                     const ShelfRowView* secondaryRow = nullptr,
+                     const std::wstring* accentTrackKey = nullptr);
+
+    // Экранный прямоугольник видимого ряда в текущей камере (для обзора полок).
+    glm::vec4 getRowScreenRect(const ShelfRowView& row) const;
+    // Верхняя экранная координата ряда по мировой точке (стабильна при прокрутке).
+    float getRowTopScreenY(float rowY, float pushZ) const;
 
     int pickTrack(double mouseX,
                   double mouseY,
@@ -128,7 +166,20 @@ private:
     GLint m_bgLocAspect = -1;
     GLint m_bgLocGlowCenter = -1;
     GLint m_bgLocThemeProgress = -1;
+    GLint m_bgLocTwoShelves = -1;
+    GLint m_bgLocHorizonTop = -1;
+    GLint m_bgLocHorizonBottom = -1;
+    GLint m_bgLocRowHighlights = -1;
+    GLint m_bgLocRowVisibility = -1;
     float m_themeProgress = 0.0f;
+    float m_overviewZoom = 0.0f;
+    float m_overviewV = 0.0f;
+    float m_overviewB = 0.0f;
+    float m_primaryRowY = 0.0f;
+    float m_primaryPushZ = 0.0f;
+    float m_primaryOpacity = 1.0f;
+    float m_primaryRowHighlight = 0.0f;
+    glm::vec3 m_primaryHighlightColor{0.52f, 0.53f, 0.55f};
     bool m_visiblePlayingCase = false;
 
     // Плавное заполнение сцены акцентным цветом при переключении треков
@@ -137,6 +188,8 @@ private:
     float m_accentTransitionProg = 1.0f;
     glm::vec2 m_accentOrigin{0.5f, 0.45f};
     int m_lastAccentTrack = -999;
+    std::wstring m_lastAccentKey;
+    bool m_hasAccentKey = false;
     float m_lastPulseTime = 0.0f;
     bool m_firstAccentFrame = true;
 
@@ -160,6 +213,10 @@ private:
     GLint m_caseLocShelfModels = -1;
     GLint m_caseLocShelfStyles = -1;
     GLint m_caseLocShelfSlots = -1;
+    GLint m_caseLocShelfStatus = -1;
+    GLint m_caseLocShelfProgress = -1;
+    GLint m_caseLocShelfStatusPrev = -1;
+    GLint m_caseLocShelfStatusBlend = -1;
 
     GLint m_caseOpaqueLocProj = -1;
     GLint m_caseOpaqueLocView = -1;
@@ -178,6 +235,7 @@ private:
     GLuint m_boxVAO = 0, m_boxVBO = 0, m_boxEBO = 0;
     GLuint m_shadowVAO = 0, m_shadowVBO = 0;
     GLuint m_badgeVAO = 0, m_badgeVBO = 0;
+    GLuint m_statusVAO = 0, m_statusVBO = 0;
     GLuint m_reflVAO = 0, m_reflVBO = 0, m_reflEBO = 0;
 
     int m_width = 0;
@@ -203,6 +261,7 @@ private:
 
     void buildGeometry();
     void compileShaders();
+    void applyCameraView();
 
     struct VisibleCase {
         int trackIdx;
@@ -211,6 +270,7 @@ private:
         float highlight;
         glm::mat4 modelMat;
         GLuint coverTexture;
+        const ShelfRowView* row;
     };
     // Переиспользуется каждый кадр, чтобы не аллоцировать vector в горячем пути.
     std::vector<VisibleCase> m_visibleCases;

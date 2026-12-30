@@ -36,6 +36,8 @@ const Layout& layout();
 Layout makeLayout(const std::wstring& root);
 const Layout& layoutFromRoot(const std::wstring& root);
 
+std::wstring getExecutablePath();
+std::wstring getExecutableDir();
 std::wstring exeDir();
 std::wstring normalizePath(const std::wstring& path);
 std::string normalizePathKey(const std::wstring& path);

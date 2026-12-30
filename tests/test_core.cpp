@@ -9,6 +9,7 @@
 #include "MiniLyricsTransition.hpp"
 #include "Normalization.hpp"
 #include "PlaybackLogic.hpp"
+#include "ShelfLogic.hpp"
 #include "LyricsMatch.hpp"
 #include <map>
 #include <set>
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(testDataDir);
         SetEnvironmentVariableW(L"JEWELFLOW_DATA_DIR", testDataDir.c_str());
         SetEnvironmentVariableW(L"JEWELFLOW_ISOLATED", L"1");
+        SetEnvironmentVariableW(L"JEWELFLOW_LYRICS_OFFLINE", L"1");
     }
     struct TestDataCleanup {
         std::wstring dir;
@@ -392,6 +394,211 @@ int main(int argc, char** argv) {
               result(LyricsStatus::FoundSynced, "line one\nline two\nline three\n"), true) == Outcome::Updated);
     }
 
+    // Audit 3: расширенная матрица выбора и классификации кандидатов текста.
+    {
+        using Outcome = LyricsRefreshOutcome;
+        const std::string fullText =
+            "first line here\nsecond line here\nthird line here\nfourth line here\n";
+        const std::string fullLrc =
+            "[00:01.00]first line here\n"
+            "[00:05.00]second line here\n"
+            "[00:09.00]third line here\n"
+            "[00:13.00]fourth line here\n";
+
+        const auto plain = [](const std::string& text, int annotations = 0) {
+            LyricsResult r = LyricsFetcher::parseRawLyrics(text, "PLAIN");
+            for (int i = 0; i < annotations; ++i) {
+                r.annotations.push_back({"fragment", "note", false, -1, -1});
+            }
+            return r;
+        };
+        const auto synced = [](const std::string& lrc, int annotations = 0) {
+            LyricsResult r = LyricsFetcher::parseRawLyrics(lrc, "SYNC");
+            for (int i = 0; i < annotations; ++i) {
+                r.annotations.push_back({"fragment", "note", false, -1, -1});
+            }
+            return r;
+        };
+        const auto candidateOf = [](LyricsResult r, std::string title = {},
+                                    std::string artist = {}, std::string album = {},
+                                    float durationSec = 0.0f, bool trusted = false) {
+            LyricsFetchCandidate c;
+            c.result = std::move(r);
+            c.title = std::move(title);
+            c.artist = std::move(artist);
+            c.album = std::move(album);
+            c.durationSec = durationSec;
+            c.metadataTrusted = trusted;
+            return c;
+        };
+
+        const auto fullPlain = plain(fullText);
+        const auto fullSynced = synced(fullLrc);
+
+        // Полный валидный синхронизированный текст предпочтительнее полного обычного.
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, fullSynced, false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(fullSynced, fullPlain, false) == Outcome::NoChange);
+
+        // Неполный синхронизированный текст не вытесняет полный обычный.
+        const auto partialSynced = synced(
+            "[00:01.00]first line here\n[00:05.00]second line here\n");
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, partialSynced, false) == Outcome::NoChange);
+
+        // Битый синхронизированный текст (невалидные/несортированные таймкоды) отклоняется.
+        LyricsResult brokenSynced = fullSynced;
+        brokenSynced.lines[2].timeSec = -5.0f;
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, brokenSynced, false) == Outcome::NoChange);
+
+        // Тот же текст с другими корректными таймкодами — не улучшение, текущий сохраняется.
+        const auto shiftedSynced = synced(
+            "[00:02.00]first line here\n"
+            "[00:06.00]second line here\n"
+            "[00:10.00]third line here\n"
+            "[00:14.00]fourth line here\n");
+        CHECK(LyricsFetcher::classifyRefreshResult(fullSynced, shiftedSynced, false) == Outcome::NoChange);
+
+        // Паддинг пустыми строками/пробелами/повторами не считается полнотой.
+        const auto padded = plain(
+            "first line here\nsecond line here\nfirst line here\nsecond line here\n"
+            "   \n\nxxxxxxxxxxxx\nfirst line here\n");
+        const auto shortPlain = plain("first line here\nsecond line here\n");
+        CHECK(LyricsFetcher::classifyRefreshResult(shortPlain, padded, false) == Outcome::NoChange);
+
+        // Секции и пояснения Genius учитываются как улучшение при том же тексте.
+        const auto plainWithSections = plain(
+            "[Verse 1]\nfirst line here\nsecond line here\n[Chorus]\nthird line here\nfourth line here\n");
+        const auto plainNoSections = plain(fullText);
+        CHECK(LyricsFetcher::classifyRefreshResult(plainNoSections, plainWithSections, false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(plainWithSections, plainNoSections, false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, plain(fullText, 1), false) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(fullSynced, synced(fullLrc, 2), false) == Outcome::Updated);
+
+        // Мусор/обрезка отклоняются; ошибка сети важна только при отсутствии валидного результата.
+        const auto junk = plain("Lyrics not available");
+        const auto truncated = plain("first line here\nsecond line here\n...\n");
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, junk, false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, truncated, false) == Outcome::NoChange);
+        const auto notFound = LyricsResult{};
+        CHECK(LyricsFetcher::classifyRefreshResult(notFound, junk, false) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(notFound, junk, true) == Outcome::Error);
+        CHECK(LyricsFetcher::classifyRefreshResult(notFound, fullPlain, true) == Outcome::Updated);
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, fullPlain, true) == Outcome::NoChange);
+        CHECK(LyricsFetcher::classifyRefreshResult(fullPlain, notFound, true) == Outcome::Error);
+
+        // Ручной текст никогда не перезаписывается классификацией.
+        auto manualPlain = fullPlain;
+        manualPlain.manual = true;
+        CHECK(LyricsFetcher::classifyRefreshResult(manualPlain, fullSynced, false) == Outcome::NoChange);
+
+        // Выбор лучшего кандидата: полный synced > полный plain, неполный synced < полный plain.
+        LyricsResult chosen;
+        {
+            std::vector<LyricsFetchCandidate> list = {
+                candidateOf(fullPlain, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(fullSynced, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(list, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.status == LyricsStatus::FoundSynced);
+        }
+        {
+            std::vector<LyricsFetchCandidate> list = {
+                candidateOf(partialSynced, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(fullPlain, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(list, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.status == LyricsStatus::FoundPlain);
+        }
+        {
+            // Паддинг строками/повторами не должен побеждать реально более полный текст.
+            const auto paddedFull = plain(
+                "first line here\nsecond line here\n"
+                "first line here\nsecond line here\nfirst line here\nxxxxxxxxxxxx\n");
+            const auto realFull = plain(fullText);
+            std::vector<LyricsFetchCandidate> list = {
+                candidateOf(paddedFull, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(realFull, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(list, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.plainText.find("fourth line here") != std::string::npos);
+        }
+        {
+            // Секции и пояснения повышают качество одинакового текста.
+            std::vector<LyricsFetchCandidate> list = {
+                candidateOf(plainNoSections, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(plainWithSections, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(list, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.plainText.find("[Verse 1]") != std::string::npos);
+            std::vector<LyricsFetchCandidate> annList = {
+                candidateOf(fullPlain, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(plain(fullText, 2), "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(annList, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.annotations.size() == 2);
+        }
+        {
+            // Неверный исполнитель/название/длительность отклоняются.
+            std::vector<LyricsFetchCandidate> wrongArtist = {
+                candidateOf(fullPlain, "My Song", "Other Artist", "Album", 180.0f)
+            };
+            CHECK(!LyricsFetcher::selectBestLyricsCandidate(wrongArtist, "My Song", "Artist", 180, chosen));
+            std::vector<LyricsFetchCandidate> wrongTitle = {
+                candidateOf(fullPlain, "Different Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(!LyricsFetcher::selectBestLyricsCandidate(wrongTitle, "My Song", "Artist", 180, chosen));
+            std::vector<LyricsFetchCandidate> wrongDuration = {
+                candidateOf(fullPlain, "My Song", "Artist", "Album", 60.0f)
+            };
+            CHECK(!LyricsFetcher::selectBestLyricsCandidate(wrongDuration, "My Song", "Artist", 180, chosen));
+
+            // Неверная версия (remix вместо обычной) штрафуется даже при наличии synced.
+            std::vector<LyricsFetchCandidate> wrongVersion = {
+                candidateOf(fullPlain, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(fullSynced, "My Song (Remix)", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(wrongVersion, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.sourceBadge == "PLAIN");
+            LyricsResult slowedCorrect = plain(fullText);
+            slowedCorrect.sourceBadge = "SLOWED";
+            LyricsResult slowedWrong = plain(fullText);
+            slowedWrong.sourceBadge = "BASE";
+            std::vector<LyricsFetchCandidate> slowedTrack = {
+                candidateOf(slowedCorrect, "My Song (Slowed)", "Artist", "Album", 180.0f),
+                candidateOf(slowedWrong, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(slowedTrack, "My Song (Slowed)", "Artist", 180, chosen));
+            CHECK(chosen.sourceBadge == "SLOWED");
+
+            // Битый synced с таймкодом за пределами длительности отклоняется.
+            LyricsResult outOfRange = fullSynced;
+            outOfRange.lines.back().timeSec = 900.0f;
+            std::vector<LyricsFetchCandidate> badSynced = {
+                candidateOf(outOfRange, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(!LyricsFetcher::selectBestLyricsCandidate(badSynced, "My Song", "Artist", 180, chosen));
+            std::vector<LyricsFetchCandidate> mixed = {
+                candidateOf(outOfRange, "My Song", "Artist", "Album", 180.0f),
+                candidateOf(fullPlain, "My Song", "Artist", "Album", 180.0f)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(mixed, "My Song", "Artist", 180, chosen));
+            CHECK(chosen.status == LyricsStatus::FoundPlain);
+        }
+        {
+            // Мусор и обрезка не выбираются; доверенный локальный/теговый кандидат не требует метаданных.
+            std::vector<LyricsFetchCandidate> junkList = {candidateOf(junk, "My Song", "Artist", "", 180.0f)};
+            CHECK(!LyricsFetcher::selectBestLyricsCandidate(junkList, "My Song", "Artist", 180, chosen));
+            std::vector<LyricsFetchCandidate> truncList = {
+                candidateOf(truncated, "My Song", "Artist", "", 180.0f)
+            };
+            CHECK(!LyricsFetcher::selectBestLyricsCandidate(truncList, "My Song", "Artist", 180, chosen));
+            std::vector<LyricsFetchCandidate> trusted = {
+                candidateOf(fullSynced, "", "", "", 0.0f, true)
+            };
+            CHECK(LyricsFetcher::selectBestLyricsCandidate(trusted, "Any", "Any", 120, chosen));
+            CHECK(chosen.status == LyricsStatus::FoundSynced);
+        }
+    }
+
     // Refresh requests reject duplicates, preserve old text on no-change, and report real improvements.
     {
         using namespace std::chrono_literals;
@@ -467,6 +674,204 @@ int main(int argc, char** argv) {
         CHECK(waitFor([&] { return fetcher.getLyrics(path)->status == LyricsStatus::FoundSynced; }));
         const auto afterClear = fetcher.getRefreshStatus(path);
         CHECK(afterClear.requestId == 0 && afterClear.outcome == LyricsRefreshOutcome::None);
+    }
+
+    // Audit 3: ручное обновление собирает все источники и выбирает лучший кандидат без сети.
+    {
+        namespace fs = std::filesystem;
+        using namespace std::chrono_literals;
+        const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path folder = fs::temp_directory_path() /
+            (L"jf_lyrics_refresh_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(id));
+        fs::create_directories(folder);
+        const auto readFile = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        };
+        const auto waitFor = [](const std::function<bool()>& pred, int timeoutMs = 4000) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (pred()) return true;
+                std::this_thread::sleep_for(5ms);
+            }
+            return pred();
+        };
+
+        LyricsFetcher fetcher;
+        std::string providerText;
+
+        // Local full synced + provider full plain -> local synced wins, files untouched.
+        {
+            const fs::path audio = folder / "local_synced.mp3";
+            const fs::path lrc = folder / "local_synced.lrc";
+            const std::string audioBytes = "fake-audio-bytes-1";
+            const std::string lrcText =
+                "[00:01.00]line one here\n[00:04.00]line two here\n[00:08.00]line three here\n";
+            { std::ofstream(audio, std::ios::binary) << audioBytes; }
+            { std::ofstream(lrc, std::ios::binary) << lrcText; }
+            providerText = "line one here\nline two here\nline three here\n";
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return providerText; });
+            const uint64_t token = fetcher.forceRefresh(audio.wstring(), "Local Test", "Mock Artist", 120, false);
+            CHECK(token != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            const auto result = fetcher.getLyrics(audio.wstring());
+            CHECK(result->status == LyricsStatus::FoundSynced);
+            CHECK(result->sourceBadge == "LOCAL LRC");
+            CHECK(readFile(audio) == audioBytes);
+            CHECK(readFile(lrc) == lrcText);
+            LyricsResult disk;
+            CHECK(LyricsFetcher::loadFromDiskCache(audio.wstring(), disk));
+            CHECK(disk.status == LyricsStatus::FoundSynced && disk.sourceBadge == "LOCAL LRC");
+        }
+
+        // Local incomplete synced + provider complete plain -> complete plain wins.
+        {
+            const fs::path audio = folder / "local_partial.mp3";
+            const fs::path lrc = folder / "local_partial.lrc";
+            const std::string audioBytes = "fake-audio-bytes-2";
+            const std::string lrcText = "[00:01.00]line one here\n";
+            { std::ofstream(audio, std::ios::binary) << audioBytes; }
+            { std::ofstream(lrc, std::ios::binary) << lrcText; }
+            providerText = "line one here\nline two here\nline three here\nline four here\n";
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return providerText; });
+            const uint64_t token = fetcher.forceRefresh(audio.wstring(), "Partial Test", "Mock Artist", 120, false);
+            CHECK(token != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            const auto result = fetcher.getLyrics(audio.wstring());
+            CHECK(result->status == LyricsStatus::FoundPlain);
+            CHECK(result->sourceBadge == "YANDEX MUSIC");
+            CHECK(result->plainText.find("line four here") != std::string::npos);
+            CHECK(readFile(audio) == audioBytes);
+            CHECK(readFile(lrc) == lrcText);
+        }
+
+        // Embedded plain Audio Tag vs truncated provider -> embedded full text wins.
+        {
+            const fs::path audio = folder / "embedded_plain.m4a";
+            const std::string embeddedBytes = taggedMp4("x", "Album",
+                "embedded line one\nembedded line two\nembedded line three\n");
+            { std::ofstream(audio, std::ios::binary) << embeddedBytes; }
+            providerText = "different line one\ndifferent line two\n...\n";
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return providerText; });
+            const uint64_t token = fetcher.forceRefresh(audio.wstring(), "Embedded Test", "Mock Artist", 120, true);
+            CHECK(token != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            const auto result = fetcher.getLyrics(audio.wstring());
+            CHECK(result->status == LyricsStatus::FoundPlain);
+            CHECK(result->sourceBadge == "AUDIO TAG");
+            CHECK(result->plainText.find("embedded line three") != std::string::npos);
+            CHECK(readFile(audio) == embeddedBytes);
+        }
+
+        // Embedded synced Audio Tag vs provider plain -> synced embedded wins.
+        {
+            const fs::path audio = folder / "embedded_synced.m4a";
+            const std::string embeddedBytes = taggedMp4("x", "Album",
+                "[00:01.00]same line one\n[00:04.00]same line two\n");
+            { std::ofstream(audio, std::ios::binary) << embeddedBytes; }
+            providerText = "same line one\nsame line two\n";
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return providerText; });
+            const uint64_t token = fetcher.forceRefresh(audio.wstring(), "Embedded Synced", "Mock Artist", 120, true);
+            CHECK(token != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            const auto result = fetcher.getLyrics(audio.wstring());
+            CHECK(result->status == LyricsStatus::FoundSynced);
+            CHECK(result->sourceBadge == "AUDIO TAG");
+            CHECK(readFile(audio) == embeddedBytes);
+        }
+
+        // Manual baseline is never overwritten and stays NoChange.
+        {
+            const fs::path audio = folder / "manual.mp3";
+            const std::string audioBytes = "fake-audio-bytes-3";
+            { std::ofstream(audio, std::ios::binary) << audioBytes; }
+            LyricsResult manual = LyricsFetcher::parseRawLyrics("my manual line one\nmy manual line two\n", "MANUAL");
+            fetcher.setManualLyrics(audio.wstring(), manual);
+            const auto baseline = fetcher.getLyrics(audio.wstring());
+            providerText = "[00:01.00]better synced line one\n[00:04.00]better synced line two\n";
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return providerText; });
+            const uint64_t token = fetcher.forceRefresh(audio.wstring(), "Manual Test", "Mock Artist", 120, false);
+            CHECK(token != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token && st.outcome != LyricsRefreshOutcome::Pending;
+            }));
+            const auto st = fetcher.getRefreshStatus(audio.wstring());
+            CHECK(st.requestId == token && st.outcome == LyricsRefreshOutcome::NoChange);
+            CHECK(fetcher.getLyrics(audio.wstring()).get() == baseline.get());
+            CHECK(fetcher.getLyrics(audio.wstring())->manual);
+            CHECK(fetcher.getLyrics(audio.wstring())->plainText == baseline->plainText);
+            CHECK(readFile(audio) == audioBytes);
+        }
+
+        // Offline/no-result error distinction: no candidate + network failure -> Error.
+        {
+            const fs::path audio = folder / "offline_error.mp3";
+            fetcher.setDownloadedLyricsProvider(nullptr);
+            const uint64_t token = fetcher.forceRefresh(audio.wstring(), "Offline Test", "Mock Artist", 120, false);
+            CHECK(token != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token && st.outcome != LyricsRefreshOutcome::Pending;
+            }));
+            const auto st = fetcher.getRefreshStatus(audio.wstring());
+            CHECK(st.requestId == token && st.outcome == LyricsRefreshOutcome::Error);
+        }
+
+        // Stale request cancellation: old track result cannot apply after switching to another track.
+        {
+            const fs::path audioA = folder / "stale_a.mp3";
+            const fs::path audioB = folder / "stale_b.mp3";
+            std::mutex gateMutex;
+            std::condition_variable gateCv;
+            bool gateOpen = false;
+            std::atomic<bool> entered{false};
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring& p) {
+                if (p == audioA.wstring()) {
+                    entered.store(true);
+                    std::unique_lock<std::mutex> lock(gateMutex);
+                    gateCv.wait(lock, [&] { return gateOpen; });
+                    return std::string("stale track a lyrics\n");
+                }
+                if (p == audioB.wstring()) return std::string("fresh track b lyrics\n");
+                return std::string{};
+            });
+            const uint64_t tokenA = fetcher.forceRefresh(audioA.wstring(), "Track A", "Mock Artist", 120, false);
+            CHECK(tokenA != 0);
+            CHECK(waitFor([&] { return entered.load(); }));
+            const uint64_t tokenB = fetcher.forceRefresh(audioB.wstring(), "Track B", "Mock Artist", 120, false);
+            CHECK(tokenB != 0 && tokenB != tokenA);
+            {
+                std::lock_guard<std::mutex> lock(gateMutex);
+                gateOpen = true;
+            }
+            gateCv.notify_all();
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audioB.wstring());
+                return st.requestId == tokenB && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            CHECK(fetcher.getLyrics(audioB.wstring())->plainText == "fresh track b lyrics");
+            CHECK(fetcher.getLyrics(audioA.wstring())->status == LyricsStatus::None);
+            const auto stA = fetcher.getRefreshStatus(audioA.wstring());
+            CHECK(stA.requestId == 0 && stA.outcome == LyricsRefreshOutcome::None);
+        }
+
+        std::error_code cleanup;
+        fs::remove_all(folder, cleanup);
     }
 
     // Imported editions with the same artist and title keep their own cover.
@@ -1246,6 +1651,60 @@ int main(int argc, char** argv) {
         // Cleanup isolated temp only.
         std::error_code cleanupEc;
         fs2::remove_all(base, cleanupEc);
+    }
+
+    // 22. Мультиполочная логика: фильтрация, линейная навигация, downloaded-only пул VK.
+    {
+        using namespace ShelfLogic;
+        const std::vector<std::string> keys = {
+            "track one artist a", "second song artist b", "vk favorite artist a",
+            "final track artist c"
+        };
+        const auto all = filterIndices(keys, "");
+        CHECK(all.size() == 4);
+        const auto filtered = filterIndices(keys, "ARTIST A");
+        CHECK((filtered == std::vector<int>{0, 2}));
+        const auto noMatch = filterIndices(keys, "missing");
+        CHECK(noMatch.empty());
+
+        CHECK(linearNext(0, 4, false, 1) == 1);
+        CHECK(linearNext(3, 4, false, 1) == -1);
+        CHECK(linearNext(3, 4, true, 1) == 0);
+        CHECK(linearNext(0, 4, false, -1) == -1);
+        CHECK(linearNext(0, 4, true, -1) == 3);
+        CHECK(linearNext(-1, 4, false, 1) == 0);
+        CHECK(linearNext(9, 4, false, -1) == 3);
+        CHECK(linearNext(0, 0, true, 1) == -1);
+
+        // Downloaded VK tracks in shelf order: local indices 4, 9, 15.
+        const std::vector<int> downloadedPool = {4, 9, 15};
+        CHECK(nextInOrderedPool(4, downloadedPool, true, 1) == 9);
+        CHECK(nextInOrderedPool(9, downloadedPool, true, 1) == 15);
+        CHECK(nextInOrderedPool(15, downloadedPool, false, 1) == -1);
+        CHECK(nextInOrderedPool(15, downloadedPool, true, 1) == 4);
+        CHECK(nextInOrderedPool(4, downloadedPool, true, -1) == 15);
+        CHECK(nextInOrderedPool(15, downloadedPool, false, -1) == 9);
+        CHECK(nextInOrderedPool(99, downloadedPool, true, 1) == 4);
+        CHECK(nextInOrderedPool(99, downloadedPool, true, -1) == 15);
+        CHECK(nextInOrderedPool(4, {}, true, 1) == -1);
+
+        // Auto-next OFF: from local 4 the next downloaded skips unsaved VK tracks (already
+        // absent from pool); repeat off stops at end, repeat all wraps.
+        const std::vector<int> many = {1, 2, 3, 4, 5};
+        CHECK(nextInOrderedPool(5, many, false, 1) == -1);
+        CHECK(nextInOrderedPool(5, many, true, 1) == 1);
+        CHECK(nextInOrderedPool(3, many, false, 1) == 4);
+
+        std::mt19937 rng(12345);
+        const std::vector<int> candidates = {10, 11, 12, 13};
+        for (int i = 0; i < 100; ++i) {
+            const int pick = pickShuffleIndex(candidates, 12, rng);
+            CHECK(pick != 12);
+            CHECK(std::find(candidates.begin(), candidates.end(), pick) != candidates.end());
+        }
+        const int onlyPick = pickShuffleIndex({7}, 7, rng);
+        CHECK(onlyPick == 7);
+        CHECK(pickShuffleIndex({}, 1, rng) == -1);
     }
 
     if (g_failures == 0) {

@@ -18,6 +18,7 @@
 
 class CoverTextureCache {
 public:
+    static constexpr size_t kPlaceholderCount = 8;
     using Prepare = std::function<PreparedCover(const std::wstring&)>;
     explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024, size_t workerCount = 0);
     void init();
@@ -65,8 +66,8 @@ private:
 
     std::unordered_map<std::wstring, Texture, PathHash, std::equal_to<>> m_textures;
     std::unordered_map<std::wstring, uint8_t> m_failedAttempts;
-    std::array<GLuint, 5> m_placeholders{};
-    std::array<std::future<PreparedCover>, 5> m_placeholderJobs;
+    std::array<GLuint, kPlaceholderCount> m_placeholders{};
+    std::array<std::future<PreparedCover>, kPlaceholderCount> m_placeholderJobs;
     bool m_placeholderStarted = false;
     size_t m_textureBytes = 0;
     uint64_t m_frame = 0;

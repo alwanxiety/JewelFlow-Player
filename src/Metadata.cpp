@@ -1159,13 +1159,17 @@ static PreparedCover prepareFallbackCoverPixels(const glm::vec3& accent) {
 
 glm::vec3 MetadataParser::fallbackAccent(int index) {
     static const glm::vec3 colors[] = {
-        {0.36f, 0.37f, 0.39f},
-        {0.44f, 0.45f, 0.47f},
-        {0.52f, 0.53f, 0.55f},
-        {0.60f, 0.61f, 0.63f},
-        {0.68f, 0.69f, 0.71f}
+        {0.30f, 0.56f, 0.86f},
+        {0.24f, 0.68f, 0.72f},
+        {0.40f, 0.70f, 0.44f},
+        {0.86f, 0.66f, 0.30f},
+        {0.88f, 0.50f, 0.28f},
+        {0.84f, 0.38f, 0.40f},
+        {0.80f, 0.40f, 0.66f},
+        {0.54f, 0.42f, 0.86f}
     };
-    return colors[index % 5];
+    constexpr int count = static_cast<int>(sizeof(colors) / sizeof(colors[0]));
+    return colors[((index % count) + count) % count];
 }
 
 TrackData MetadataParser::parse(const std::wstring& path, int index, bool resolveCover) {

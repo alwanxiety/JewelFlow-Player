@@ -72,6 +72,7 @@
 
 #include "LibraryController.hpp"
 #include "StoragePaths.hpp"
+#include "ShelfSystem.hpp"
 
 namespace fs = std::filesystem;
 
@@ -114,10 +115,8 @@ void notifyPlaybackLibraryChanged();
 void notifyPlaybackNavigationChanged();
 
 fs::path getExeDir() {
-    wchar_t exePath[MAX_PATH] = {0};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        return fs::path(exePath).parent_path();
-    }
+    const std::wstring exeDir = StoragePaths::getExecutableDir();
+    if (!exeDir.empty()) return fs::path(exeDir);
     return fs::current_path();
 }
 
@@ -386,22 +385,36 @@ bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rou
     return g_coverTextures.hasPendingWork() || badgesPending;
 }
 
+// Локальная обложка и акцент для активного трека в доке, даже когда открыта VK-полка.
+bool ensureDockActiveTexture(int activeIdx) {
+    if (activeIdx < 0 || activeIdx >= static_cast<int>(g_playlist.size())) return false;
+    auto& track = g_playlist[activeIdx];
+    if (!track.coverImagePath.empty()) {
+        const std::wstring_view paths[1] = { std::wstring_view(track.coverImagePath) };
+        g_coverTextures.update(paths);
+        updateTrackAccent(activeIdx);
+    }
+    return g_coverTextures.hasPendingWork();
+}
+
 // Пришла новая обложка из сети: обновляем только метаданные и путь к файлу.
 // Сама текстура будет загружена лениво, когда трек попадёт в видимую область.
-void applyFetchedCover(const CoverResult& item, double now, double& lastActiveTime) {
-    if (item.fileUpdated) g_coverTextures.invalidate(item.cachePath);
+bool applyFetchedCover(const CoverResult& item, double now, double& lastActiveTime) {
     const auto known = g_trackPaths.find(item.widePath);
     if (known == g_trackPaths.end() || known->second < 0 ||
-        known->second >= static_cast<int>(g_playlist.size())) return;
+        known->second >= static_cast<int>(g_playlist.size())) return false;
+    if (item.fileUpdated) g_coverTextures.invalidate(item.cachePath);
     const int idx = known->second;
     auto& tr = g_playlist[idx];
-    if (tr.widePath != item.widePath || (tr.hasRealCover && !item.forceRefresh)) return;
+    if (tr.widePath != item.widePath || (tr.hasRealCover && !item.forceRefresh)) return true;
     tr.hasRealCover = true;
     tr.coverImagePath = item.cachePath;
+    ShelfSystem::syncVkCoverFromLocalTrack(idx, item.cachePath);
     if (g_activePlayingTrack == idx) {
         SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
     }
     lastActiveTime = now;
+    return true;
 }
 
 // ------------------ РЕДАКТОР ТРЕКА: ХЕЛПЕРЫ ------------------
@@ -464,10 +477,15 @@ static bool applyDownloadedMetadata(TrackData& track, const YmCompletedDownload&
         track.searchKeyLower = MetadataParser::toLowerWide(
             MetadataParser::utf8ToWide(track.title + " " + track.artist + " " + track.album));
     }
-    if (!download.coverPath.empty() && !track.hasRealCover) {
-        track.hasRealCover = true;
-        track.coverImagePath = download.coverPath;
-        g_coverTextures.invalidate(download.coverPath);
+    if (!download.coverPath.empty()) {
+        std::error_code coverEc;
+        const bool existingMissing = !track.coverImagePath.empty() && !fs::exists(track.coverImagePath, coverEc);
+        if (!track.hasRealCover || track.coverImagePath.empty() || existingMissing) {
+            track.hasRealCover = true;
+            track.coverImagePath = download.coverPath;
+            g_coverTextures.invalidate(download.coverPath);
+            changed = true;
+        }
     }
     return changed;
 }
@@ -504,7 +522,10 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
                 g_missingSavedPlaylistPaths.push_back(result.path);
             }
             g_trackPaths.erase(known);
-            if (!download.empty()) showNotice("Не удалось открыть скачанный трек: " + download.mapped().title);
+            if (!download.empty()) {
+                ShelfSystem::onDownloadOutcome(download.mapped().trackId, false, false);
+                showNotice("Не удалось открыть скачанный трек: " + download.mapped().title);
+            }
             continue;
         }
         const int index = static_cast<int>(g_playlist.size());
@@ -516,8 +537,16 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
         if (!download.empty()) {
             if (g_sortShelfByArtist) rebuildVisibleIndicesIfNeeded();
             if (!origin.empty()) g_downloadArrivals.push_back({result.path, origin.mapped(), now});
-            requestTrackPlayback(index, audio);
-            focusTrackOnShelf(index, g_visibleIndices);
+            bool autoplayVkQueue = false;
+            const bool autoplay = ShelfSystem::shouldAutoplayDownload(
+                download.mapped().trackId, !origin.empty(), autoplayVkQueue);
+            ShelfSystem::invalidateVkDownloadedPool();
+            if (autoplay) {
+                ShelfSystem::setQueueSource(autoplayVkQueue
+                    ? PlaybackQueueSource::Vk : PlaybackQueueSource::Local);
+                requestTrackPlayback(index, audio);
+                focusTrackOnShelf(index, g_visibleIndices);
+            }
             g_playlistSaveAt = now + 0.35;
         } else if (result.path == g_pendingRestorePath && g_activePlayingTrack == -1 && g_pendingPlayback.path.empty()) {
             requestTrackPlayback(index, audio, true);
@@ -624,6 +653,7 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
                 const auto waiting = g_waitingDownloads.find(path);
                 if (waiting != g_waitingDownloads.end()) {
                     g_downloadOrigins.erase(waiting->second.trackId);
+                    ShelfSystem::onDownloadOutcome(waiting->second.trackId, false, false);
                     showNotice("Не удалось добавить скачанный трек «" + waiting->second.title + "»");
                     g_waitingDownloads.erase(waiting);
                 }
@@ -634,12 +664,19 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
             const auto path = normalizedTrackPath(download.localPath);
             if (!download.error.empty() || path.empty()) {
                 g_downloadOrigins.erase(download.trackId);
-                showNotice("Не удалось скачать «" + download.title + "»: " + download.error);
+                const auto intent = ShelfSystem::findVkDownloadIntent(download.trackId);
+                const bool cancelled = intent.cancelled ||
+                    download.error.find("отмен") != std::string::npos ||
+                    download.error.find("Отмен") != std::string::npos;
+                const bool suppress = ShelfSystem::onDownloadOutcome(download.trackId, false, cancelled);
+                if (!suppress) {
+                    showNotice("Не удалось скачать «" + download.title + "»: " + download.error);
+                }
                 continue;
             }
             const auto known = g_trackPaths.find(path);
             if (known != g_trackPaths.end() && known->second >= 0) {
-                g_downloadOrigins.erase(download.trackId);
+                const bool hadOrigin = g_downloadOrigins.erase(download.trackId) > 0;
                 const int index = known->second;
                 if (applyDownloadedMetadata(g_playlist[index], download)) {
                     invalidateTrackBadge(index);
@@ -647,7 +684,15 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
                     rebuildVisibleIndicesIfNeeded();
                     notifyPlaybackLibraryChanged();
                 }
-                if (requestTrackPlayback(index, audio)) focusTrackOnShelf(index, g_visibleIndices);
+                bool autoplayVkQueue = false;
+                const bool autoplay = ShelfSystem::shouldAutoplayDownload(
+                    download.trackId, hadOrigin, autoplayVkQueue);
+                ShelfSystem::invalidateVkDownloadedPool();
+                if (autoplay) {
+                    ShelfSystem::setQueueSource(autoplayVkQueue
+                        ? PlaybackQueueSource::Vk : PlaybackQueueSource::Local);
+                    if (requestTrackPlayback(index, audio)) focusTrackOnShelf(index, g_visibleIndices);
+                }
             } else if (known != g_trackPaths.end()) {
                 g_waitingDownloads.insert_or_assign(path, std::move(download));
             } else {
@@ -676,6 +721,7 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
                     g_waitingDownloads.insert_or_assign(path, std::move(download));
                 } else {
                     g_downloadOrigins.erase(download.trackId);
+                    ShelfSystem::onDownloadOutcome(download.trackId, false, false);
                     showNotice("Не удалось добавить скачанный трек «" + download.title + "»");
                 }
             }

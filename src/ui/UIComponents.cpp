@@ -708,6 +708,24 @@ bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState,
             }
             break;
         }
+        case IconType::Expand: {
+            // Two diagonal arrows spreading outward: step-back / shelf overview.
+            const float spread = 0.9f * st.hover - 0.45f * st.press +
+                1.1f * std::sin(st.clickBounce * 3.14159265f);
+            const float reach = 5.9f + spread;
+            const float inner = 1.1f;
+            const float wing = 4.1f;
+            auto p = [&](float x, float y) { return xform(ImVec2(c.x + x, c.y + y)); };
+            // Up-right arrow.
+            dl->AddLine(p(inner, -inner), p(reach, -reach), fg, 1.7f * scale);
+            dl->AddLine(p(reach, -reach), p(reach - wing, -reach), fg, 1.7f * scale);
+            dl->AddLine(p(reach, -reach), p(reach, -reach + wing), fg, 1.7f * scale);
+            // Down-left arrow.
+            dl->AddLine(p(-inner, inner), p(-reach, reach), fg, 1.7f * scale);
+            dl->AddLine(p(-reach, reach), p(-reach + wing, reach), fg, 1.7f * scale);
+            dl->AddLine(p(-reach, reach), p(-reach, reach - wing), fg, 1.7f * scale);
+            break;
+        }
         case IconType::Minimize: {
             dl->AddLine(xform(ImVec2(c.x - 5.5f, c.y + 1.0f)), xform(ImVec2(c.x + 5.5f, c.y + 1.0f)), fg, 1.8f * scale);
             break;
@@ -1035,7 +1053,7 @@ bool DrawSearchSourceToggle(SearchSource& source, const ImVec4& accent, float it
         const ImVec2 pos(std::round(centerX - inkCenterX), textY);
         dl->AddText(font, fontSize, pos, ink, label);
     };
-    drawLabel("Локально", p.x + segmentWidth * 0.5f);
+    drawLabel("На полке", p.x + segmentWidth * 0.5f);
     drawLabel("Яндекс", p.x + segmentWidth * 1.5f);
     drawLabel("SoundCloud", p.x + segmentWidth * 2.5f);
     drawLabel("VK", p.x + segmentWidth * 3.5f);

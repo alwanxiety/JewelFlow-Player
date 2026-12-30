@@ -24,6 +24,7 @@ void notifyPlaybackLibraryChanged();
 void notifyPlaybackNavigationChanged();
 void syncPlaybackNavigationState();
 void updateCrossfadePreload(AudioEngine& audio, double now, double& lastActiveTime);
+void updateVkAutoPrefetch(AudioEngine& audio, double now);
 void processMediaActions(AudioEngine& audio, double now, double& lastActiveTime);
 void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveTime,
                              float* discFlightProgress = nullptr);

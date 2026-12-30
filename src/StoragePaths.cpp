@@ -82,11 +82,29 @@ std::wstring absoluteNormalized(const std::wstring& path) {
 
 } // namespace
 
+std::wstring getExecutablePath() {
+    constexpr size_t kMaxExecutablePath = 32768;
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0) return {};
+        if (length < buffer.size()) {
+            buffer.resize(length);
+            return buffer;
+        }
+        if (buffer.size() >= kMaxExecutablePath) return {};
+        buffer.resize((std::min)(buffer.size() * 2, kMaxExecutablePath));
+    }
+}
+
+std::wstring getExecutableDir() {
+    const std::wstring path = getExecutablePath();
+    if (path.empty()) return {};
+    return std::filesystem::path(path).parent_path().wstring();
+}
+
 std::wstring exeDir() {
-    wchar_t buf[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0) return {};
-    return std::filesystem::path(buf).parent_path().wstring();
+    return getExecutableDir();
 }
 
 Layout makeLayout(const std::wstring& rootInput) {

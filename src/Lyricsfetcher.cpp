@@ -31,6 +31,14 @@ using TextUtils::trimCopy;
 static std::atomic<bool> g_lyricsAbort{false};
 static thread_local bool t_lyricsHttpError = false;
 
+// Тестовый предохранитель: полностью отключает сетевые запросы без изменения боевого поведения.
+static bool lyricsNetworkBlockedForTests() {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(L"JEWELFLOW_LYRICS_OFFLINE", value, 8);
+    if (length == 0 || length >= 8) return false;
+    return !(length == 1 && value[0] == L'0');
+}
+
 
 static void replaceAllInPlace(std::string& str, const std::string& from, const std::string& to) {
     if (from.empty()) return;
@@ -187,6 +195,10 @@ struct LyricsHttpClient {
 static LyricsHttpClient g_lyricsHttp;
 
 static std::string httpGetUtf8(const std::wstring& host, const std::wstring& pathAndQuery, const std::wstring& userAgent = L"") {
+    if (lyricsNetworkBlockedForTests()) {
+        t_lyricsHttpError = true;
+        return "";
+    }
     bool failed = false;
     std::string result = g_lyricsHttp.get(host, pathAndQuery, userAgent, &failed);
     if (failed) t_lyricsHttpError = true;
@@ -1034,6 +1046,10 @@ static bool isGeniusReferentsPath(const std::string& path) {
 }
 
 static std::string fetchGeniusWithSystemCurl(std::string path, const std::wstring& browserUA) {
+    if (lyricsNetworkBlockedForTests()) {
+        t_lyricsHttpError = true;
+        return {};
+    }
     // Limit this fallback to Genius search, song pages and referents. No shell is involved.
     const bool isSearch = path.starts_with("/api/search/song?q=") && path.ends_with("&page=1");
     const bool isReferents = isGeniusReferentsPath(path);
@@ -1597,66 +1613,423 @@ void LyricsFetcher::clearRefreshState(const std::wstring& widePath) {
     if (widePath.empty() || m_refresh.path == widePath) m_refresh = {};
 }
 
-static std::string normalizeRefreshText(const LyricsResult& r) {
-    std::string raw;
-    if (!r.lines.empty()) {
-        for (const auto& line : r.lines) {
-            raw += line.text;
-            raw += '\n';
-        }
-    } else if (!r.untimedLines.empty()) {
-        for (const auto& line : r.untimedLines) {
-            raw += line;
-            raw += '\n';
-        }
-    } else {
-        raw = r.plainText;
-    }
+namespace {
 
+struct LyricsMetrics {
+    bool valid = false;
+    bool synced = false;
+    bool syncedValid = false;
+    bool junk = false;
+    bool truncated = false;
+    int meaningfulLines = 0;
+    int uniqueLines = 0;
+    int meaningfulChars = 0;
+    int uniqueChars = 0;
+    int sectionCount = 0;
+    int annotationCount = 0;
+    int verifiedAnnotationCount = 0;
+    float annotationScore = 0.0f;
+    float structureScore = 0.0f;
+    float contentScore = 0.0f;
+};
+
+static bool decodeUtf8Codepoint(const std::string& s, size_t& index, uint32_t& codepoint) {
+    if (index >= s.size()) return false;
+    const unsigned char c = static_cast<unsigned char>(s[index]);
+    if (c < 0x80) {
+        codepoint = c;
+        ++index;
+        return true;
+    }
+    int extra = 0;
+    uint32_t value = 0;
+    if ((c & 0xE0) == 0xC0) {
+        extra = 1;
+        value = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+        extra = 2;
+        value = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+        extra = 3;
+        value = c & 0x07;
+    } else {
+        codepoint = 0xFFFD;
+        ++index;
+        return true;
+    }
+    if (index + static_cast<size_t>(extra) >= s.size()) {
+        codepoint = 0xFFFD;
+        ++index;
+        return true;
+    }
+    for (int k = 1; k <= extra; ++k) {
+        const unsigned char cc = static_cast<unsigned char>(s[index + static_cast<size_t>(k)]);
+        if ((cc & 0xC0) != 0x80) {
+            codepoint = 0xFFFD;
+            ++index;
+            return true;
+        }
+        value = (value << 6) | (cc & 0x3F);
+    }
+    index += static_cast<size_t>(extra) + 1;
+    codepoint = value;
+    return true;
+}
+
+static bool isLyricsWordCodepoint(uint32_t cp) {
+    if (cp < 128) return std::isalnum(static_cast<unsigned char>(cp)) != 0;
+    if (cp >= 0x00C0 && cp <= 0x024F) return true;
+    if (cp >= 0x0370 && cp <= 0x052F) return true;
+    if (cp >= 0x0590 && cp <= 0x06FF) return true;
+    if (cp >= 0x0900 && cp <= 0x0DFF) return true;
+    if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
+    if (cp >= 0x3040 && cp <= 0x30FF) return true;
+    if (cp >= 0x3400 && cp <= 0x9FFF) return true;
+    if (cp >= 0xAC00 && cp <= 0xD7AF) return true;
+    return false;
+}
+
+static std::string normalizeMetricsLine(const std::string& raw) {
     std::string out;
-    std::string lineOut;
-    auto flushLine = [&]() {
-        if (!lineOut.empty()) {
-            if (!out.empty()) out += '\n';
-            out += lineOut;
-            lineOut.clear();
-        }
-    };
+    out.reserve(raw.size());
     bool pendingSpace = false;
-    for (unsigned char ch : raw) {
-        if (ch == '\r' || ch == '\n') {
-            flushLine();
-            pendingSpace = false;
-            continue;
-        }
-        if (std::isspace(ch)) {
-            if (!lineOut.empty()) pendingSpace = true;
+    for (size_t i = 0; i < raw.size();) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+            if (!out.empty()) pendingSpace = true;
+            ++i;
             continue;
         }
         if (pendingSpace) {
-            lineOut += ' ';
+            out.push_back(' ');
             pendingSpace = false;
         }
-        lineOut += static_cast<char>(ch);
+        out.push_back(raw[i]);
+        ++i;
     }
-    flushLine();
     return out;
 }
 
-static void refreshTextMetrics(const std::string& text, int& outLines, int& outChars) {
-    outLines = 0;
-    outChars = 0;
-    bool hasChar = false;
-    for (char ch : text) {
-        if (ch == '\n') {
-            if (hasChar) ++outLines;
-            hasChar = false;
-        } else if (!std::isspace(static_cast<unsigned char>(ch))) {
-            ++outChars;
-            hasChar = true;
+static bool isSectionHeaderText(const std::string& line) {
+    if (line.size() < 3 || line.front() != '[' || line.back() != ']') return false;
+    size_t i = 0;
+    while (i < line.size()) {
+        uint32_t cp = 0;
+        if (!decodeUtf8Codepoint(line, i, cp)) break;
+        if (isLyricsWordCodepoint(cp)) return true;
+    }
+    return false;
+}
+
+static bool isRecognizedSectionKey(const std::string& lowerKey) {
+    static const char* const kSectionNames[] = {
+        "verse", "chorus", "bridge", "intro", "outro", "hook", "refrain",
+        "pre-chorus", "prechorus", "post-chorus", "interlude",
+        "куплет", "припев", "бридж", "интро", "аутро", "хук",
+        "рефрен", "интерлюдия", "переход"
+    };
+    for (const char* name : kSectionNames) {
+        if (lowerKey.find(name) != std::string::npos) return true;
+    }
+    return false;
+}
+
+static bool endsWithText(const std::string& text, const char* suffix) {
+    const std::string_view tail(suffix);
+    return text.size() >= tail.size() && text.compare(text.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+static bool isEllipsisPlaceholderLine(const std::string& line) {
+    std::string t = line;
+    if (t.size() >= 2 && ((t.front() == '[' && t.back() == ']') ||
+                          (t.front() == '(' && t.back() == ')'))) {
+        t = trimCopy(t.substr(1, t.size() - 2));
+    }
+    if (t.empty()) return false;
+    size_t i = 0;
+    bool any = false;
+    while (i < t.size()) {
+        if (t[i] == '.') {
+            ++i;
+            any = true;
+            continue;
+        }
+        if (static_cast<unsigned char>(t[i]) == 0xE2 && i + 2 < t.size() &&
+            static_cast<unsigned char>(t[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(t[i + 2]) == 0xA6) {
+            i += 3;
+            any = true;
+            continue;
+        }
+        return false;
+    }
+    return any;
+}
+
+static std::vector<std::string> extractResultTextLines(const LyricsResult& r) {
+    std::vector<std::string> raw;
+    if (!r.lines.empty()) {
+        raw.reserve(r.lines.size());
+        for (const auto& line : r.lines) raw.push_back(line.text);
+    } else if (!r.untimedLines.empty()) {
+        raw = r.untimedLines;
+    } else {
+        std::istringstream ss(r.plainText);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            raw.push_back(line);
         }
     }
-    if (hasChar) ++outLines;
+    return raw;
+}
+
+static LyricsMetrics analyzeLyricsMetrics(const LyricsResult& result, int durationSec) {
+    LyricsMetrics m;
+    m.synced = result.status == LyricsStatus::FoundSynced;
+    if (result.status != LyricsStatus::FoundSynced && result.status != LyricsStatus::FoundPlain) {
+        return m;
+    }
+
+    for (const auto& ann : result.annotations) {
+        if (!trimCopy(ann.text).empty()) {
+            ++m.annotationCount;
+            if (ann.verified) ++m.verifiedAnnotationCount;
+        }
+    }
+    m.annotationScore = static_cast<float>(m.annotationCount * 2 + m.verifiedAnnotationCount);
+
+    const auto rawLines = extractResultTextLines(result);
+    std::vector<std::string> uniqueLineKeys;
+    std::vector<std::string> uniqueSectionKeys;
+    std::string phraseText;
+    std::string rawJoined;
+    std::string lastNonEmpty;
+    std::string lastMeaningful;
+    int totalNonSpace = 0;
+    int totalWordChars = 0;
+
+    for (const auto& rawLine : rawLines) {
+        const std::string line = normalizeMetricsLine(rawLine);
+        if (line.empty()) continue;
+        lastNonEmpty = line;
+        if (!rawJoined.empty()) rawJoined.push_back('\n');
+        rawJoined += line;
+        if (isSectionHeaderText(line)) {
+            const std::string key = LyricsMatch::detail::lowerAscii(line);
+            if (key.find("truncated") != std::string::npos ||
+                key.find("обрезано") != std::string::npos) {
+                m.truncated = true;
+            }
+            if (isRecognizedSectionKey(key) &&
+                std::find(uniqueSectionKeys.begin(), uniqueSectionKeys.end(), key) == uniqueSectionKeys.end()) {
+                uniqueSectionKeys.push_back(key);
+            }
+            continue;
+        }
+
+        int nonSpace = 0;
+        int wordChars = 0;
+        bool allSameWord = true;
+        uint32_t firstWord = 0;
+        size_t i = 0;
+        while (i < line.size()) {
+            uint32_t cp = 0;
+            if (!decodeUtf8Codepoint(line, i, cp)) break;
+            if (cp == ' ') continue;
+            ++nonSpace;
+            if (isLyricsWordCodepoint(cp)) {
+                if (wordChars == 0) firstWord = cp;
+                else if (cp != firstWord) allSameWord = false;
+                ++wordChars;
+            }
+        }
+        if (wordChars == 0) continue;
+        if (wordChars >= 3 && allSameWord) continue; // padding like "xxxxx"
+
+        const std::string lowered = LyricsMatch::detail::lowerAscii(line);
+        if (!phraseText.empty()) phraseText.push_back(' ');
+        phraseText += lowered;
+        lastMeaningful = line;
+        ++m.meaningfulLines;
+        m.meaningfulChars += nonSpace;
+        totalNonSpace += nonSpace;
+        totalWordChars += wordChars;
+        if (std::find(uniqueLineKeys.begin(), uniqueLineKeys.end(), lowered) == uniqueLineKeys.end()) {
+            uniqueLineKeys.push_back(lowered);
+            m.uniqueChars += wordChars;
+        }
+    }
+
+    m.uniqueLines = static_cast<int>(uniqueLineKeys.size());
+    m.sectionCount = static_cast<int>(uniqueSectionKeys.size());
+    m.structureScore = static_cast<float>(std::min(m.sectionCount, 8)) * 1.5f;
+
+    if (isEllipsisPlaceholderLine(lastNonEmpty) ||
+        endsWithText(lastMeaningful, "...") ||
+        endsWithText(lastMeaningful, "\xE2\x80\xA6")) {
+        m.truncated = true;
+    }
+
+    const std::string loweredRaw = LyricsMatch::detail::lowerAscii(trimCopy(rawJoined));
+    if (loweredRaw.rfind("<html", 0) == 0 || loweredRaw.rfind("<!doctype", 0) == 0 ||
+        loweredRaw.rfind("<script", 0) == 0 || loweredRaw.find("<script") != std::string::npos ||
+        loweredRaw.find("\"lyrics\"") != std::string::npos) {
+        m.junk = true;
+    }
+    static const char* const kJunkPhrases[] = {
+        "lyrics not available", "lyrics unavailable", "no lyrics found",
+        "no lyrics available", "lyrics not found", "text not found",
+        "track not found", "song not found", "page not found", "404 not found",
+        "truncated", "instrumental", "instrumental only", "текст песни не найден",
+        "текст не найден", "текст песни отсутствует", "нет текста",
+        "инструментал", "минусовка", "add lyrics", "submit lyrics",
+        "this song is not available", "content unavailable"
+    };
+    for (const char* phrase : kJunkPhrases) {
+        if (phraseText.find(phrase) != std::string::npos) {
+            m.junk = true;
+            break;
+        }
+    }
+    if (m.meaningfulLines == 0 || m.uniqueChars < 2 || totalNonSpace == 0 ||
+        totalWordChars * 4 < totalNonSpace) {
+        m.junk = true;
+    }
+
+    const bool basicValid = !m.junk && m.meaningfulLines > 0 && m.uniqueChars >= 2;
+    if (m.synced) {
+        if (!result.lines.empty()) {
+            bool timesOk = true;
+            float previousTime = -1.0e9f;
+            float minTime = 1.0e9f;
+            float maxTime = -1.0e9f;
+            int timedLines = 0;
+            for (const auto& line : result.lines) {
+                const float t = line.timeSec;
+                if (!std::isfinite(t) || t < -0.001f || t > 43200.0f) {
+                    timesOk = false;
+                    break;
+                }
+                if (timedLines > 0 && t + 0.001f < previousTime) {
+                    timesOk = false;
+                    break;
+                }
+                previousTime = t;
+                minTime = std::min(minTime, t);
+                maxTime = std::max(maxTime, t);
+                ++timedLines;
+            }
+            if (timedLines == 0) timesOk = false;
+            if (timesOk && timedLines >= 2 && maxTime - minTime <= 0.0001f) timesOk = false;
+            if (timesOk && durationSec > 0) {
+                const float limit = static_cast<float>(durationSec) +
+                                    std::max(15.0f, static_cast<float>(durationSec) * 0.25f);
+                if (maxTime > limit || minTime > limit) timesOk = false;
+            }
+            m.syncedValid = timesOk && basicValid;
+        } else {
+            // Результаты без явных строк (например, синтетические/тестовые) проверяем по тексту.
+            m.syncedValid = basicValid;
+        }
+    }
+    m.valid = basicValid && !m.truncated && (!m.synced || m.syncedValid);
+    m.contentScore = static_cast<float>(m.uniqueChars) * 2.0f;
+    return m;
+}
+
+static float candidateSelectionScore(const LyricsFetchCandidate& candidate,
+                                     const LyricsMatch::TrackMeta& trackMeta,
+                                     LyricsMetrics* outMetrics = nullptr) {
+    constexpr float kInvalidScore = -1.0e30f;
+    const LyricsMetrics metrics = analyzeLyricsMetrics(candidate.result, trackMeta.durationSec);
+    if (outMetrics) *outMetrics = metrics;
+    if (!metrics.valid) return kInvalidScore;
+
+    float score = metrics.contentScore +
+                  std::min(metrics.structureScore, 12.0f) +
+                  std::min(metrics.annotationScore, 10.0f);
+    if (candidate.metadataTrusted) return score;
+
+    const bool hasMetadata = !trimCopy(candidate.title).empty() || !trimCopy(candidate.artist).empty();
+    if (!hasMetadata) return kInvalidScore;
+
+    LyricsMatch::Candidate metaCandidate;
+    metaCandidate.trackName = candidate.title;
+    metaCandidate.artistName = candidate.artist;
+    metaCandidate.albumName = candidate.album;
+    metaCandidate.durationSec = candidate.durationSec;
+    metaCandidate.hasSynced = metrics.syncedValid;
+    metaCandidate.hasPlain = !metrics.synced;
+    const LyricsMatch::Score match = LyricsMatch::scoreCandidate(trackMeta, metaCandidate);
+    if (!match.plausible) return kInvalidScore;
+    if (match.titleScore < 24.0f) return kInvalidScore;
+    if (!trackMeta.artist.empty() && match.artistScore < 20.0f) return kInvalidScore;
+    if (trackMeta.durationSec > 0 && candidate.durationSec > 0.0f &&
+        std::fabs(candidate.durationSec - static_cast<float>(trackMeta.durationSec)) > 25.0f) {
+        return kInvalidScore;
+    }
+
+    const float maxMatch = 50.0f + (trackMeta.artist.empty() ? 10.0f : 25.0f);
+    const float actualMatch = match.titleScore + match.artistScore;
+    score -= std::max(0.0f, maxMatch - actualMatch) * 2.0f;
+    if (trackMeta.durationSec > 0 && candidate.durationSec > 0.0f) {
+        score -= std::max(0.0f, 25.0f - match.durationScore) * 1.5f;
+    }
+    score -= std::max(0.0f, 15.0f - match.versionScore) * 3.0f;
+    return score;
+}
+
+} // namespace
+
+bool LyricsFetcher::selectBestLyricsCandidate(const std::vector<LyricsFetchCandidate>& candidates,
+                                              const std::string& title,
+                                              const std::string& artist,
+                                              int durationSec,
+                                              LyricsResult& outBest) {
+    outBest = LyricsResult{};
+    const LyricsMatch::TrackMeta trackMeta{title, artist, durationSec};
+    struct ScoredCandidate {
+        const LyricsFetchCandidate* candidate = nullptr;
+        float baseScore = 0.0f;
+        LyricsMetrics metrics;
+    };
+    std::vector<ScoredCandidate> scored;
+    scored.reserve(candidates.size());
+    int bestPlainChars = -1;
+    for (const auto& candidate : candidates) {
+        if (candidate.result.status != LyricsStatus::FoundSynced &&
+            candidate.result.status != LyricsStatus::FoundPlain) {
+            continue;
+        }
+        if (candidate.result.manual) continue;
+        ScoredCandidate item;
+        item.candidate = &candidate;
+        item.baseScore = candidateSelectionScore(candidate, trackMeta, &item.metrics);
+        if (item.baseScore < -1.0e29f) continue;
+        if (!item.metrics.synced) {
+            bestPlainChars = std::max(bestPlainChars, item.metrics.uniqueChars);
+        }
+        scored.push_back(item);
+    }
+
+    bool found = false;
+    float bestScore = -1.0e29f;
+    for (const auto& item : scored) {
+        float score = item.baseScore;
+        // Караоке-бонус только для валидного synced, который не уступает по полноте
+        // лучшему обычному тексту; частичный synced не должен обходить полный plain.
+        if (item.metrics.syncedValid && item.metrics.valid &&
+            (bestPlainChars < 0 || item.metrics.uniqueChars >= bestPlainChars)) {
+            score += 25.0f;
+        }
+        if (!found || score > bestScore) {
+            found = true;
+            bestScore = score;
+            outBest = item.candidate->result;
+        }
+    }
+    return found;
 }
 
 LyricsRefreshOutcome LyricsFetcher::classifyRefreshResult(const LyricsResult& previous,
@@ -1667,33 +2040,43 @@ LyricsRefreshOutcome LyricsFetcher::classifyRefreshResult(const LyricsResult& pr
     if (!candidateFound) {
         return serviceError ? LyricsRefreshOutcome::Error : LyricsRefreshOutcome::NoChange;
     }
+    const LyricsMetrics cand = analyzeLyricsMetrics(candidate, 0);
+    if (!cand.valid) {
+        return serviceError ? LyricsRefreshOutcome::Error : LyricsRefreshOutcome::NoChange;
+    }
     if (previous.manual) return LyricsRefreshOutcome::NoChange;
 
     const bool previousFound = previous.status == LyricsStatus::FoundSynced ||
                                previous.status == LyricsStatus::FoundPlain;
     if (!previousFound) return LyricsRefreshOutcome::Updated;
+    const LyricsMetrics prev = analyzeLyricsMetrics(previous, 0);
+    if (!prev.valid) return LyricsRefreshOutcome::Updated;
 
-    const std::string prevText = normalizeRefreshText(previous);
-    const std::string candText = normalizeRefreshText(candidate);
-    int prevLines = 0, prevChars = 0, candLines = 0, candChars = 0;
-    refreshTextMetrics(prevText, prevLines, prevChars);
-    refreshTextMetrics(candText, candLines, candChars);
-
-    if (previous.status == LyricsStatus::FoundPlain) {
-        if (candidate.status == LyricsStatus::FoundSynced) return LyricsRefreshOutcome::Updated;
-        if (prevText == candText) return LyricsRefreshOutcome::NoChange;
-        const bool better = (candLines > prevLines) || (candLines == prevLines && candChars > prevChars);
-        return better ? LyricsRefreshOutcome::Updated : LyricsRefreshOutcome::NoChange;
+    if (previous.status == LyricsStatus::FoundSynced) {
+        if (candidate.status != LyricsStatus::FoundSynced) return LyricsRefreshOutcome::NoChange;
+        if (!cand.syncedValid) return LyricsRefreshOutcome::NoChange;
+        if (cand.uniqueChars < prev.uniqueChars) return LyricsRefreshOutcome::NoChange;
+        if (cand.uniqueChars > prev.uniqueChars) return LyricsRefreshOutcome::Updated;
+        if (!prev.syncedValid) return LyricsRefreshOutcome::Updated;
+        if (cand.annotationScore > prev.annotationScore) return LyricsRefreshOutcome::Updated;
+        if (cand.structureScore > prev.structureScore) return LyricsRefreshOutcome::Updated;
+        return LyricsRefreshOutcome::NoChange;
     }
 
-    // previous.status == FoundSynced
-    if (candidate.status != LyricsStatus::FoundSynced) return LyricsRefreshOutcome::NoChange;
-    if (prevText == candText) {
-        return candidate.annotations.size() > previous.annotations.size()
-            ? LyricsRefreshOutcome::Updated : LyricsRefreshOutcome::NoChange;
+    // previous.status == FoundPlain
+    if (candidate.status == LyricsStatus::FoundPlain) {
+        if (cand.uniqueChars < prev.uniqueChars) return LyricsRefreshOutcome::NoChange;
+        if (cand.uniqueChars > prev.uniqueChars) return LyricsRefreshOutcome::Updated;
+        if (cand.annotationScore > prev.annotationScore) return LyricsRefreshOutcome::Updated;
+        if (cand.structureScore > prev.structureScore) return LyricsRefreshOutcome::Updated;
+        return LyricsRefreshOutcome::NoChange;
     }
-    const bool worse = candLines < prevLines || (candLines == prevLines && candChars < prevChars);
-    return worse ? LyricsRefreshOutcome::NoChange : LyricsRefreshOutcome::Updated;
+
+    if (!cand.syncedValid) return LyricsRefreshOutcome::NoChange;
+    if (prev.uniqueChars <= 0) return LyricsRefreshOutcome::Updated;
+    // Неполный/частичный караоке-текст не должен вытеснять полный обычный текст.
+    if (cand.uniqueChars * 10 < prev.uniqueChars * 9) return LyricsRefreshOutcome::NoChange;
+    return LyricsRefreshOutcome::Updated;
 }
 
 void LyricsFetcher::workerFunc(const Request& req) {
@@ -1721,6 +2104,351 @@ void LyricsFetcher::workerFunc(const Request& req) {
             storeCachedLyrics(widePath, std::move(snapshot));
             if (complete) return;
         }
+    }
+
+    if (req.refresh) {
+        const auto isCancelled = [&]() { return m_requestId.load() != reqId; };
+        std::vector<LyricsFetchCandidate> candidates;
+        auto addCandidate = [&](LyricsResult result, std::string candTitle, std::string candArtist,
+                                std::string candAlbum, float candDuration, bool trusted) {
+            if (isCancelled()) return;
+            if (result.status != LyricsStatus::FoundSynced && result.status != LyricsStatus::FoundPlain) return;
+            LyricsFetchCandidate entry;
+            entry.result = std::move(result);
+            entry.title = std::move(candTitle);
+            entry.artist = std::move(candArtist);
+            entry.album = std::move(candAlbum);
+            entry.durationSec = candDuration;
+            entry.metadataTrusted = trusted;
+            candidates.push_back(std::move(entry));
+        };
+
+        // 0. Локальный .lrc рядом с треком — только чтение, файл не изменяется.
+        try {
+            fs::path lrcPath = fs::path(widePath);
+            lrcPath.replace_extension(L".lrc");
+            std::error_code ec;
+            if (fs::exists(lrcPath, ec)) {
+                std::ifstream f(lrcPath, std::ios::binary);
+                if (f.is_open()) {
+                    std::ostringstream ss;
+                    ss << f.rdbuf();
+                    std::string content = ss.str();
+                    if (!content.empty()) {
+                        addCandidate(parseRawLyrics(content, "LOCAL LRC"), "", "", "", 0.0f, true);
+                    }
+                }
+            }
+        } catch (...) {}
+        if (isCancelled()) return;
+
+        // 1. Встроенный в аудиотег текст: и синхронизированный, и обычный.
+        const std::string embeddedLyrics = req.hasEmbeddedLyrics
+            ? MetadataParser::readEmbeddedLyrics(widePath) : std::string{};
+        if (!embeddedLyrics.empty()) {
+            addCandidate(parseRawLyrics(embeddedLyrics, "AUDIO TAG"), "", "", "", 0.0f, true);
+        }
+        if (isCancelled()) return;
+
+        // 2. Провайдер загруженного текста (Yandex Music / кэш загрузок).
+        std::function<std::string(const std::wstring&)> downloadedProvider;
+        {
+            std::lock_guard lock(m_mutex);
+            if (isCancelled()) return;
+            downloadedProvider = m_downloadedLyricsProvider;
+        }
+        if (downloadedProvider) {
+            const auto raw = downloadedProvider(widePath);
+            if (isCancelled()) return;
+            if (!raw.empty()) {
+                addCandidate(parseRawLyrics(raw, "YANDEX MUSIC"), "", "", "", 0.0f, true);
+            }
+        }
+        if (isCancelled()) return;
+
+        // 3. Очистка запроса — как в обычном поиске.
+        std::string cTitle = cleanQuery(title);
+        if (cTitle.empty()) cTitle = trimCopy(title);
+        std::string cArtist = cleanQuery(artist);
+        if (cArtist == "Unknown Artist" || cArtist == "Неизвестный исполнитель" ||
+            cArtist == "Server Library" || cArtist == "Cloud Stream") {
+            cArtist.clear();
+        }
+        if (cArtist.empty()) {
+            size_t dashPos = cTitle.find(" - ");
+            if (dashPos != std::string::npos) {
+                std::string p0 = cleanQuery(cTitle.substr(0, dashPos));
+                std::string p1 = cleanQuery(cTitle.substr(dashPos + 3));
+                if (!p0.empty() && !p1.empty()) {
+                    cArtist = p0;
+                    cTitle = p1;
+                }
+            }
+        }
+
+        if (!cTitle.empty()) {
+            std::string primaryArtist = extractPrimaryArtist(cArtist);
+            static const std::regex releaseSuffix(
+                R"(\s*(?:\(|\[|\s-\s)(?:[^()\[\]]*\s)?(?:remaster(?:ed)?|radio edit|album version|single version|live|acoustic|deluxe|sped up|slowed)(?:[^()\[\]]*)[)\]]?\s*$)");
+            const auto baseTitle = trimCopy(std::regex_replace(cTitle, releaseSuffix, ""));
+            const LyricsMatch::TrackMeta trackMeta{cTitle, cArtist, durationSec};
+
+            auto addLrclibObject = [&](const std::string& obj) {
+                if (isCancelled()) return;
+                const std::string trackName = extractJsonStringField(obj, "trackName");
+                const std::string artistName = extractJsonStringField(obj, "artistName");
+                const std::string albumName = extractJsonStringField(obj, "albumName");
+                const float candDuration = extractJsonNumberField(obj, "duration");
+                const std::string synced = extractJsonStringField(obj, "syncedLyrics");
+                const std::string plain = extractJsonStringField(obj, "plainLyrics");
+                if (!synced.empty()) {
+                    addCandidate(parseRawLyrics(synced, "LRCLIB"), trackName, artistName,
+                                 albumName, candDuration, false);
+                }
+                if (!plain.empty()) {
+                    addCandidate(parseRawLyrics(plain, "LRCLIB"), trackName, artistName,
+                                 albumName, candDuration, false);
+                }
+            };
+            auto addLrclibJson = [&](const std::string& json) {
+                if (json.empty() || isCancelled()) return;
+                const std::string trimmed = trimCopy(json);
+                if (trimmed.empty()) return;
+                if (trimmed.front() == '{') {
+                    addLrclibObject(trimmed);
+                    return;
+                }
+                auto objects = extractJsonObjectsFromArray(json);
+                for (const auto& obj : objects) {
+                    if (isCancelled()) return;
+                    addLrclibObject(obj);
+                }
+            };
+            auto fetchLrclibUrl = [&](const std::string& pathAndQuery) {
+                if (isCancelled()) return;
+                const std::string json = httpGetUtf8(L"lrclib.net", MetadataParser::utf8ToWide(pathAndQuery));
+                if (isCancelled()) return;
+                addLrclibJson(json);
+            };
+
+            // 3a. LRCLIB /api/get — точный поиск (полный исполнитель и основной исполнитель).
+            {
+                std::string query = "/api/get?track_name=" + urlEncodeUtf8(cTitle);
+                if (!cArtist.empty()) query += "&artist_name=" + urlEncodeUtf8(cArtist);
+                if (durationSec > 0) query += "&duration=" + std::to_string(durationSec);
+                fetchLrclibUrl(query);
+            }
+            if (isCancelled()) return;
+            if (!primaryArtist.empty() && primaryArtist != cArtist) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (isCancelled()) return;
+                std::string query = "/api/get?track_name=" + urlEncodeUtf8(cTitle) +
+                                    "&artist_name=" + urlEncodeUtf8(primaryArtist);
+                if (durationSec > 0) query += "&duration=" + std::to_string(durationSec);
+                fetchLrclibUrl(query);
+                if (isCancelled()) return;
+            }
+
+            // 3b. LRCLIB /api/search — все варианты без раннего выхода.
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            if (isCancelled()) return;
+            {
+                std::string sPath1 = "/api/search?track_name=" + urlEncodeUtf8(cTitle);
+                if (!cArtist.empty()) sPath1 += "&artist_name=" + urlEncodeUtf8(cArtist);
+                fetchLrclibUrl(sPath1);
+            }
+            if (isCancelled()) return;
+            if (primaryArtist != cArtist) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (isCancelled()) return;
+                std::string sPathPrimary = "/api/search?track_name=" + urlEncodeUtf8(cTitle) +
+                                           "&artist_name=" + urlEncodeUtf8(primaryArtist);
+                fetchLrclibUrl(sPathPrimary);
+                if (isCancelled()) return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            if (isCancelled()) return;
+            {
+                std::string searchQuery = cArtist.empty() ? cTitle : (cArtist + " " + cTitle);
+                std::string sPath2 = "/api/search?q=" + urlEncodeUtf8(searchQuery);
+                fetchLrclibUrl(sPath2);
+            }
+            if (isCancelled()) return;
+            if (!baseTitle.empty() && baseTitle != cTitle) {
+                const auto& searchArtist = primaryArtist.empty() ? cArtist : primaryArtist;
+                std::string baseQuery = "/api/search?track_name=" + urlEncodeUtf8(baseTitle);
+                if (!searchArtist.empty()) baseQuery += "&artist_name=" + urlEncodeUtf8(searchArtist);
+                fetchLrclibUrl(baseQuery);
+                if (isCancelled()) return;
+            }
+
+            // 3c. Genius: поиск, страница и пояснения — до финального выбора.
+            {
+                const auto& geniusTitle = baseTitle.empty() ? cTitle : baseTitle;
+                const auto geniusQuery = cArtist.empty() ? geniusTitle : (cArtist + " " + geniusTitle);
+                const std::wstring browserUA =
+                    L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+                const std::string gJson = fetchGeniusSearchJson(geniusQuery);
+                if (isCancelled()) return;
+                if (!gJson.empty()) {
+                    struct GeniusHit {
+                        std::string url;
+                        std::string title;
+                        std::string artist;
+                        float matchScore = 0.0f;
+                        bool hasMetadata = false;
+                    };
+                    std::vector<GeniusHit> hits;
+                    auto considerHit = [&](const std::string& url, const std::string& hitTitle,
+                                           const std::string& hitArtist) {
+                        if (url.find("genius.com/") == std::string::npos ||
+                            url.find("-lyrics") == std::string::npos) {
+                            return;
+                        }
+                        for (const auto& existing : hits) {
+                            if (existing.url == url) return;
+                        }
+                        GeniusHit hit;
+                        hit.url = url;
+                        hit.title = hitTitle;
+                        hit.artist = hitArtist;
+                        hit.hasMetadata = !trimCopy(hitTitle).empty() || !trimCopy(hitArtist).empty();
+                        if (hit.hasMetadata) {
+                            LyricsMatch::Candidate metaCandidate;
+                            metaCandidate.trackName = hitTitle;
+                            metaCandidate.artistName = hitArtist;
+                            metaCandidate.hasPlain = true;
+                            const auto sc = LyricsMatch::scoreCandidate(trackMeta, metaCandidate);
+                            if (!sc.plausible) return;
+                            if (sc.titleScore < 24.0f) return;
+                            if (!trackMeta.artist.empty() && sc.artistScore < 20.0f) return;
+                            hit.matchScore = sc.total;
+                        }
+                        hits.push_back(std::move(hit));
+                    };
+
+                    bool parsedHitUrl = false;
+                    const std::string hitsArr = extractJsonArrayField(gJson, "hits");
+                    const auto hitObjects = extractJsonObjectsFromArray(
+                        hitsArr.empty() ? gJson : hitsArr, 25);
+                    for (const auto& obj : hitObjects) {
+                        if (isCancelled()) return;
+                        const std::string url = extractJsonStringField(obj, "url");
+                        if (url.empty()) continue;
+                        parsedHitUrl = true;
+                        const std::string hitTitle = extractJsonStringField(obj, "title");
+                        const std::string hitArtist = extractJsonStringField(obj, "artist_names");
+                        considerHit(url, hitTitle, hitArtist);
+                    }
+                    if (!parsedHitUrl) {
+                        size_t searchPos = 0;
+                        while (searchPos < gJson.size()) {
+                            size_t nextPos = std::string::npos;
+                            std::string url = extractJsonStringField(gJson, "url", searchPos, &nextPos);
+                            if (url.empty() || nextPos == std::string::npos) break;
+                            considerHit(url, "", "");
+                            searchPos = nextPos;
+                        }
+                    }
+                    std::stable_sort(hits.begin(), hits.end(),
+                                     [](const GeniusHit& a, const GeniusHit& b) {
+                                         return a.matchScore > b.matchScore;
+                                     });
+
+                    int attempts = 0;
+                    for (const auto& hit : hits) {
+                        if (attempts >= 3) break;
+                        ++attempts;
+                        if (isCancelled()) return;
+                        const size_t hostPos = hit.url.find("genius.com");
+                        if (hostPos == std::string::npos) continue;
+                        std::string pagePath = hit.url.substr(hostPos + 10);
+                        if (pagePath.empty()) pagePath = "/";
+                        std::string html = httpGetUtf8(L"genius.com", MetadataParser::utf8ToWide(pagePath), browserUA);
+                        if (isCancelled()) return;
+                        if (html.empty()) html = fetchGeniusWithSystemCurl(pagePath, browserUA);
+                        if (isCancelled()) return;
+                        if (html.empty()) {
+                            t_lyricsHttpError = true;
+                            continue;
+                        }
+                        const std::string geniusLyrics = extractGeniusLyricsFromHtml(html);
+                        if (geniusLyrics.empty()) continue;
+                        LyricsResult geniusResult = parseRawLyrics(geniusLyrics, "GENIUS");
+                        geniusResult.geniusSongId = extractGeniusSongId(html);
+                        if (!geniusResult.geniusSongId.empty() &&
+                            !g_lyricsAbort.load(std::memory_order_relaxed)) {
+                            auto anns = fetchGeniusAnnotations(geniusResult.geniusSongId);
+                            if (isCancelled() || g_lyricsAbort.load(std::memory_order_relaxed)) return;
+                            if (!anns.empty()) {
+                                geniusResult.annotations = std::move(anns);
+                                bindGeniusAnnotations(geniusResult);
+                            }
+                        }
+                        if (isCancelled()) return;
+                        if (hit.hasMetadata) {
+                            addCandidate(std::move(geniusResult), hit.title, hit.artist, "", 0.0f, false);
+                        } else {
+                            addCandidate(std::move(geniusResult), "", "", "", 0.0f, true);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (isCancelled()) return;
+
+        // Финальный выбор и единственная фиксация результата ручного обновления.
+        LyricsResult selected;
+        const bool found = selectBestLyricsCandidate(
+            candidates, cTitle, cArtist, durationSec, selected);
+        if (!found) {
+            selected = LyricsResult{};
+            selected.status = LyricsStatus::NotFound;
+            selected.sourceBadge = "ТЕКСТ НЕ НАЙДЕН";
+        }
+        selected.durationSearched = (durationSec > 0);
+        static const LyricsResult emptyPrevious;
+        const LyricsResult& baseline = req.refreshBaseline ? *req.refreshBaseline : emptyPrevious;
+        LyricsRefreshOutcome outcome = classifyRefreshResult(baseline, selected, t_lyricsHttpError);
+        auto snapshot = std::make_shared<const LyricsResult>(selected);
+        bool saveDisk = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_requestId.load() != reqId) return;
+            auto currentIt = m_cache.find(widePath);
+            const bool currentManual = currentIt != m_cache.end() && currentIt->second.result &&
+                currentIt->second.result->manual;
+            if (outcome == LyricsRefreshOutcome::Updated && currentManual) {
+                outcome = LyricsRefreshOutcome::NoChange;
+            }
+            if (m_refresh.path == widePath && m_refresh.requestId == reqId) {
+                m_refresh.outcome = outcome;
+            }
+            const bool hadFound = currentIt != m_cache.end() && currentIt->second.result &&
+                (currentIt->second.result->status == LyricsStatus::FoundSynced ||
+                 currentIt->second.result->status == LyricsStatus::FoundPlain ||
+                 currentIt->second.result->manual);
+            const bool hadNotFound = currentIt != m_cache.end() && currentIt->second.result &&
+                currentIt->second.result->status == LyricsStatus::NotFound;
+            if (outcome == LyricsRefreshOutcome::Updated) {
+                storeCachedLyrics(widePath, snapshot);
+                saveDisk = true;
+            } else if (!hadFound && !hadNotFound) {
+                storeCachedLyrics(widePath, snapshot);
+            }
+        }
+        if (saveDisk) {
+            std::lock_guard diskLock(m_diskMutex);
+            {
+                std::lock_guard lock(m_mutex);
+                const auto current = m_cache.find(widePath);
+                if (current == m_cache.end() || current->second.result != snapshot) return;
+            }
+            saveToDiskCache(widePath, *snapshot);
+        }
+        return;
     }
 
     auto commitResult = [&](LyricsResult r) {

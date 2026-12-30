@@ -119,6 +119,42 @@ except ImportError as e:
     print(f"Error importing VK Music dependencies: {e}", file=sys.stderr)
     sys.exit(1)
 
+_VK_AUTH_ERROR_CODES = frozenset({
+    "AUTH_REQUIRED",
+    "AUTH_SESSION_EXPIRED",
+    "SESSION_EXPIRED",
+    "AUTH_INVALID_SESSION",
+    "INVALID_SESSION",
+    "SESSION_INVALID",
+})
+
+
+def _vk_error_payload(exc, fallback_message, *, default_status=502, fallback_code="VK_ERROR"):
+    code = str(getattr(exc, "code", "") or fallback_code)
+    message = str(getattr(exc, "message", "") or fallback_message)
+    payload = {"status": "error", "code": code, "message": message}
+    details = getattr(exc, "details", None) or {}
+    if isinstance(details, dict) and details.get("retry_after") is not None:
+        try:
+            payload["retry_after"] = float(details["retry_after"])
+        except (TypeError, ValueError):
+            pass
+    http_status = getattr(exc, "http_status", None)
+    if http_status:
+        try:
+            payload["http_status"] = int(http_status)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(exc, VKAuthRequired) or code in _VK_AUTH_ERROR_CODES:
+        payload["session_expired"] = True
+        payload["auth_required"] = True
+        return payload, 401
+    if code == "RATE_LIMITED":
+        return payload, 429
+    if isinstance(exc, VKTrackUnavailable):
+        return payload, 404
+    return payload, default_status
+
 
 # ---------------------------------------------------------------------------
 # Общий секрет C++ <-> Python (защита локального HTTP-порта от CSRF)
@@ -1117,9 +1153,13 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "vk_message": vk_state.get("message", ""),
                     "vk_busy": bool(vk_state.get("busy")),
                     "vk_session_expired": bool(vk_state.get("session_expired")),
+                    "vk_retry_after": float(vk_state.get("retry_after", 0.0) or 0.0),
+                    "vk_stopped": bool(vk_state.get("stopped")),
+                    "vk_last_code": str(vk_state.get("last_code") or ""),
+                    "vk_stopped_message": str(vk_state.get("stopped_message") or ""),
                     "bridge_version": BRIDGE_VERSION,
                     "pid": os.getpid(),
-                    "features": ["tag", "shutdown", "soundcloud", "vk"],
+                    "features": ["tag", "shutdown", "soundcloud", "vk", "vk_library"],
                 })
             return
 
@@ -1179,10 +1219,18 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             try:
                 state = VK_SERVICE.import_session(source_path)
                 self.send_json({"status": "ok", "authenticated": state["authenticated"],
-                                "user": state["user"], "message": state["message"]})
+                                "user": state["user"], "message": state["message"],
+                                "busy": state["busy"],
+                                "vk_session_expired": bool(state.get("session_expired")),
+                                "retry_after": float(state.get("retry_after", 0.0) or 0.0)})
             except VKServiceError as exc:
-                message = getattr(exc, "message", str(exc)) or "Не удалось подключить VK"
-                self.send_json({"status": "error", "message": message}, 400)
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось подключить VK", default_status=400)
+                state = VK_SERVICE.status()
+                payload["authenticated"] = bool(state.get("authenticated"))
+                payload["vk_session_expired"] = bool(state.get("session_expired"))
+                payload["session_expired"] = payload["vk_session_expired"]
+                self.send_json(payload, status_code)
             except Exception:
                 self.send_json({"status": "error", "message": "Не удалось подключить VK"}, 500)
             return
@@ -1192,10 +1240,13 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 state = VK_SERVICE.start_browser_login()
                 self.send_json({"status": "ok", "authenticated": state["authenticated"],
                                 "user": state["user"], "message": state["message"],
-                                "busy": state["busy"]})
+                                "busy": state["busy"],
+                                "vk_session_expired": bool(state.get("session_expired")),
+                                "retry_after": float(state.get("retry_after", 0.0) or 0.0)})
             except VKServiceError as exc:
-                message = getattr(exc, "message", str(exc)) or "Не удалось запустить вход VK через браузер"
-                self.send_json({"status": "error", "message": message}, 400)
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось запустить вход VK через браузер", default_status=400)
+                self.send_json(payload, status_code)
             except Exception:
                 self.send_json({"status": "error", "message": "Не удалось запустить вход VK через браузер"}, 500)
             return
@@ -1205,10 +1256,13 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 state = VK_SERVICE.cancel_browser_login()
                 self.send_json({"status": "ok", "authenticated": state["authenticated"],
                                 "user": state["user"], "message": state["message"],
-                                "busy": state["busy"]})
+                                "busy": state["busy"],
+                                "vk_session_expired": bool(state.get("session_expired")),
+                                "retry_after": float(state.get("retry_after", 0.0) or 0.0)})
             except VKServiceError as exc:
-                message = getattr(exc, "message", str(exc)) or "Не удалось отменить вход VK"
-                self.send_json({"status": "error", "message": message}, 400)
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось отменить вход VK", default_status=400)
+                self.send_json(payload, status_code)
             except Exception:
                 self.send_json({"status": "error", "message": "Не удалось отменить вход VK"}, 500)
             return
@@ -1219,6 +1273,75 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 self.send_json({"status": "ok", "authenticated": False})
             except Exception:
                 self.send_json({"status": "error", "message": "Не удалось выйти из аккаунта VK"}, 500)
+            return
+
+        if path == "/vk/library/status":
+            try:
+                state = VK_SERVICE.library_status()
+                self.send_json({"status": "ok", **state})
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось получить состояние библиотеки VK"}, 500)
+            return
+
+        if path == "/vk/library/page":
+            try:
+                offset = max(0, int(query.get("offset", ["0"])[0]))
+            except (TypeError, ValueError):
+                offset = 0
+            try:
+                limit = max(1, min(int(query.get("limit", ["50"])[0]), 100))
+            except (TypeError, ValueError):
+                limit = 50
+            cache_only = query.get("cache_only", ["0"])[0].strip().lower() in ("1", "true", "yes")
+            fetch_raw = query.get("fetch", ["1"])[0].strip().lower()
+            fetch = not cache_only and fetch_raw not in ("0", "false", "no")
+            try:
+                result = VK_SERVICE.library_page(offset=offset, limit=limit, fetch=fetch)
+                self.send_json(result)
+            except VKAuthRequired as exc:
+                payload, status_code = _vk_error_payload(exc, "Требуется авторизация VK")
+                state = VK_SERVICE.status()
+                payload["authenticated"] = bool(state.get("authenticated"))
+                payload["session_expired"] = bool(state.get("session_expired"))
+                payload["vk_session_expired"] = payload["session_expired"]
+                payload["vk_stopped"] = bool(state.get("stopped"))
+                payload["vk_last_code"] = str(state.get("last_code") or "")
+                payload["vk_stopped_message"] = str(state.get("stopped_message") or "")
+                self.send_json(payload, status_code)
+            except VKServiceError as exc:
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось загрузить библиотеку VK")
+                state = VK_SERVICE.status()
+                payload["authenticated"] = bool(state.get("authenticated"))
+                payload["session_expired"] = bool(state.get("session_expired"))
+                payload["vk_session_expired"] = payload["session_expired"]
+                payload["vk_stopped"] = bool(state.get("stopped"))
+                payload["vk_last_code"] = str(state.get("last_code") or "")
+                payload["vk_stopped_message"] = str(state.get("stopped_message") or "")
+                self.send_json(payload, status_code)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось загрузить библиотеку VK"}, 500)
+            return
+
+        if path == "/vk/library/sync":
+            start = query.get("start", ["0"])[0].strip().lower() in ("1", "true", "yes")
+            try:
+                state = (VK_SERVICE.start_library_sync() if start
+                         else VK_SERVICE.library_sync_status())
+                self.send_json(state)
+            except VKServiceError as exc:
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось синхронизировать библиотеку VK")
+                self.send_json(payload, status_code)
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось синхронизировать библиотеку VK"}, 500)
+            return
+
+        if path == "/vk/library/sync/cancel":
+            try:
+                self.send_json(VK_SERVICE.cancel_library_sync())
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось остановить синхронизацию библиотеки VK"}, 500)
             return
 
         if path == "/vk/search":
@@ -1254,11 +1377,21 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     })
                 self.send_json(results)
             except VKAuthRequired as exc:
-                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 401)
+                payload, status_code = _vk_error_payload(
+                    exc, "Требуется авторизация VK")
+                state = VK_SERVICE.status()
+                payload["authenticated"] = bool(state.get("authenticated"))
+                payload["session_expired"] = bool(state.get("session_expired"))
+                payload["vk_session_expired"] = payload["session_expired"]
+                self.send_json(payload, status_code)
             except VKTrackUnavailable as exc:
-                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 404)
+                payload, status_code = _vk_error_payload(
+                    exc, "Трек VK недоступен")
+                self.send_json(payload, status_code)
             except VKServiceError as exc:
-                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 502)
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось выполнить поиск в VK Music.")
+                self.send_json(payload, status_code)
             except Exception:
                 self.send_json({"status": "error", "message": "Не удалось выполнить поиск в VK Music."}, 500)
             return
@@ -1272,7 +1405,9 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 restart = query.get("start", ["0"])[0] == "1"
                 self.send_json(VK_SERVICE.download_status(track_id, restart=restart))
             except VKServiceError as exc:
-                self.send_json({"status": "error", "message": getattr(exc, "message", str(exc))}, 400)
+                payload, status_code = _vk_error_payload(
+                    exc, "Не удалось начать загрузку трека VK", default_status=400)
+                self.send_json(payload, status_code)
             except Exception:
                 self.send_json({"status": "error", "message": "Не удалось начать загрузку трека VK"}, 500)
             return

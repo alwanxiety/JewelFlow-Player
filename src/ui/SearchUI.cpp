@@ -28,6 +28,7 @@
 #include "ui/AccountIcons.hpp"
 #include "ui/UIComponents.hpp"
 #include "SearchUI.hpp"
+#include "ShelfSystem.hpp"
 
 extern std::vector<TrackData> g_playlist;
 extern std::unordered_map<std::wstring, int> g_trackPaths;
@@ -69,15 +70,14 @@ static bool searchAuthErrorLooksUnauthorized(const std::string& error) {
            error.find("авториз") != std::string::npos;
 }
 
-static bool searchAuthErrorLooksVkAuth(const std::string& error) {
-    if (error.empty()) return false;
-    return error.find("401") != std::string::npos ||
-           error.find("VK") != std::string::npos ||
-           error.find("ВКонтакте") != std::string::npos ||
-           error.find("войдите") != std::string::npos ||
-           error.find("Войдите") != std::string::npos ||
-           error.find("авториз") != std::string::npos ||
-           error.find("сесси") != std::string::npos;
+static bool searchAuthErrorLooksVkAuth(const YmSearchResult& result) {
+    if (result.httpStatus == 401 || result.httpStatus == 403) return true;
+    const std::string& code = result.errorCode;
+    return code == "AUTH_REQUIRED" ||
+           code == "AUTH_SESSION_EXPIRED" ||
+           code == "SESSION_EXPIRED" ||
+           code == "AUTH_INVALID_SESSION" ||
+           code == "INVALID_SESSION";
 }
 
 void resetYandexSearch() {
@@ -138,6 +138,9 @@ void drawSearchUI(const SearchUIContext& ctx) {
     AudioEngine& audio = ctx.audio;
     FileDialog& fileDialog = ctx.fileDialog;
     bool& yandexSearchPending = ctx.yandexSearchPending;
+    const float uiVisibility = std::clamp(ctx.visibility, 0.0f, 1.0f);
+    if (uiVisibility <= 0.01f) return;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, uiVisibility);
     const auto surfaceLight = [&](float x, float y) {
         if (themeEase == 0.0f || themeEase == 1.0f) return themeEase;
         const float distance = std::hypot(x - w * 0.5f, y - h * 0.5f) / std::hypot(w * 0.5f, h * 0.5f);
@@ -239,14 +242,62 @@ void drawSearchUI(const SearchUIContext& ctx) {
         curX += topBtnW + 8.0f * uiScale;
         const float toggleW = kSearchToggleWidth * uiScale;
 
-        char countBuf[32];
-        std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
-                      g_visibleIndices.size(), g_playlist.size() + g_pendingLoadQueue.size());
+        char countBuf[64];
+        if (ShelfSystem::vkActive()) {
+            const int loaded = ShelfSystem::vkLoadedCount();
+            const int total = ShelfSystem::vkTotal();
+            const size_t visibleCount = ShelfSystem::activeVisibleIndices().size();
+            if (total >= 0) {
+                std::snprintf(countBuf, sizeof(countBuf), "%zu / %d", visibleCount, total);
+            } else if (!ShelfSystem::vkLibraryComplete() || ShelfSystem::vkHasMore()) {
+                std::snprintf(countBuf, sizeof(countBuf), "%zu / %d+", visibleCount, loaded);
+            } else {
+                std::snprintf(countBuf, sizeof(countBuf), "%zu / %d", visibleCount, loaded);
+            }
+        } else {
+            std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
+                          g_visibleIndices.size(), g_playlist.size() + g_pendingLoadQueue.size());
+        }
         std::string countStr = countBuf;
         ImVec2 countSz = ImGui::CalcTextSize(countStr.c_str());
+        struct CountTransitionState {
+            std::string prevText;
+            std::string targetText;
+            float prevW = 0.0f;
+            float fromW = 0.0f;
+            float toW = 0.0f;
+            float currentW = 0.0f;
+            float anim = 1.0f;
+            bool initialized = false;
+        };
+        static CountTransitionState countTrans;
+        if (!countTrans.initialized) {
+            countTrans.targetText = countStr;
+            countTrans.fromW = countSz.x;
+            countTrans.toW = countSz.x;
+            countTrans.currentW = countSz.x;
+            countTrans.anim = 1.0f;
+            countTrans.initialized = true;
+        } else {
+            if (countStr != countTrans.targetText) {
+                countTrans.prevText = countTrans.targetText;
+                countTrans.prevW = ImGui::CalcTextSize(countTrans.prevText.c_str()).x;
+                countTrans.fromW = countTrans.currentW;
+                countTrans.targetText = countStr;
+                countTrans.toW = countSz.x;
+                countTrans.anim = 0.0f;
+            }
+            if (countTrans.anim < 1.0f) {
+                const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
+                countTrans.anim = std::min(1.0f, countTrans.anim + dt / 0.20f);
+                lastActiveTime = now;
+            }
+            const float countEase = Animation::smoothStep(countTrans.anim);
+            countTrans.currentW = countTrans.fromW + (countTrans.toW - countTrans.fromW) * countEase;
+        }
 
         bool hasClearBtn = (g_searchQuery[0] != '\0');
-        float rightReserved = (hasClearBtn ? 32.0f * uiScale : 0.0f) + toggleW + 8.0f * uiScale + countSz.x + 18.0f * uiScale;
+        float rightReserved = (hasClearBtn ? 32.0f * uiScale : 0.0f) + toggleW + 8.0f * uiScale + countTrans.currentW + 18.0f * uiScale;
         float searchW = topBarW - curX - rightReserved;
         if (searchW < 120.0f * uiScale) searchW = 120.0f * uiScale;
 
@@ -276,16 +327,19 @@ void drawSearchUI(const SearchUIContext& ctx) {
             ImGui::SetKeyboardFocusHere();
             g_focusSearchInput = false;
         }
+        const char* standardHint = ShelfSystem::vkActive() ? "Поиск на полке VK…" : "Поиск по медиатеке…";
         const char* searchHint = g_searchSource == SearchSource::SoundCloud ? "Поиск в SoundCloud…" :
             g_searchSource == SearchSource::Yandex ? "Поиск в Яндекс Музыке…" :
-            g_searchSource == SearchSource::VK ? "Поиск в VK Music…" : "Поиск по медиатеке…";
+            g_searchSource == SearchSource::VK ? "Поиск в VK Music…" : standardHint;
         if (ImGui::InputTextWithHint("##SearchInput", searchHint, g_searchQuery, sizeof(g_searchQuery), ImGuiInputTextFlags_EnterReturnsTrue)) {
             g_searchDirty = true;
+            ShelfSystem::markActiveSearchChanged();
             if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                 submitYandexSearch();
             }
         } else if (ImGui::IsItemEdited()) {
             g_searchDirty = true;
+            ShelfSystem::markActiveSearchChanged();
         }
 
         const ImVec2 searchMin = ImGui::GetItemRectMin();
@@ -310,6 +364,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                 if (!clip.empty()) {
                     strncpy_s(g_searchQuery, sizeof(g_searchQuery), clip.c_str(), _TRUNCATE);
                     g_searchDirty = true;
+                    ShelfSystem::markActiveSearchChanged();
                     if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                         submitYandexSearch();
                     }
@@ -319,6 +374,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                 if (ImGui::MenuItem("Очистить")) {
                     g_searchQuery[0] = '\0';
                     g_searchDirty = true;
+                    ShelfSystem::markActiveSearchChanged();
                     resetYandexSearch();
                 }
             }
@@ -333,6 +389,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
             if (!clip.empty()) {
                 strncpy_s(g_searchQuery, sizeof(g_searchQuery), clip.c_str(), _TRUNCATE);
                 g_searchDirty = true;
+                ShelfSystem::markActiveSearchChanged();
                 if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
                     submitYandexSearch();
                 }
@@ -346,6 +403,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
             if (IconButton("##ClearSearch", IconType::CloseWin, ImVec2(24.0f * uiScale, itemH), false, ImVec4(1.0f, 1.0f, 1.0f, 0.75f), 1.0f, false, 0.0f, topLight)) {
                 g_searchQuery[0] = '\0';
                 g_searchDirty = true;
+                ShelfSystem::markActiveSearchChanged();
                 resetYandexSearch();
             }
             curX += (24.0f + 6.0f) * uiScale;
@@ -355,6 +413,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
         ImGui::SetCursorPos(ImVec2(curX, itemY));
         if (DrawSearchSourceToggle(g_searchSource, accCol, itemH, topLight)) {
             g_searchDirty = true;
+            ShelfSystem::markActiveSearchChanged();
             lastActiveTime = now;
             resetYandexSearch();
             if (g_searchSource != SearchSource::Local && g_searchQuery[0] != '\0') {
@@ -363,8 +422,28 @@ void drawSearchUI(const SearchUIContext& ctx) {
         }
         curX += toggleW + 8.0f * uiScale;
 
-        ImGui::SetCursorPos(ImVec2(topBarW - countSz.x - 14.0f * uiScale, (topBarH - countSz.y) * 0.5f));
-        ImGui::TextColored(ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1.0f), topInk, topLight), "%s", countStr.c_str());
+        {
+            const ImVec4 countColBase = ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1.0f), topInk, topLight);
+            ImDrawList* countDrawList = ImGui::GetWindowDrawList();
+            const ImVec2 countWinPos = ImGui::GetWindowPos();
+            const float countRight = topBarW - 14.0f * uiScale;
+            const float countY = (topBarH - countSz.y) * 0.5f;
+            const float countEase = Animation::smoothStep(countTrans.anim);
+            if (countTrans.anim < 0.999f && !countTrans.prevText.empty()) {
+                ImVec4 oldCol = countColBase;
+                oldCol.w *= (1.0f - countEase) * uiVisibility;
+                countDrawList->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                    ImVec2(countWinPos.x + countRight - countTrans.prevW,
+                           countWinPos.y + countY - countEase * 2.5f * uiScale),
+                    ImGui::ColorConvertFloat4ToU32(oldCol), countTrans.prevText.c_str());
+            }
+            ImVec4 newCol = countColBase;
+            newCol.w *= (countTrans.anim < 0.999f ? countEase : 1.0f) * uiVisibility;
+            countDrawList->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                ImVec2(countWinPos.x + countRight - countTrans.toW,
+                       countWinPos.y + countY + (1.0f - countEase) * 2.5f * uiScale),
+                ImGui::ColorConvertFloat4ToU32(newCol), countTrans.targetText.c_str());
+        }
 
         ImGui::End();
         ImGui::PopStyleVar();
@@ -447,7 +526,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                     strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery),
                               g_ymSubmittedQuery.c_str(), _TRUNCATE);
                     g_searchAuthFlow.hintSource = SearchSource::Yandex;
-                } else if (g_searchSource == SearchSource::VK && searchAuthErrorLooksVkAuth(resultError)) {
+                } else if (g_searchSource == SearchSource::VK && searchAuthErrorLooksVkAuth(*dropdownResult)) {
                     g_searchAuthFlow.hintVisible = true;
                     g_searchAuthFlow.hintService = AuthHintService::VK;
                     strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery),
@@ -768,6 +847,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
 
                             if (clicked && showYandexResults) {
                                 if (onShelf) {
+                                    ShelfSystem::setQueueSource(PlaybackQueueSource::Local);
                                     if (requestTrackPlayback(shelfIndex, audio)) {
                                         focusTrackOnShelf(shelfIndex, g_visibleIndices);
                                     }
@@ -823,4 +903,5 @@ void drawSearchUI(const SearchUIContext& ctx) {
                 lastActiveTime = now;
             }
         }
+        ImGui::PopStyleVar();
 }

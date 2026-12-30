@@ -21,6 +21,7 @@
 #include "Renderer.hpp"
 #include "YandexMusicManager.hpp"
 #include "ApplicationState.hpp"
+#include "ShelfSystem.hpp"
 #include "ui/AccountIcons.hpp"
 #include "ui/UIComponents.hpp"
 #include "SettingsUI.hpp"
@@ -62,6 +63,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
             static float s_settingsScrollTarget = 0.0f;
             static bool s_settingsScrollInit = false;
             static float s_settingsThumbOpacity = 0.70f;
+            static float s_dragGrabOffset = 0.0f;
             static float s_accountsScrollY = 0.0f;
             static bool s_accountsScrollReady = false;
             static ImRect s_vkAccountRect;
@@ -73,6 +75,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     s_settingsScrollTarget = 0.0f;
                     s_settingsScrollInit = false;
                     s_settingsThumbOpacity = 0.70f;
+                    s_dragGrabOffset = 0.0f;
                     s_accountsScrollReady = false;
                 }
             }
@@ -98,7 +101,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
             ImGui::Begin("##PlayerSettingsScreen", nullptr,
                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
             ImDrawList* backdrop = ImGui::GetWindowDrawList();
             g_settingsForegroundDrawLists.push_back(backdrop);
@@ -107,14 +110,19 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
             settingsGlass.w *= surfaceAlpha;
             DrawFrostedBackdropSurface(*backdrop, start, end, rounding, 0, settingsGlass, surfaceAlpha, w, h, !ctx.cachedBackdrop);
 
-            const float contentAlpha = glm::smoothstep(0.42f, 0.95f, progress);
+            const float contentT = std::clamp((progress - 0.40f) / 0.56f, 0.0f, 1.0f);
+            const float contentEase = Animation::smootherStep(contentT);
+            const float contentAlpha = contentEase;
             const float uiScale = std::clamp(std::min(viewport.x / 1380.0f, viewport.y / 800.0f), 1.0f, 1.45f);
+            const float scrollbarReveal = glm::smoothstep(0.55f, 1.0f, reveal);
+            const float scrollbarAlpha = contentAlpha * scrollbarReveal;
+            const ImVec2 panelMin(std::min(start.x, end.x), std::min(start.y, end.y));
+            const ImVec2 panelMax(std::max(start.x, end.x), std::max(start.y, end.y));
             ImGuiWindow* settingsListWindow = nullptr;
             if (contentAlpha > 0.0f) {
-                s_accountsScrollReady = false;
                 const float pageWidth = std::min(840.0f * uiScale, std::max(1.0f, viewport.x - 48.0f * uiScale));
                 const float pageLeft = (viewport.x - pageWidth) * 0.5f;
-                const float contentOffset = 12.0f * uiScale * (1.0f - reveal);
+                const float contentOffset = 12.0f * uiScale * (1.0f - contentEase);
                 ImFont* settingsFont = g_boldInterfaceFont ? g_fontSettingsBold : g_fontMainMed;
                 ImFont* descriptionFont = g_fontMain ? g_fontMain : ImGui::GetFont();
                 ImFont* categoryFont = g_fontTitleBold ? g_fontTitleBold : ImGui::GetFont();
@@ -151,6 +159,165 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImVec2 listViewportMax(0.0f, 0.0f);
                 ImGui::BeginChild("##SettingsList", ImVec2(pageWidth, 0), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
                 settingsListWindow = ImGui::GetCurrentWindow();
+                listViewportMin = settingsListWindow->Pos;
+                listViewportMax = ImVec2(listViewportMin.x + settingsListWindow->Size.x,
+                                         listViewportMin.y + settingsListWindow->Size.y);
+
+                const float scrollMaxY = settingsListWindow->ScrollMax.y;
+                const float viewH = std::max(1.0f, settingsListWindow->Size.y);
+                const float kTrackW = 9.0f * uiScale;
+                const float kHitW = 22.0f * uiScale;
+                const float kRightMargin = 12.0f * uiScale;
+                const float kTrackTop = 78.0f * uiScale;
+                const float kBottomMargin = 26.0f * uiScale;
+                const float trackH = viewport.y - kTrackTop - kBottomMargin;
+                const float trackX = viewport.x - kRightMargin - kTrackW;
+                const float hitX = trackX + (kTrackW - kHitW) * 0.5f;
+                const ImVec2 trackMin(trackX, kTrackTop);
+                const ImVec2 trackMax(trackX + kTrackW, kTrackTop + trackH);
+                const ImVec2 hitMin(hitX, kTrackTop);
+                const ImVec2 hitMax(hitX + kHitW, kTrackTop + trackH);
+                const bool scrollable = scrollMaxY > 0.5f && trackH > 24.0f;
+                const bool panelOverlapsTrack = hitMax.x > panelMin.x && hitMin.x < panelMax.x &&
+                                                hitMax.y > panelMin.y && hitMin.y < panelMax.y;
+                const bool scrollbarVisible = scrollable && scrollbarAlpha > 0.01f && panelOverlapsTrack;
+                const bool trackWithinPanel = hitMin.x >= panelMin.x && hitMax.x <= panelMax.x &&
+                                              hitMin.y >= panelMin.y && hitMax.y <= panelMax.y;
+                const bool panelInteractive = g_showSettingsWindow && scrollable && trackWithinPanel &&
+                                              scrollbarAlpha > 0.5f;
+                const float thumbH = scrollable
+                    ? std::max(46.0f * uiScale, std::min(trackH, trackH * (viewH / (viewH + scrollMaxY))))
+                    : 0.0f;
+                const float thumbTravel = std::max(1.0f, trackH - thumbH);
+                const float dt = std::clamp(io.DeltaTime, 0.001f, 0.05f);
+                float scrollNorm = (scrollMaxY > 0.0f) ? std::clamp(s_settingsScroll / scrollMaxY, 0.0f, 1.0f) : 0.0f;
+
+                bool sbHovered = false;
+                bool sbActive = false;
+                bool sbOpen = false;
+                if (scrollbarVisible) {
+                    ImGui::SetNextWindowPos(hitMin, ImGuiCond_Always);
+                    ImGui::SetNextWindowSize(ImVec2(kHitW, trackH), ImGuiCond_Always);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+                    const ImGuiWindowFlags scrollFlags =
+                        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoFocusOnAppearing;
+                    ImGui::Begin("##SettingsScrollbar", nullptr, scrollFlags);
+                    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+                    ImGui::PushClipRect(panelMin, panelMax, true);
+                    ImGui::BeginDisabled(!panelInteractive);
+                    ImGui::InvisibleButton("##SettingsScrollbarTrack", ImVec2(kHitW, trackH), ImGuiButtonFlags_NoNavFocus);
+                    ImGui::EndDisabled();
+                    const bool itemActivated = panelInteractive && ImGui::IsItemActivated();
+                    sbActive = panelInteractive && ImGui::IsItemActive();
+                    sbHovered = panelInteractive && ImGui::IsItemHovered();
+                    if (itemActivated) {
+                        const float currentThumbTop = trackMin.y + scrollNorm * thumbTravel;
+                        const float mouseY = io.MousePos.y;
+                        s_dragGrabOffset = (mouseY >= currentThumbTop && mouseY <= currentThumbTop + thumbH)
+                            ? mouseY - currentThumbTop : thumbH * 0.5f;
+                    }
+                    sbOpen = true;
+                }
+
+                if (scrollable) {
+                    if (!s_settingsScrollInit) {
+                        s_settingsScroll = std::clamp(settingsListWindow->Scroll.y, 0.0f, scrollMaxY);
+                        s_settingsScrollTarget = s_settingsScroll;
+                        s_settingsScrollInit = true;
+                    }
+                    s_settingsScrollTarget = std::clamp(s_settingsScrollTarget, 0.0f, scrollMaxY);
+                    s_settingsScroll = std::clamp(s_settingsScroll, 0.0f, scrollMaxY);
+                    if (g_searchAuthFlow.settingsFlow && g_searchAuthFlow.scrollRequested && s_accountsScrollReady) {
+                        s_settingsScrollTarget = std::clamp(s_accountsScrollY - 4.0f * uiScale, 0.0f, scrollMaxY);
+                        g_searchAuthFlow.scrollRequested = false;
+                        g_searchAuthFlow.highlightTime = 1.6f;
+                        lastActiveTime = now;
+                    }
+                    const ImVec2 listMin = settingsListWindow->Pos;
+                    const ImVec2 listMax(listMin.x + settingsListWindow->Size.x, listMin.y + settingsListWindow->Size.y);
+                    const bool listHovered = panelInteractive && ImGui::IsMouseHoveringRect(listMin, listMax, false);
+                    if (sbActive) {
+                        const float targetThumbTop = std::clamp(io.MousePos.y - s_dragGrabOffset,
+                            trackMin.y, trackMin.y + thumbTravel);
+                        s_settingsScrollTarget = ((targetThumbTop - trackMin.y) / thumbTravel) * scrollMaxY;
+                        s_settingsScroll = s_settingsScrollTarget;
+                        lastActiveTime = now;
+                    } else if ((sbHovered || listHovered) && io.MouseWheel != 0.0f) {
+                        s_settingsScrollTarget = std::clamp(
+                            s_settingsScrollTarget - io.MouseWheel * 72.0f * uiScale,
+                            0.0f, scrollMaxY);
+                        lastActiveTime = now;
+                    }
+                    if (s_settingsScrollTarget != s_settingsScroll) {
+                        s_settingsScroll = Animation::follow(s_settingsScroll, s_settingsScrollTarget,
+                            Animation::followWeight(16.0f, dt), 0.05f);
+                        lastActiveTime = now;
+                    }
+                    s_settingsScroll = std::clamp(s_settingsScroll, 0.0f, scrollMaxY);
+                    s_settingsScrollTarget = std::clamp(s_settingsScrollTarget, 0.0f, scrollMaxY);
+                } else {
+                    s_settingsScroll = 0.0f;
+                    s_settingsScrollTarget = 0.0f;
+                }
+
+                if (sbOpen) {
+                    scrollNorm = (scrollMaxY > 0.0f) ? std::clamp(s_settingsScroll / scrollMaxY, 0.0f, 1.0f) : 0.0f;
+                    const ImVec2 thumbMin(trackMin.x, trackMin.y + scrollNorm * thumbTravel);
+                    const ImVec2 thumbMax(trackMax.x, thumbMin.y + thumbH);
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    const float rounding = kTrackW * 0.5f;
+                    const float targetOpacity = sbActive ? 0.96f : (sbHovered ? 0.90f : 0.80f);
+                    if (s_settingsThumbOpacity != targetOpacity) {
+                        s_settingsThumbOpacity = Animation::follow(s_settingsThumbOpacity, targetOpacity,
+                            Animation::followWeight(14.0f, dt), 0.002f);
+                        lastActiveTime = now;
+                    }
+                    const ImVec2 thumbCenter((thumbMin.x + thumbMax.x) * 0.5f,
+                                             (thumbMin.y + thumbMax.y) * 0.5f);
+                    const glm::vec3 thumbAccent = renderer.getAccentAtScreenPos(glm::vec2(thumbCenter.x, thumbCenter.y));
+                    const ImVec4 islandDark(thumbAccent.r * 0.04f + 0.06f,
+                                            thumbAccent.g * 0.04f + 0.07f,
+                                            thumbAccent.b * 0.04f + 0.09f, 0.66f);
+                    const ImVec4 islandLight(thumbAccent.r * 0.04f + 0.82f,
+                                             thumbAccent.g * 0.04f + 0.83f,
+                                             thumbAccent.b * 0.04f + 0.85f, 0.46f);
+                    ImVec4 thumbTint = ImLerp(islandDark, islandLight, settingsLight);
+                    const float thumbAlpha = s_settingsThumbOpacity * scrollbarAlpha;
+                    thumbTint.w *= thumbAlpha;
+                    const ImVec4 thumbBorder(thumbAccent.r * 0.12f + 0.36f,
+                                             thumbAccent.g * 0.12f + 0.36f,
+                                             thumbAccent.b * 0.12f + 0.36f,
+                                             0.18f * thumbAlpha);
+                    const ImVec4 glassBase = GlassOverlaySurface(settingsLight, setAcc);
+                    dl->AddRectFilled(thumbMin, thumbMax,
+                        ImGui::GetColorU32(ImVec4(glassBase.x, glassBase.y, glassBase.z, thumbAlpha)), rounding);
+                    dl->AddRectFilled(thumbMin, thumbMax, ImGui::GetColorU32(thumbTint), rounding);
+                    dl->AddRect(thumbMin, thumbMax, ImGui::GetColorU32(thumbBorder), rounding, 0, 1.0f);
+                    ImGui::PopClipRect();
+                    ImGui::End();
+                    ImGui::PopStyleVar(3);
+                }
+
+                if (settingsListWindow->Scroll.y != s_settingsScroll) {
+                    const float deltaY = settingsListWindow->Scroll.y - s_settingsScroll;
+                    settingsListWindow->Scroll.y = s_settingsScroll;
+                    settingsListWindow->DC.CursorStartPos.y += deltaY;
+                    settingsListWindow->DC.CursorPos.y += deltaY;
+                    settingsListWindow->DC.CursorPosPrevLine.y += deltaY;
+                    settingsListWindow->DC.CursorMaxPos.y += deltaY;
+                    settingsListWindow->DC.IdealMaxPos.y += deltaY;
+                    settingsListWindow->WorkRect.Min.y += deltaY;
+                    settingsListWindow->WorkRect.Max.y += deltaY;
+                    settingsListWindow->ParentWorkRect.Min.y += deltaY;
+                    settingsListWindow->ParentWorkRect.Max.y += deltaY;
+                    settingsListWindow->ContentRegionRect.Min.y += deltaY;
+                    settingsListWindow->ContentRegionRect.Max.y += deltaY;
+                }
                 ImGui::PushFont(g_fontTitleLarge ? g_fontTitleLarge : ImGui::GetFont());
                 ImGui::TextUnformatted("Настройки");
                 ImGui::PopFont();
@@ -346,6 +513,13 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     showItemTooltip("Студийный Crystalizer (воздух и прозрачность) + 32-bit Soft Limiter (защита от клиппинга)");
                 }
 
+                bool autoDownloadNextOn = g_autoDownloadNext;
+                if (settingsToggle("Автоматически скачивать следующие треки", "Загружает следующие композиции заранее для непрерывного воспроизведения. Если отключено, автоматически воспроизводятся только скачанные треки.", "##AutoDownloadNextToggle", autoDownloadNextOn)) {
+                    g_autoDownloadNext = autoDownloadNextOn;
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
+
                 const float accountsSectionY = ImGui::GetCursorPosY();
                 category("Аккаунты");
                 s_accountsScrollY = accountsSectionY;
@@ -501,6 +675,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                         placeAccountButtons(heading, accountButtonW);
                         if (settingsAccountButton("##VkLogout", "Выйти", ImVec2(accountButtonW, accountButtonH), AccountButtonIcon::Logout)) {
                             accounts.logoutVkAsync();
+                ShelfSystem::resetVkLibrary();
                         }
                     } else if (vkBusy) {
                         placeAccountButtons(heading, accountButtonW);
@@ -695,9 +870,6 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     lastActiveTime = now;
                 }
 
-                listViewportMin = ImGui::GetWindowPos();
-                listViewportMax = ImVec2(listViewportMin.x + ImGui::GetWindowSize().x,
-                                         listViewportMin.y + ImGui::GetWindowSize().y);
                 ImGui::Dummy(ImVec2(0, 20.0f));
                 ImGui::EndChild();
                 if (contentAlpha > 0.01f && g_searchAuthFlow.settingsFlow &&
@@ -737,131 +909,21 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar(3);
                 ImGui::PopFont();
+            } else {
+                s_accountsScrollReady = false;
             }
             ImGui::End();
             ImGui::PopStyleVar(2);
 
-            if (contentAlpha > 0.01f && settingsListWindow && settingsListWindow->ScrollMax.y > 0.5f) {
-                const float scrollMaxY = settingsListWindow->ScrollMax.y;
-                const float kTrackW = 9.0f * uiScale;
-                const float kHitW = 22.0f * uiScale;
-                const float kRightMargin = 12.0f * uiScale;
-                const float kTrackTop = 78.0f * uiScale;
-                const float kBottomMargin = 26.0f * uiScale;
-                const float trackH = viewport.y - kTrackTop - kBottomMargin;
-                if (trackH > 24.0f) {
-                    if (!s_settingsScrollInit) {
-                        s_settingsScroll = std::clamp(settingsListWindow->Scroll.y, 0.0f, scrollMaxY);
-                        s_settingsScrollTarget = s_settingsScroll;
-                        s_settingsScrollInit = true;
-                    }
-                    const float dt = std::clamp(io.DeltaTime, 0.001f, 0.05f);
-                    s_settingsScrollTarget = std::clamp(s_settingsScrollTarget, 0.0f, scrollMaxY);
-                    s_settingsScroll = std::clamp(s_settingsScroll, 0.0f, scrollMaxY);
-                    if (g_searchAuthFlow.settingsFlow && g_searchAuthFlow.scrollRequested && s_accountsScrollReady && scrollMaxY > 0.5f) {
-                        s_settingsScrollTarget = std::clamp(s_accountsScrollY - 4.0f * uiScale, 0.0f, scrollMaxY);
-                        g_searchAuthFlow.scrollRequested = false;
-                        g_searchAuthFlow.highlightTime = 1.6f;
-                        lastActiveTime = now;
-                    }
-
-                    const float trackX = viewport.x - kRightMargin - kTrackW;
-                    const float hitX = trackX + (kTrackW - kHitW) * 0.5f;
-                    ImGui::SetNextWindowPos(ImVec2(hitX, kTrackTop), ImGuiCond_Always);
-                    ImGui::SetNextWindowSize(ImVec2(kHitW, trackH), ImGuiCond_Always);
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-                    const ImGuiWindowFlags scrollFlags =
-                        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
-                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoFocusOnAppearing;
-                    ImGui::Begin("##SettingsScrollbar", nullptr, scrollFlags);
-                    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-                    const ImVec2 winPos = ImGui::GetWindowPos();
-                    const ImVec2 trackMin(winPos.x + (kHitW - kTrackW) * 0.5f, winPos.y);
-                    const ImVec2 trackMax(trackMin.x + kTrackW, winPos.y + trackH);
-                    const float viewH = std::max(1.0f, settingsListWindow->Size.y);
-                    const float contentH = viewH + scrollMaxY;
-                    const float thumbH = std::max(46.0f * uiScale, std::min(trackH, trackH * (viewH / contentH)));
-                    const float thumbTravel = std::max(1.0f, trackH - thumbH);
-
-                    ImGui::InvisibleButton("##SettingsScrollbarTrack", ImVec2(kHitW, trackH), ImGuiButtonFlags_NoNavFocus);
-                    const bool hovered = ImGui::IsItemHovered();
-                    const bool active = ImGui::IsItemActive();
-                    const ImVec2 listMin = settingsListWindow->Pos;
-                    const ImVec2 listMax(listMin.x + settingsListWindow->Size.x, listMin.y + settingsListWindow->Size.y);
-                    const bool listHovered = ImGui::IsMouseHoveringRect(listMin, listMax, false);
-
-                    static float s_dragGrabOffset = 0.0f;
-                    float scrollNorm = (scrollMaxY > 0.0f) ? std::clamp(s_settingsScroll / scrollMaxY, 0.0f, 1.0f) : 0.0f;
-                    const float currentThumbTop = trackMin.y + scrollNorm * thumbTravel;
-                    if (ImGui::IsItemActivated()) {
-                        const float mouseY = io.MousePos.y;
-                        s_dragGrabOffset = (mouseY >= currentThumbTop && mouseY <= currentThumbTop + thumbH)
-                            ? mouseY - currentThumbTop : thumbH * 0.5f;
-                    }
-                    if (active) {
-                        const float targetThumbTop = std::clamp(io.MousePos.y - s_dragGrabOffset,
-                            trackMin.y, trackMin.y + thumbTravel);
-                        s_settingsScrollTarget = ((targetThumbTop - trackMin.y) / thumbTravel) * scrollMaxY;
-                        lastActiveTime = now;
-                    } else if ((hovered || listHovered) && io.MouseWheel != 0.0f) {
-                        s_settingsScrollTarget = std::clamp(
-                            s_settingsScrollTarget - io.MouseWheel * 72.0f * uiScale,
-                            0.0f, scrollMaxY);
-                        lastActiveTime = now;
-                    }
-
-                    if (s_settingsScrollTarget != s_settingsScroll) {
-                        const float rate = active ? 26.0f : 16.0f;
-                        s_settingsScroll = Animation::follow(s_settingsScroll, s_settingsScrollTarget,
-                            Animation::followWeight(rate, dt), 0.05f);
-                        lastActiveTime = now;
-                    }
-                    ImGui::SetScrollY(settingsListWindow, s_settingsScroll);
-                    settingsListWindow->Scroll.y = s_settingsScroll;
-                    scrollNorm = (scrollMaxY > 0.0f) ? std::clamp(s_settingsScroll / scrollMaxY, 0.0f, 1.0f) : 0.0f;
-
-                    const ImVec2 thumbMin(trackMin.x, trackMin.y + scrollNorm * thumbTravel);
-                    const ImVec2 thumbMax(trackMax.x, thumbMin.y + thumbH);
-                    ImDrawList* dl = ImGui::GetWindowDrawList();
-                    const float rounding = kTrackW * 0.5f;
-                    const float targetOpacity = active ? 0.96f : (hovered ? 0.90f : 0.80f);
-                    if (s_settingsThumbOpacity != targetOpacity) {
-                        s_settingsThumbOpacity = Animation::follow(s_settingsThumbOpacity, targetOpacity,
-                            Animation::followWeight(14.0f, dt), 0.002f);
-                        lastActiveTime = now;
-                    }
-                    const ImVec2 thumbCenter((thumbMin.x + thumbMax.x) * 0.5f,
-                                             (thumbMin.y + thumbMax.y) * 0.5f);
-                    const glm::vec3 thumbAccent = renderer.getAccentAtScreenPos(glm::vec2(thumbCenter.x, thumbCenter.y));
-                    const ImVec4 islandDark(thumbAccent.r * 0.04f + 0.06f,
-                                            thumbAccent.g * 0.04f + 0.07f,
-                                            thumbAccent.b * 0.04f + 0.09f, 0.66f);
-                    const ImVec4 islandLight(thumbAccent.r * 0.04f + 0.82f,
-                                             thumbAccent.g * 0.04f + 0.83f,
-                                             thumbAccent.b * 0.04f + 0.85f, 0.46f);
-                    ImVec4 thumbTint = ImLerp(islandDark, islandLight, settingsLight);
-                    thumbTint.w *= s_settingsThumbOpacity * contentAlpha;
-                    const ImVec4 thumbBorder(thumbAccent.r * 0.12f + 0.36f,
-                                             thumbAccent.g * 0.12f + 0.36f,
-                                             thumbAccent.b * 0.12f + 0.36f,
-                                             0.18f * s_settingsThumbOpacity * contentAlpha);
-                    const float glassAlpha = s_settingsThumbOpacity * contentAlpha;
-                    const ImVec4 glassBase = GlassOverlaySurface(settingsLight, setAcc);
-                    dl->AddRectFilled(thumbMin, thumbMax,
-                        ImGui::GetColorU32(ImVec4(glassBase.x, glassBase.y, glassBase.z, glassAlpha)), rounding);
-                    dl->AddRectFilled(thumbMin, thumbMax, ImGui::GetColorU32(thumbTint), rounding);
-                    dl->AddRect(thumbMin, thumbMax, ImGui::GetColorU32(thumbBorder), rounding, 0, 1.0f);
-                    ImGui::End();
-                    ImGui::PopStyleVar(2);
-                }
-            }
             if (contentAlpha > 0.01f && g_searchAuthFlow.settingsFlow && g_searchAuthFlow.scrollRequested &&
-                s_accountsScrollReady) {
-                g_searchAuthFlow.scrollRequested = false;
-                g_searchAuthFlow.highlightTime = 1.6f;
-                lastActiveTime = now;
+                s_accountsScrollReady && settingsListWindow) {
+                const float listContentH = settingsListWindow->DC.CursorMaxPos.y - settingsListWindow->DC.CursorStartPos.y;
+                const float listInnerH = settingsListWindow->InnerRect.GetHeight();
+                const float listPadY = settingsListWindow->WindowPadding.y;
+                if (listContentH + listPadY * 2.0f <= listInnerH + 0.5f) {
+                    g_searchAuthFlow.scrollRequested = false;
+                    g_searchAuthFlow.highlightTime = 1.6f;
+                    lastActiveTime = now;
+                }
             }
 }

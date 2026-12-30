@@ -69,6 +69,7 @@
 #include "ui/SettingsUI.hpp"
 #include "ui/SearchUI.hpp"
 #include "ui/PlayerUI.hpp"
+#include "ShelfSystem.hpp"
 
 extern std::vector<TrackData> g_playlist;
 extern std::vector<int> g_visibleIndices;
@@ -222,10 +223,13 @@ void drawTopLeftPills(const TopPillsContext& ctx) {
 
             ImGui::SetCursorPos(ImVec2(bx, by));
             if (IconButton("##TopRouletteBtn", IconType::Dice, ImVec2(btnW, btnH), g_roulette.active, accCol, 1.0f, false, 0.0f, rouletteLight)) {
-                startRandomRoulette(g_visibleIndices, audio);
+                if (!ShelfSystem::vkActive()) {
+                    ShelfSystem::setQueueSource(PlaybackQueueSource::Local);
+                    startRandomRoulette(g_visibleIndices, audio);
+                }
             }
             if (ImGui::IsItemHovered()) {
-                showItemTooltip("Случайный трек");
+                showItemTooltip(ShelfSystem::vkActive() ? "Случайный трек (локальная полка)" : "Случайный трек");
             }
         }
         ImGui::End();
@@ -296,6 +300,40 @@ void drawTopLeftPills(const TopPillsContext& ctx) {
                 showItemTooltip(vkSessionExpired
                     ? "Сессия VK истекла. Необходимо войти повторно"
                     : "Настройки");
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+
+        const float shelfPillX = setPillX + leftCtrlW + 6.0f * topScale;
+        const float shelfPillY = setPillY;
+        ImGui::SetNextWindowPos(ImVec2(shelfPillX, shelfPillY), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(leftCtrlW, topBarH), ImGuiCond_Always);
+        const float shelfLight = surfaceLight(shelfPillX + leftCtrlW * 0.5f, shelfPillY + topBarH * 0.5f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(shelfLight));
+        ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(shelfLight));
+        ImGui::Begin("##ShelvesControlsPill", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoScrollbar);
+        {
+            DrawWindowMaterial(shelfLight);
+            const float btnW = 32.0f * topScale;
+            const float btnH = 30.0f * topScale;
+            const float bx = (leftCtrlW - btnW) * 0.5f;
+            const float by = (topBarH - btnH) * 0.5f;
+            glm::vec3 pAcc = renderer.getAccentAtScreenPos(
+                glm::vec2(shelfPillX + bx + btnW * 0.5f, shelfPillY + by + btnH * 0.5f));
+            ImVec4 accCol(pAcc.r, pAcc.g, pAcc.b, 1.0f);
+            const bool overviewOn = ShelfSystem::overviewOpen();
+            ImGui::SetCursorPos(ImVec2(bx, by));
+            if (IconButton("##TopShelvesBtn", IconType::Expand, ImVec2(btnW, btnH),
+                           false, accCol, 1.0f, false, 0.0f, shelfLight)) {
+                ShelfSystem::setOverviewOpen(!overviewOn);
+                lastActiveTime = now;
+            }
+            if (ImGui::IsItemHovered()) {
+                lastActiveTime = now;
+                showItemTooltip("Все полки");
             }
         }
         ImGui::End();
@@ -458,11 +496,14 @@ void drawPlayerDock(const DockUIContext& ctx) {
             ImGui::SetCursorPos(ImVec2(coverX, coverY));
             ImGui::InvisibleButton("##RoundedCoverBtn", ImVec2(coverSz, coverSz));
             if (ImGui::IsItemClicked()) {
-                // Клик по обложке в док-баре выдвигает 3D-бокс и переворачивает его задней крышкой с текстом песни!
-                g_lyricsInspectMode = !g_lyricsInspectMode;
-                g_inspectShowFront = false;
-                triggerAutoLyricsForTrack(displayTrackIdx, audio);
-                focusTrackOnShelf(displayTrackIdx, g_visibleIndices);
+                // Клик по обложке в док-баре возвращает к играющему боксу на соответствующей полке
+                // и по-прежнему открывает/закрывает осмотр задней крышки с текстом песни.
+                ShelfSystem::focusPlayingTrackOnCorrespondingShelf();
+                if (!ShelfSystem::vkActive()) {
+                    g_lyricsInspectMode = !g_lyricsInspectMode;
+                    g_inspectShowFront = false;
+                    triggerAutoLyricsForTrack(displayTrackIdx, audio);
+                }
             }
             if (const GLuint coverTexture = g_coverTextures.textureFor(curTrack)) {
                 ImVec2 pMin(winPos.x + coverX, winPos.y + coverY);

@@ -1,10 +1,24 @@
-"""Библиотека пользователя VK: свои аудиозаписи, плейлисты и их содержимое."""
+"""Библиотека пользователя VK: свои аудиозаписи, плейлисты и их содержимое.
+
+Здесь же находится локальный постраничный кэш метаданных библиотеки VK.
+Кэш хранится отдельно для каждого аккаунта, читается без сети/авторизации и
+обновляется атомарно после каждой успешно полученной страницы.
+"""
 from __future__ import annotations
 
-from typing import Optional
+import bisect
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
 
 from .client import VKClient
 from .models import Playlist, SearchResult, Track
+
+LIBRARY_PAGE_SIZE = 100
+LIBRARY_CACHE_VERSION = 1
 
 
 class LibraryService:
@@ -22,3 +36,498 @@ class LibraryService:
 
     def lookup_track(self, track_id: str) -> Track:
         return self.client.lookup_track(track_id)
+
+
+def _normalize_entry(entry: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(entry, dict):
+        return None
+    raw_id = str(entry.get("id") or "").strip()
+    title = str(entry.get("title") or "").strip()
+    if not raw_id or not title:
+        return None
+    try:
+        owner_id = int(entry.get("owner_id"))
+        audio_id = int(entry.get("audio_id"))
+    except (TypeError, ValueError):
+        return None
+    duration: Optional[int]
+    try:
+        duration = int(entry["duration"]) if entry.get("duration") is not None else None
+    except (TypeError, ValueError):
+        duration = None
+    if duration is not None and duration <= 0:
+        duration = None
+    album = entry.get("album")
+    if not isinstance(album, str) or not album:
+        album = None
+    cover_url = entry.get("cover_url")
+    if not isinstance(cover_url, str) or not cover_url.startswith("https://"):
+        cover_url = None
+    fmt = entry.get("format")
+    if not isinstance(fmt, str) or not fmt:
+        fmt = None
+    bitrate: Optional[int]
+    try:
+        bitrate = int(entry["bitrate"]) if entry.get("bitrate") is not None else None
+    except (TypeError, ValueError):
+        bitrate = None
+    artist = entry.get("artist")
+    if not isinstance(artist, str) or not artist.strip():
+        artist = "Неизвестный исполнитель"
+    return {
+        "id": raw_id,
+        "owner_id": owner_id,
+        "audio_id": audio_id,
+        "artist": artist,
+        "title": title,
+        "duration": duration,
+        "album": album,
+        "cover_url": cover_url,
+        "format": fmt,
+        "bitrate": bitrate,
+        "available": bool(entry.get("available", False)),
+    }
+
+
+def _entry_from_track(track: Track) -> Optional[dict[str, Any]]:
+    if isinstance(track, dict):
+        return _normalize_entry(track)
+    try:
+        return _normalize_entry(track.public())
+    except Exception:
+        return None
+
+
+class LibraryCache:
+    """Постраничный JSON-кэш библиотеки одного VK-аккаунта.
+
+    Страницы хранятся под ключом фактического offset первой страницы. Это
+    позволяет пропускать промежуточные страницы (прыжок в конец списка) и всё
+    равно собирать срезы в стабильном порядке. Файл читается/пишется только
+    локально; сетевых вызовов здесь нет.
+    """
+
+    def __init__(self, data_dir: Path, account_id: int, page_size: int = LIBRARY_PAGE_SIZE) -> None:
+        self.data_dir = Path(data_dir)
+        self.account_id = int(account_id)
+        self.page_size = max(1, int(page_size))
+        self.path = self.data_dir / "library" / f"vk_library_{self.account_id}.json"
+        self._lock = threading.RLock()
+        self._signature: Optional[tuple[int, int]] = None
+        self._pages: dict[int, list[dict[str, Any]]] = {}
+        self._end_bound: Optional[int] = None
+        self._complete = False
+        self._total: Optional[int] = None
+        self._next_offset = 0
+        self._loaded_count = 0
+        self._updated_at = 0.0
+        self._cover_index: dict[str, str] = {}
+        self._load_if_needed()
+
+    # --- чтение/загрузка ---
+    def _stat_signature(self) -> Optional[tuple[int, int]]:
+        try:
+            st = self.path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+    def _reset_empty(self) -> None:
+        self._pages = {}
+        self._end_bound = None
+        self._complete = False
+        self._total = None
+        self._next_offset = 0
+        self._loaded_count = 0
+        self._updated_at = 0.0
+        self._cover_index = {}
+
+    def _load_if_needed(self) -> None:
+        with self._lock:
+            signature = self._stat_signature()
+            if signature == self._signature:
+                return
+            self._signature = signature
+            self._reset_empty()
+            if signature is None:
+                return
+            try:
+                raw = self.path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+            except Exception:
+                # Повреждённый кэш безопасно игнорируем: аудиофайлы и обложки
+                # лежат отдельно и остаются доступными.
+                return
+            if not isinstance(data, dict):
+                return
+            try:
+                version = int(data.get("version") or 0)
+                file_account = int(data.get("account_id"))
+            except (TypeError, ValueError):
+                return
+            if version != LIBRARY_CACHE_VERSION or file_account != self.account_id:
+                return
+            pages_raw = data.get("pages")
+            if not isinstance(pages_raw, dict):
+                return
+            pages: dict[int, list[dict[str, Any]]] = {}
+            for key, value in pages_raw.items():
+                try:
+                    start = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if start < 0 or not isinstance(value, list):
+                    continue
+                items: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                for raw_entry in value:
+                    entry = _normalize_entry(raw_entry)
+                    if entry is None or entry["id"] in seen:
+                        continue
+                    seen.add(entry["id"])
+                    items.append(entry)
+                if items:
+                    pages[start] = items
+            end_bound_raw = data.get("end_bound")
+            end_bound: Optional[int]
+            try:
+                end_bound = int(end_bound_raw) if end_bound_raw is not None else None
+            except (TypeError, ValueError):
+                end_bound = None
+            if end_bound is not None and end_bound < 0:
+                end_bound = None
+            try:
+                updated_at = float(data.get("updated_at") or 0.0)
+            except (TypeError, ValueError):
+                updated_at = 0.0
+            self._pages = pages
+            self._end_bound = end_bound
+            self._updated_at = updated_at
+            self._recompute_locked()
+
+    def _recompute_locked(self) -> None:
+        seen: set[str] = set()
+        cover_index: dict[str, str] = {}
+        intervals: list[tuple[int, int]] = []
+        for start, items in self._pages.items():
+            if not items:
+                continue
+            intervals.append((int(start), int(start) + len(items)))
+            for entry in items:
+                track_id = str(entry.get("id") or "")
+                if not track_id:
+                    continue
+                seen.add(track_id)
+                url = entry.get("cover_url")
+                if url and track_id not in cover_index:
+                    cover_index[track_id] = url
+        self._loaded_count = len(seen)
+        self._cover_index = cover_index
+        intervals.sort()
+        cursor = 0
+        for start, end in intervals:
+            if start > cursor:
+                break
+            if end > cursor:
+                cursor = end
+            if self._end_bound is not None and cursor >= self._end_bound:
+                cursor = self._end_bound
+                break
+        if self._end_bound is not None:
+            if cursor >= self._end_bound:
+                self._complete = True
+                self._total = self._end_bound
+                self._next_offset = self._end_bound
+            else:
+                self._complete = False
+                self._total = None
+                self._next_offset = cursor
+        else:
+            self._complete = False
+            self._total = None
+            self._next_offset = cursor
+
+    # --- запись ---
+    def _save_locked(self) -> None:
+        payload = {
+            "version": LIBRARY_CACHE_VERSION,
+            "account_id": self.account_id,
+            "page_size": self.page_size,
+            "complete": self._complete,
+            "total": self._total,
+            "end_bound": self._end_bound,
+            "next_offset": self._next_offset,
+            "loaded_count": self._loaded_count,
+            "updated_at": self._updated_at,
+            "pages": {str(offset): self._pages[offset] for offset in sorted(self._pages) if self._pages[offset]},
+        }
+        tmp: Optional[Path] = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.path)
+            tmp = None
+            self._signature = self._stat_signature()
+        except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def insert_page(self, offset: int, tracks: Any, *, terminal: bool = False) -> None:
+        offset = max(0, int(offset))
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in tracks or []:
+            entry = _entry_from_track(raw)
+            if entry is None or entry["id"] in seen:
+                continue
+            seen.add(entry["id"])
+            items.append(entry)
+        with self._lock:
+            self._load_if_needed()
+            if items:
+                self._pages[offset] = items
+            else:
+                self._pages.pop(offset, None)
+            if terminal:
+                candidate = offset + len(items)
+                if self._end_bound is None or candidate < self._end_bound:
+                    self._end_bound = candidate
+            self._updated_at = time.time()
+            self._recompute_locked()
+            self._save_locked()
+
+    def apply_incremental(self, fetched: Any, *, terminal: bool = False) -> dict[str, Any]:
+        """Пересобирает кэш из префикса, полученного с начала библиотеки.
+
+        Новые элементы встают в начало, старая совпавшая часть заменяется
+        порядком из сети, удалённые в просмотренном префиксе выпадают, а
+        нетронутый хвост сдвигается. При terminal=True переданный список
+        считается всей текущей библиотекой.
+        """
+        fetched_items: list[dict[str, Any]] = []
+        seen_fetched: set[str] = set()
+        for raw in fetched or []:
+            entry = _entry_from_track(raw)
+            if entry is None or entry["id"] in seen_fetched:
+                continue
+            seen_fetched.add(entry["id"])
+            fetched_items.append(entry)
+        n = len(fetched_items)
+        fetched_ids = {entry["id"] for entry in fetched_items}
+        with self._lock:
+            self._load_if_needed()
+            old_pages = {
+                int(start): [dict(entry) for entry in items]
+                for start, items in self._pages.items()
+                if items
+            }
+            old_end_bound = self._end_bound
+            old_pos_by_id: dict[str, int] = {}
+            old_entries: list[tuple[int, dict[str, Any]]] = []
+            for start in sorted(old_pages):
+                for index, entry in enumerate(old_pages[start]):
+                    track_id = str(entry.get("id") or "")
+                    if not track_id or track_id in old_pos_by_id:
+                        continue
+                    pos = start + index
+                    old_pos_by_id[track_id] = pos
+                    old_entries.append((pos, entry))
+            old_entries.sort(key=lambda item: item[0])
+            matched_positions = [
+                old_pos_by_id[entry["id"]]
+                for entry in fetched_items
+                if entry["id"] in old_pos_by_id
+            ]
+            lis_tail = -1
+            lis_len = 0
+            if matched_positions:
+                tails: list[int] = []
+                for pos in matched_positions:
+                    slot = bisect.bisect_left(tails, pos)
+                    if slot == len(tails):
+                        tails.append(pos)
+                    else:
+                        tails[slot] = pos
+                lis_tail = tails[-1]
+                lis_len = len(tails)
+            boundary = lis_tail
+            base_delta = n - (boundary + 1)
+            new_positions: dict[int, dict[str, Any]] = {
+                index: entry for index, entry in enumerate(fetched_items)
+            }
+            skipped_moved_suffix = 0
+            if terminal:
+                new_end_bound: Optional[int] = n
+            else:
+                for old_pos, entry in old_entries:
+                    if old_pos <= boundary:
+                        continue
+                    if entry["id"] in fetched_ids:
+                        skipped_moved_suffix += 1
+                        continue
+                    new_pos = old_pos + base_delta - skipped_moved_suffix
+                    if new_pos < n:
+                        continue
+                    new_positions[new_pos] = entry
+                if old_end_bound is None:
+                    new_end_bound = None
+                else:
+                    new_end_bound = max(
+                        0, old_end_bound + base_delta - skipped_moved_suffix)
+            new_pages: dict[int, list[dict[str, Any]]] = {}
+            sorted_positions = sorted(new_positions)
+            run: list[int] = []
+            runs: list[list[int]] = []
+            for pos in sorted_positions:
+                if run and pos == run[-1] + 1:
+                    run.append(pos)
+                else:
+                    if run:
+                        runs.append(run)
+                    run = [pos]
+            if run:
+                runs.append(run)
+            for positions in runs:
+                start = positions[0]
+                for offset in range(0, len(positions), self.page_size):
+                    chunk_positions = positions[offset:offset + self.page_size]
+                    page_start = start + offset
+                    new_pages[page_start] = [
+                        new_positions[pos] for pos in chunk_positions
+                    ]
+            changed = new_pages != old_pages or new_end_bound != old_end_bound
+            if terminal:
+                removed_ids = [tid for tid in old_pos_by_id if tid not in fetched_ids]
+            else:
+                removed_ids = [
+                    tid for tid, pos in old_pos_by_id.items()
+                    if pos <= boundary and tid not in fetched_ids
+                ]
+            added_ids = [
+                entry["id"] for entry in fetched_items if entry["id"] not in old_pos_by_id
+            ]
+            reordered = max(0, len(matched_positions) - lis_len)
+            if changed:
+                self._pages = new_pages
+                self._end_bound = new_end_bound
+                self._updated_at = time.time()
+                self._recompute_locked()
+                self._save_locked()
+            return {
+                "changed": bool(changed),
+                "added": len(added_ids),
+                "removed": len(removed_ids),
+                "reordered": reordered,
+                "added_count": len(added_ids),
+                "removed_count": len(removed_ids),
+                "reordered_count": reordered,
+                "loaded_count": int(self._loaded_count),
+                "complete": bool(self._complete),
+                "total": self._total,
+                "next_offset": int(self._next_offset),
+            }
+
+    def cached_ids(self) -> set[str]:
+        with self._lock:
+            self._load_if_needed()
+            ids: set[str] = set()
+            for items in self._pages.values():
+                for entry in items:
+                    track_id = str(entry.get("id") or "")
+                    if track_id:
+                        ids.add(track_id)
+            return ids
+
+    def contains_id(self, track_id: str) -> bool:
+        raw = str(track_id or "").strip()
+        if not raw:
+            return False
+        candidates = {raw}
+        if raw.startswith("vk_"):
+            candidates.add(raw[3:])
+        else:
+            candidates.add("vk_" + raw)
+        with self._lock:
+            self._load_if_needed()
+            for items in self._pages.values():
+                for entry in items:
+                    if str(entry.get("id") or "") in candidates:
+                        return True
+            return False
+
+    # --- чтение среза ---
+    def slice(self, offset: int, limit: int) -> tuple[list[dict[str, Any]], bool]:
+        offset = max(0, int(offset))
+        limit = max(1, int(limit))
+        with self._lock:
+            self._load_if_needed()
+            if self._end_bound is not None and offset >= self._end_bound:
+                return [], True
+            effective_end = offset + limit
+            if self._end_bound is not None:
+                effective_end = min(effective_end, self._end_bound)
+            if effective_end <= offset:
+                return [], True
+            intervals = sorted(
+                (start, start + len(items), items)
+                for start, items in self._pages.items()
+                if items
+            )
+            result: list[dict[str, Any]] = []
+            pos = offset
+            while pos < effective_end:
+                best: Optional[tuple[int, int, list[dict[str, Any]]]] = None
+                for start, end, items in intervals:
+                    if start <= pos < end and (best is None or start >= best[0]):
+                        best = (start, end, items)
+                if best is None:
+                    return result, False
+                start, end, items = best
+                take_end = min(end, effective_end)
+                result.extend(items[pos - start:take_end - start])
+                pos = take_end
+            return result, pos >= effective_end
+
+    def has_more(self, offset: int, returned: int) -> bool:
+        with self._lock:
+            self._load_if_needed()
+            end = int(offset) + max(0, int(returned))
+            if self._end_bound is not None and end >= self._end_bound:
+                return False
+            if self._complete:
+                return end < int(self._total or 0)
+            return True
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._load_if_needed()
+            return {
+                "account_id": self.account_id,
+                "page_size": self.page_size,
+                "loaded_count": self._loaded_count,
+                "total": self._total,
+                "complete": self._complete,
+                "next_offset": self._next_offset,
+                "updated_at": self._updated_at,
+                "end_bound": self._end_bound,
+            }
+
+    def cover_url(self, track_id: str) -> str:
+        raw = str(track_id or "")
+        if raw.startswith("vk_"):
+            raw = raw[3:]
+        if not raw:
+            return ""
+        with self._lock:
+            self._load_if_needed()
+            return self._cover_index.get(raw, "")
+
+    def exists(self) -> bool:
+        try:
+            return self.path.is_file()
+        except OSError:
+            return False

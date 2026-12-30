@@ -826,6 +826,335 @@ class VKSearchAndRateLimitTests(unittest.TestCase):
 
 
 
+class VKAuthStateRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.data_dir = Path(self._tmp.name)
+        self.service = VKService(data_dir=self.data_dir, diag=FakeDiag())
+        self.service.auth.has_session = lambda: True
+        self.service.auth.session_file = self.data_dir / "session.json"
+        self.service.auth.session_file.write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _set_active(self, account=42):
+        self.service._authenticated = True
+        self.service._account_id = account
+        self.service._user_name = f"VK ID {account}"
+        self.service._auth_checked = True
+        self.service._auth_message = "Аккаунт VK подключён"
+        self.service._session_expired = False
+
+    def test_stale_browser_login_after_logout_does_not_restore_state(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_login(callback, timeout=900, progress=None, cancel_event=None):
+            started.set()
+            release.wait(5)
+            return {"account_id": 77}
+
+        with patch.object(self.service.auth, "login", side_effect=fake_login):
+            self.service.start_browser_login()
+            worker = self.service._login_thread
+            self.assertTrue(started.wait(2))
+            state = self.service.logout()
+            self.assertEqual(state["message"], "Вы вышли из аккаунта VK")
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        state = self.service.status()
+        self.assertFalse(state["authenticated"])
+        self.assertIsNone(state["account_id"])
+        self.assertEqual(state["user"], "")
+        self.assertFalse(state["session_expired"])
+        self.assertEqual(state["message"], "Вы вышли из аккаунта VK")
+        self.assertIsNone(self.service.client.account_id)
+
+    def test_stale_auth_probe_after_logout_does_not_restore_state(self):
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        class GatedClient:
+            account_id = None
+
+            def authenticate(self):
+                started.set()
+                release.wait(5)
+                return 42
+
+            def close(self):
+                pass
+
+        self._set_active(11)
+        self.service.client = GatedClient()
+
+        def probe():
+            try:
+                self.service._ensure_authenticated()
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=probe, daemon=True)
+        worker.start()
+        self.assertTrue(started.wait(2))
+        self.service.logout()
+        release.set()
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(errors)
+        self.assertEqual(getattr(errors[0], "code", ""), "AUTH_CANCELLED")
+        state = self.service.status()
+        self.assertFalse(state["authenticated"])
+        self.assertIsNone(state["account_id"])
+        self.assertEqual(state["user"], "")
+        self.assertFalse(state["session_expired"])
+        self.assertEqual(state["message"], "Вы вышли из аккаунта VK")
+        self.assertIsNone(self.service.client.account_id)
+
+    def test_stale_import_after_logout_does_not_restore_or_save_session(self):
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        class GatedClient:
+            def __init__(self, auth, diag):
+                self.account_id = None
+
+            def authenticate(self):
+                started.set()
+                release.wait(5)
+                return 55
+
+            def close(self):
+                pass
+
+        def run_import():
+            try:
+                self.service.import_session("mock-session.dat")
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(self.service.auth, "import_session", return_value={}), \
+             patch.object(self.service.auth, "save_session") as save_session, \
+             patch("vk_music.service.VKClient", GatedClient):
+            worker = threading.Thread(target=run_import, daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(2))
+            self.service.logout()
+            release.set()
+            worker.join(2)
+            save_session.assert_not_called()
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(errors)
+        self.assertEqual(getattr(errors[0], "code", ""), "AUTH_CANCELLED")
+        state = self.service.status()
+        self.assertFalse(state["authenticated"])
+        self.assertIsNone(state["account_id"])
+        self.assertEqual(state["user"], "")
+        self.assertFalse(state["session_expired"])
+        self.assertEqual(state["message"], "Вы вышли из аккаунта VK")
+
+    def test_rate_limit_preserves_active_auth_and_enforces_cooldown(self):
+        self._set_active(42)
+
+        class ActiveClient:
+            account_id = 42
+
+            def authenticate(self):
+                raise AssertionError("network must not be called during cooldown")
+
+            def close(self):
+                pass
+
+        self.service.client = ActiveClient()
+        self.service._record_vk_error(VKError(
+            "RATE_LIMITED", "VK ограничил частоту запросов", stage="search",
+            http_status=429, retryable=True, details={"retry_after": 45}))
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertEqual(state["user"], "VK ID 42")
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["busy"])
+        self.assertGreater(state["retry_after"], 1.0)
+        self.assertLessEqual(state["retry_after"], 45.0)
+        with self.assertRaises(VKError) as ctx:
+            self.service._ensure_authenticated()
+        self.assertEqual(ctx.exception.code, "RATE_LIMITED")
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertFalse(state["session_expired"])
+
+    def test_network_timeout_preserves_active_hydrated_auth_and_cooldown(self):
+        self._set_active(42)
+        calls = 0
+
+        class TimeoutClient:
+            account_id = None
+
+            def authenticate(self):
+                nonlocal calls
+                calls += 1
+                raise VKError("TIMEOUT", "Таймаут запроса к VK", stage="auth", retryable=True)
+
+            def close(self):
+                pass
+
+        self.service.client = TimeoutClient()
+        with self.assertRaises(VKError) as ctx:
+            self.service._ensure_authenticated()
+        self.assertEqual(ctx.exception.code, "TIMEOUT")
+        self.assertEqual(calls, 1)
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertEqual(state["user"], "VK ID 42")
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["busy"])
+        self.assertGreater(state["retry_after"], 1.0)
+        with self.assertRaises(VKError) as second:
+            self.service._ensure_authenticated()
+        self.assertEqual(second.exception.code, "TIMEOUT")
+        self.assertEqual(calls, 1)
+        self.assertTrue(self.service.status()["authenticated"])
+
+    def test_search_429_preserves_active_auth_and_sets_cooldown(self):
+        self._set_active(42)
+
+        class RateLimitedClient:
+            account_id = 42
+
+            def search(self, *args, **kwargs):
+                raise VKError("RATE_LIMITED", "VK ограничил частоту запросов", stage="search",
+                              http_status=429, retryable=True, details={"retry_after": 30})
+
+            def authenticate(self):
+                raise AssertionError("network must not be called")
+
+            def close(self):
+                pass
+
+        self.service.client = RateLimitedClient()
+        with self.assertRaises(VKError) as ctx:
+            self.service.search("query")
+        self.assertEqual(ctx.exception.code, "RATE_LIMITED")
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["busy"])
+        self.assertGreater(state["retry_after"], 1.0)
+
+    def test_non_auth_error_with_vk_in_message_keeps_active_auth(self):
+        self._set_active(42)
+
+        class FailingClient:
+            account_id = 42
+
+            def search(self, *args, **kwargs):
+                raise VKError("SEARCH_FAILED", "VK вернул некорректный ответ поиска", stage="search")
+
+            def authenticate(self):
+                raise AssertionError("network must not be called")
+
+            def close(self):
+                pass
+
+        self.service.client = FailingClient()
+        with self.assertRaises(VKError):
+            self.service.search("query")
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertEqual(state["user"], "VK ID 42")
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(self.service._auth_stopped)
+        self.assertEqual(state["message"], "VK вернул некорректный ответ поиска")
+
+    def test_explicit_auth_failure_resets_and_marks_expired(self):
+        self._set_active(42)
+        self.service._record_vk_error(AuthRequired("Сессия истекла"))
+        state = self.service.status()
+        self.assertFalse(state["authenticated"])
+        self.assertIsNone(state["account_id"])
+        self.assertEqual(state["user"], "")
+        self.assertTrue(state["session_expired"])
+        self.assertFalse(state["busy"])
+        self.assertEqual(state["message"], "Сессия VK истекла. Выберите файл сессии заново.")
+
+    def test_probe_with_invalid_session_marks_expired_and_clears_active(self):
+        self._set_active(42)
+
+        class ExpiredClient:
+            account_id = None
+
+            def authenticate(self):
+                return None
+
+            def close(self):
+                pass
+
+        self.service.client = ExpiredClient()
+        with self.assertRaises(AuthRequired):
+            self.service._ensure_authenticated()
+        state = self.service.status()
+        self.assertFalse(state["authenticated"])
+        self.assertIsNone(state["account_id"])
+        self.assertEqual(state["user"], "")
+        self.assertTrue(state["session_expired"])
+        self.assertFalse(state["busy"])
+
+    def test_concurrent_probe_uses_single_authenticate_and_releases_busy(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        class GatedClient:
+            account_id = None
+
+            def authenticate(self):
+                nonlocal calls
+                calls += 1
+                started.set()
+                release.wait(5)
+                return 42
+
+            def close(self):
+                pass
+
+        self.service.client = GatedClient()
+        errors = []
+
+        def probe():
+            try:
+                self.service._ensure_authenticated()
+            except Exception as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=probe, daemon=True)
+        first.start()
+        self.assertTrue(started.wait(2))
+        self.assertTrue(self.service.status()["busy"])
+        second = threading.Thread(target=probe, daemon=True)
+        second.start()
+        time.sleep(0.05)
+        release.set()
+        first.join(2)
+        second.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(calls, 1)
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertFalse(state["busy"])
+
+
 class VKDefaultBrowserDetectionTests(unittest.TestCase):
     class FakeKey:
         def __enter__(self):

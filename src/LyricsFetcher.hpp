@@ -57,6 +57,15 @@ struct LyricsResult {
     std::vector<LyricAnnotation> annotations;
 };
 
+struct LyricsFetchCandidate {
+    LyricsResult result;
+    std::string title;
+    std::string artist;
+    std::string album;
+    float durationSec = 0.0f;
+    bool metadataTrusted = false; // Источник привязан к файлу трека (локальный LRC / тег / провайдер)
+};
+
 class LyricsFetcher {
 public:
     LyricsFetcher();
@@ -92,6 +101,11 @@ public:
     static LyricsRefreshOutcome classifyRefreshResult(const LyricsResult& previous,
                                                       const LyricsResult& candidate,
                                                       bool serviceError);
+    static bool selectBestLyricsCandidate(const std::vector<LyricsFetchCandidate>& candidates,
+                                          const std::string& title,
+                                          const std::string& artist,
+                                          int durationSec,
+                                          LyricsResult& outBest);
 
     // Ручной импорт: загрузка и парсинг текста по URL (Genius / LRCLIB / .lrc / обычная страница).
     static std::string fetchGeniusSearchJson(const std::string& query);

@@ -107,6 +107,8 @@ extern bool g_miniLyricsEnabled;
 extern bool g_edgeArrowsEnabled;
 extern bool g_autostartEnabled;
 extern bool g_minimizeToTray;
+extern bool g_autoDownloadNext;
+extern bool g_dontShowFirstDownloadHint;
 extern float g_settingsButtonGlow;
 extern double g_noticeUntil;
 

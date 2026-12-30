@@ -18,6 +18,8 @@ struct YmSearchResult {
     std::vector<YmTrack> tracks;
     std::string error;
     bool pending = false;
+    std::string errorCode;
+    int httpStatus = 0;
 };
 
 struct YmCompletedDownload {
@@ -28,6 +30,66 @@ struct YmCompletedDownload {
     std::string artist;
     std::string album;
     int duration = 0;
+    std::string error;
+};
+
+struct YmVkLibraryPage {
+    std::vector<YmTrack> tracks;
+    int offset = 0;
+    int limit = 0;
+    int loadedCount = 0;
+    int nextOffset = 0;
+    int accountId = 0;
+    int total = -1; // -1 = unknown
+    bool hasMore = false;
+    bool complete = false;
+    bool cacheMiss = false;
+    std::string source;
+    std::string error;
+    std::string errorCode;
+    std::string message;
+    int httpStatus = 0;
+    double retryAfter = 0.0;
+    bool sessionExpired = false;
+    bool authRequired = false;
+    bool vkStopped = false;
+};
+
+struct YmVkLibrarySyncInfo {
+    std::string status; // idle|running|done|cancelled|error
+    bool running = false;
+    bool complete = false;
+    bool alreadyRunning = false;
+    bool cancelling = false;
+    bool authRequired = false;
+    bool sessionExpired = false;
+    bool stopped = false;
+    int accountId = 0;
+    int nextOffset = 0;
+    int loadedCount = 0;
+    int total = -1; // -1 unknown
+    int pagesFetched = 0;
+    int pagesSkipped = 0;
+    std::string message;
+    std::string code;
+    double retryAfter = 0.0;
+    int httpStatus = 0;
+    std::string error;
+};
+
+struct YmVkLibraryStatus {
+    int accountId = 0;
+    int loadedCount = 0;
+    int total = -1;
+    int nextOffset = 0;
+    bool complete = false;
+    bool hasCache = false;
+    bool syncing = false;
+    bool stopped = false;
+    std::string lastCode;
+    std::string stoppedMessage;
+    YmVkLibrarySyncInfo sync;
+    int httpStatus = 0;
     std::string error;
 };
 
@@ -68,6 +130,13 @@ public:
     void cancelDownloadAsync(const std::string& trackId);
     int downloadProgress(const std::string& trackId) const; // -2 idle, -1 waiting for size, 0–95 percent
     std::vector<YmCompletedDownload> pollCompletedDownloads();
+
+    // VK библиотека (синхронные вызовы из рабочего потока, не из UI-потока)
+    YmVkLibraryPage fetchVkLibraryPage(int offset, int limit, bool allowNetwork = true, int timeoutMs = 20000);
+    YmVkLibrarySyncInfo startVkLibrarySync(int timeoutMs = 15000);
+    YmVkLibrarySyncInfo pollVkLibrarySync(int timeoutMs = 10000);
+    YmVkLibrarySyncInfo cancelVkLibrarySync(int timeoutMs = 10000);
+    YmVkLibraryStatus fetchVkLibraryStatus(int timeoutMs = 10000);
 
     // Вшивает обложку и/или текст в метаданные локального файла через мост.
     void tagLocalFileAsync(const std::wstring& audioPath,

@@ -423,6 +423,16 @@ class VKClient:
         except Exception:
             return None
 
+    def cached_track(self, track_id: str) -> Optional[Track]:
+        """Read-only lookup in the local metadata cache without auth or network."""
+        raw = str(track_id).strip()
+        if raw.startswith("vk_"):
+            raw = raw[3:]
+        if not re.fullmatch(r"-?\d+_\d+", raw):
+            return None
+        entry = self._cache_load().get(raw)
+        return self._track_from_entry(entry) if entry else None
+
     def lookup_track(self, track_id: str) -> Track:
         """Ищет трек по ID в локальном кэше, затем в своих аудиозаписях VK."""
         raw = str(track_id).strip()
@@ -761,7 +771,10 @@ class VKClient:
         return SearchResult(tracks=selected, total_returned=len(selected), next_offset=next_out, query=query.strip())
 
     # ---------- Свои аудиозаписи ----------
-    def my_tracks(self, limit: int = 50, offset: int = 0) -> SearchResult:
+    def my_tracks(self, limit: int = 50, offset: int = 0,
+                  cancel_event: Optional[threading.Event] = None) -> SearchResult:
+        if cancel_event is not None and cancel_event.is_set():
+            raise VKError("CANCELLED", "Запрос отменён", stage="library", retryable=False)
         account = self.require_auth()
         limit = max(1, min(int(limit), 500))
         offset = max(0, int(offset))
@@ -769,6 +782,8 @@ class VKClient:
         cursor = offset
         route = self.route or "desktop"
         while len(collected) < limit:
+            if cancel_event is not None and cancel_event.is_set():
+                raise VKError("CANCELLED", "Запрос отменён", stage="library", retryable=False)
             need = limit - len(collected)
             data: dict[str, str] = {
                 "act": "load_section", "owner_id": str(account), "playlist_id": "-1",
@@ -776,7 +791,7 @@ class VKClient:
                 "count": str(min(100, need)),
             }
             if route == "mobile":
-                value = self._post(MOBILE_AUDIO, data, "library")
+                value = self._post(MOBILE_AUDIO, data, "library", cancel_event=cancel_event)
                 try:
                     obj = value["data"][0]
                 except Exception:
@@ -786,7 +801,7 @@ class VKClient:
                     continue
             else:
                 data["al"] = "1"
-                value = self._post(DESKTOP_AUDIO, data, "library")
+                value = self._post(DESKTOP_AUDIO, data, "library", cancel_event=cancel_event)
                 try:
                     obj = value["payload"][1][0]
                 except Exception:

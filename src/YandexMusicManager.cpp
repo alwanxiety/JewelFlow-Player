@@ -63,8 +63,10 @@ static int findFreeLocalPort() {
 }
 
 static std::string httpRequestLocalUtf8(int port, const wchar_t* method, const std::wstring& pathAndQuery,
-                                        const std::string* body, int timeoutMs, const std::wstring& bridgeKey) {
+                                        const std::string* body, int timeoutMs, const std::wstring& bridgeKey,
+                                        int* statusOut = nullptr, bool readErrorBody = false) {
     std::string result;
+    if (statusOut) *statusOut = 0;
     HINTERNET hSession = WinHttpOpen(L"JewelFlow/1.0",
                                      WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
@@ -119,8 +121,9 @@ static std::string httpRequestLocalUtf8(int port, const wchar_t* method, const s
         DWORD statusSize = sizeof(statusCode);
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        if (statusOut) *statusOut = static_cast<int>(statusCode);
 
-        if (statusCode >= 200) {
+        if (statusCode >= 200 || (readErrorBody && statusCode >= 100)) {
             DWORD dwSize = 0;
             do {
                 dwSize = 0;
@@ -140,8 +143,11 @@ static std::string httpRequestLocalUtf8(int port, const wchar_t* method, const s
     return result;
 }
 
-static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, int timeoutMs, const std::wstring& bridgeKey) {
-    return httpRequestLocalUtf8(port, L"GET", pathAndQuery, nullptr, timeoutMs, bridgeKey);
+static std::string httpGetLocalUtf8(int port, const std::wstring& pathAndQuery, int timeoutMs,
+                                    const std::wstring& bridgeKey, int* statusOut = nullptr,
+                                    bool readErrorBody = false) {
+    return httpRequestLocalUtf8(port, L"GET", pathAndQuery, nullptr, timeoutMs, bridgeKey,
+                                statusOut, readErrorBody);
 }
 
 static std::string httpPostLocalUtf8(int port, const std::wstring& pathAndQuery, const std::string& body,
@@ -270,6 +276,30 @@ static bool extractJsonBool(const std::string& json, const std::string& fieldNam
     return false;
 }
 
+static double extractJsonDouble(const std::string& json, const std::string& fieldName, size_t startPos = 0) {
+    std::string pattern = "\"" + fieldName + "\"";
+    size_t pos = json.find(pattern, startPos);
+    if (pos == std::string::npos) return 0.0;
+    size_t colon = json.find(':', pos + pattern.size());
+    if (colon == std::string::npos) return 0.0;
+    size_t numStart = colon + 1;
+    while (numStart < json.size() && (json[numStart] == ' ' || json[numStart] == '\t' ||
+                                      json[numStart] == '\r' || json[numStart] == '\n')) {
+        numStart++;
+    }
+    if (numStart >= json.size()) return 0.0;
+    try {
+        return std::stod(json.substr(numStart));
+    } catch (...) {
+        return 0.0;
+    }
+}
+
+static long long steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 static std::vector<std::string> extractJsonObjects(const std::string& json) {
     std::vector<std::string> objects;
     size_t arrayStart = json.find('[');
@@ -292,7 +322,7 @@ static std::vector<std::string> extractJsonObjects(const std::string& json) {
                 if (depth == 0 && objStart != std::string::npos) {
                     objects.push_back(json.substr(objStart, i - objStart + 1));
                     objStart = std::string::npos;
-                    if (objects.size() >= 50) break;
+                    if (objects.size() >= 512) break;
                 }
             } else if (c == ']' && depth == 0) {
                 break;
@@ -300,6 +330,132 @@ static std::vector<std::string> extractJsonObjects(const std::string& json) {
         }
     }
     return objects;
+}
+
+static bool extractJsonValueStart(const std::string& json, const std::string& fieldName, size_t& valuePos) {
+    const std::string pattern = "\"" + fieldName + "\"";
+    const size_t pos = json.find(pattern);
+    if (pos == std::string::npos) return false;
+    const size_t colon = json.find(':', pos + pattern.size());
+    if (colon == std::string::npos) return false;
+    size_t p = colon + 1;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) {
+        p++;
+    }
+    if (p >= json.size()) return false;
+    valuePos = p;
+    return true;
+}
+
+static bool extractJsonNullableInt(const std::string& json, const std::string& fieldName, int& out) {
+    size_t pos = 0;
+    if (!extractJsonValueStart(json, fieldName, pos)) return false;
+    if (json.compare(pos, 4, "null") == 0) return false;
+    try {
+        out = std::stoi(json.substr(pos));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static std::vector<std::string> extractJsonObjectArrayField(const std::string& json, const std::string& fieldName) {
+    std::vector<std::string> objects;
+    size_t valuePos = 0;
+    if (!extractJsonValueStart(json, fieldName, valuePos)) return objects;
+    if (json[valuePos] != '[') return objects;
+    int depth = 0;
+    bool inString = false;
+    size_t objStart = std::string::npos;
+    for (size_t i = valuePos; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '"' && !isEscapedAt(json, i)) {
+            inString = !inString;
+        } else if (!inString) {
+            if (c == '{') {
+                if (depth == 0) objStart = i;
+                depth++;
+            } else if (c == '}') {
+                if (depth > 0) {
+                    depth--;
+                    if (depth == 0 && objStart != std::string::npos) {
+                        objects.push_back(json.substr(objStart, i - objStart + 1));
+                        objStart = std::string::npos;
+                        if (objects.size() >= 512) break;
+                    }
+                }
+            } else if (c == ']' && depth == 0) {
+                break;
+            }
+        }
+    }
+    return objects;
+}
+
+static std::string extractJsonObjectField(const std::string& json, const std::string& fieldName) {
+    size_t valuePos = 0;
+    if (!extractJsonValueStart(json, fieldName, valuePos)) return "";
+    if (json[valuePos] != '{') return "";
+    int depth = 0;
+    bool inString = false;
+    for (size_t i = valuePos; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '"' && !isEscapedAt(json, i)) {
+            inString = !inString;
+        } else if (!inString) {
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) return json.substr(valuePos, i - valuePos + 1);
+            }
+        }
+    }
+    return "";
+}
+
+static YmVkLibrarySyncInfo parseVkSyncInfo(const std::string& json, int httpStatus) {
+    YmVkLibrarySyncInfo info;
+    info.httpStatus = httpStatus;
+    if (json.empty()) {
+        info.error = "Нет ответа от локального моста VK";
+        return info;
+    }
+    info.status = extractJsonString(json, "status");
+    info.running = extractJsonBool(json, "running");
+    info.complete = extractJsonBool(json, "complete");
+    info.alreadyRunning = extractJsonBool(json, "already_running");
+    info.cancelling = extractJsonBool(json, "cancelling");
+    info.authRequired = extractJsonBool(json, "auth_required");
+    info.sessionExpired = extractJsonBool(json, "session_expired") || extractJsonBool(json, "vk_session_expired");
+    info.stopped = extractJsonBool(json, "stopped") || extractJsonBool(json, "vk_stopped");
+    info.accountId = extractJsonInt(json, "account_id");
+    info.nextOffset = extractJsonInt(json, "next_offset");
+    info.loadedCount = extractJsonInt(json, "loaded_count");
+    int total = 0;
+    info.total = extractJsonNullableInt(json, "total", total) ? total : -1;
+    info.pagesFetched = extractJsonInt(json, "pages_fetched");
+    info.pagesSkipped = extractJsonInt(json, "pages_skipped");
+    info.message = extractJsonString(json, "message");
+    if (info.message.empty()) info.message = extractJsonString(json, "vk_stopped_message");
+    info.code = extractJsonString(json, "code");
+    if (info.code.empty()) info.code = extractJsonString(json, "vk_last_code");
+    if (info.code == "VK_STOPPED") info.stopped = true;
+    info.retryAfter = extractJsonDouble(json, "retry_after");
+
+    const std::string errorField = extractJsonString(json, "error");
+    if (!errorField.empty() || info.status == "error" || httpStatus >= 400) {
+        if (!info.message.empty()) info.error = info.message;
+        else if (!errorField.empty()) info.error = errorField;
+        else if (info.code == "VK_STOPPED") info.error = "VK ограничил доступ к музыке";
+        else if (info.code == "AUTH_REQUIRED" || httpStatus == 401) info.error = "Требуется авторизация VK";
+        else if (info.code == "RATE_LIMITED" || httpStatus == 429) info.error = "VK временно ограничил частоту запросов. Повторите позже.";
+        else info.error = "Не удалось синхронизировать библиотеку VK";
+    }
+    if (info.status.empty() && info.error.empty()) {
+        info.error = "Некорректный ответ локального моста VK";
+    }
+    return info;
 }
 
 bool processStillRunning(DWORD pid) {
@@ -461,6 +617,9 @@ struct YandexMusicManager::Impl {
     std::atomic<bool> isVkAuthBusy{false};
     std::atomic<bool> isVkSessionExpired{false};
     std::atomic<uint64_t> authEpoch{0};
+    std::atomic<uint64_t> vkAuthEpoch{0};
+    std::atomic<long long> vkCooldownUntilMs{0};
+    bool vkLocalAuthActive = false;
     mutable std::mutex authMutex;
 
     std::atomic<uint64_t> searchSeq{0};
@@ -667,6 +826,7 @@ struct YandexMusicManager::Impl {
 
     void queryStatusDirect() {
         const uint64_t epoch = authEpoch.load();
+        const uint64_t vkEpoch = vkAuthEpoch.load();
         std::string json = httpGetLocalUtf8(bridgePort, L"/status", 100, bridgeKey);
         if (!json.empty()) {
             isBridgeRunning.store(true);
@@ -677,6 +837,7 @@ struct YandexMusicManager::Impl {
             std::string vkMessage = extractJsonString(json, "vk_message");
             bool vkBusy = extractJsonBool(json, "vk_busy");
             bool vkExpired = extractJsonBool(json, "vk_session_expired");
+            const double vkRetryAfter = extractJsonDouble(json, "vk_retry_after");
             {
                 std::lock_guard<std::mutex> lock(authMutex);
                 if (authEpoch.load() == epoch) {
@@ -688,11 +849,18 @@ struct YandexMusicManager::Impl {
                         authMessage = "";
                     }
                 }
-                isVkAuthenticated = vkAuth;
-                vkUserName = vkUser;
-                vkAuthMessage = vkMessage;
-                isVkAuthBusy = vkBusy;
-                isVkSessionExpired = vkExpired;
+                if (vkAuthEpoch.load() == vkEpoch && !vkLocalAuthActive) {
+                    isVkAuthenticated = vkAuth;
+                    vkUserName = vkUser;
+                    vkAuthMessage = vkMessage;
+                    isVkAuthBusy = vkBusy;
+                    isVkSessionExpired = vkExpired;
+                    if (vkRetryAfter > 0.0) {
+                        const long long untilMs = steadyNowMs() +
+                            static_cast<long long>(vkRetryAfter * 1000.0);
+                        if (untilMs > vkCooldownUntilMs.load()) vkCooldownUntilMs.store(untilMs);
+                    }
+                }
             }
         }
     }
@@ -822,62 +990,99 @@ bool YandexMusicManager::isVkSessionExpired() const {
 void YandexMusicManager::importVkSessionAsync(const std::wstring& sessionPath,
                                               std::function<void(bool, const std::string&)> onDone) {
     if (!m_impl) return;
-    m_impl->isVkAuthBusy = true;
+    uint64_t epoch;
     {
         std::lock_guard<std::mutex> lock(m_impl->authMutex);
+        epoch = m_impl->vkAuthEpoch.fetch_add(1) + 1;
+        m_impl->vkLocalAuthActive = true;
+        m_impl->isVkAuthBusy = true;
         m_impl->vkAuthMessage = "Проверка файла сессии VK...";
+        m_impl->vkCooldownUntilMs.store(0);
     }
-    m_impl->runAsync([this, sessionPath, onDone]() {
+    m_impl->runAsync([this, sessionPath, onDone, epoch]() {
         const std::string encoded = urlEncodeUtf8(MetadataParser::wideToUtf8(sessionPath));
         const std::wstring path = L"/vk/auth?path=" + MetadataParser::utf8ToWide(encoded);
-        const std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 20000, m_impl->bridgeKey);
+        int httpStatus = 0;
+        const std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, 20000,
+                                                   m_impl->bridgeKey, &httpStatus, true);
         bool success = false;
+        bool stale = false;
         std::string msg;
-        if (!resp.empty()) {
-            if (extractJsonString(resp, "status") == "ok") {
-                success = true;
-                const bool auth = extractJsonBool(resp, "authenticated");
-                const std::string user = extractJsonString(resp, "user");
-                {
-                    std::lock_guard<std::mutex> lock(m_impl->authMutex);
+        {
+            std::lock_guard<std::mutex> lock(m_impl->authMutex);
+            if (m_impl->vkAuthEpoch.load() != epoch) {
+                stale = true;
+            } else if (!resp.empty()) {
+                if (extractJsonString(resp, "status") == "ok") {
+                    success = true;
+                    const bool auth = extractJsonBool(resp, "authenticated");
+                    const std::string user = extractJsonString(resp, "user");
                     m_impl->isVkAuthenticated = auth;
                     m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
                     m_impl->vkUserName = user;
                     m_impl->vkAuthMessage = auth
                         ? ("Успешно авторизован VK как: " + (user.empty() ? std::string("аккаунт VK") : user))
                         : "Не удалось подтвердить сессию VK";
+                    if (auth) {
+                        m_impl->isVkSessionExpired = false;
+                        m_impl->vkCooldownUntilMs.store(0);
+                    }
                     msg = m_impl->vkAuthMessage;
-                }
-            } else {
-                std::string err = extractJsonString(resp, "message");
-                if (err.empty()) err = "Не удалось авторизоваться VK";
-                {
-                    std::lock_guard<std::mutex> lock(m_impl->authMutex);
+                } else {
+                    std::string err = extractJsonString(resp, "message");
+                    if (err.empty()) err = "Не удалось авторизоваться VK";
+                    if (extractJsonBool(resp, "vk_session_expired") ||
+                        extractJsonBool(resp, "session_expired")) {
+                        m_impl->isVkAuthenticated = false;
+                        m_impl->isVkSessionExpired = true;
+                        m_impl->vkUserName.clear();
+                    }
                     m_impl->vkAuthMessage = err;
                     msg = err;
                 }
+                m_impl->vkLocalAuthActive = false;
+                m_impl->isVkAuthBusy = false;
+            } else {
+                msg = "Нет ответа от локального моста VK Music (127.0.0.1:" +
+                      std::to_string(m_impl->bridgePort) + ")";
+                m_impl->vkAuthMessage = msg;
+                m_impl->vkLocalAuthActive = false;
+                m_impl->isVkAuthBusy = false;
             }
-        } else {
-            msg = "Нет ответа от локального моста VK Music (127.0.0.1:" +
-                  std::to_string(m_impl->bridgePort) + ")";
-            std::lock_guard<std::mutex> lock(m_impl->authMutex);
-            m_impl->vkAuthMessage = msg;
         }
-        m_impl->isVkAuthBusy = false;
+        if (stale) msg = "Импорт сессии VK отменён";
         if (onDone) onDone(success, msg);
     });
 }
 
 void YandexMusicManager::logoutVkAsync(std::function<void()> onDone) {
     if (!m_impl) return;
-    m_impl->runAsync([this, onDone]() {
+    uint64_t epoch;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->authMutex);
+        epoch = m_impl->vkAuthEpoch.fetch_add(1) + 1;
+        m_impl->vkLocalAuthActive = true;
+        m_impl->isVkAuthenticated = false;
+        m_impl->isVkSessionExpired = false;
+        m_impl->isVkAuthBusy = false;
+        m_impl->vkUserName.clear();
+        m_impl->vkAuthMessage = "Вы вышли из аккаунта VK";
+        m_impl->vkCooldownUntilMs.store(0);
+    }
+    m_impl->runAsync([this, onDone, epoch]() {
         httpGetLocalUtf8(m_impl->bridgePort, L"/vk/logout", 5000, m_impl->bridgeKey);
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
-            m_impl->isVkAuthenticated = false;
-            m_impl->isVkSessionExpired = false;
-            m_impl->vkUserName.clear();
-            m_impl->vkAuthMessage = "Вы вышли из аккаунта VK";
+            if (m_impl->vkAuthEpoch.load() == epoch) {
+                m_impl->vkAuthEpoch.fetch_add(1);
+                m_impl->vkLocalAuthActive = false;
+                m_impl->isVkAuthenticated = false;
+                m_impl->isVkSessionExpired = false;
+                m_impl->isVkAuthBusy = false;
+                m_impl->vkUserName.clear();
+                m_impl->vkAuthMessage = "Вы вышли из аккаунта VK";
+                m_impl->vkCooldownUntilMs.store(0);
+            }
         }
         if (onDone) onDone();
     });
@@ -885,65 +1090,122 @@ void YandexMusicManager::logoutVkAsync(std::function<void()> onDone) {
 
 void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool success, const std::string& msg)> onDone) {
     if (!m_impl) return;
-    m_impl->isVkAuthBusy = true;
+    uint64_t epoch;
     {
         std::lock_guard<std::mutex> lock(m_impl->authMutex);
+        epoch = m_impl->vkAuthEpoch.fetch_add(1) + 1;
+        m_impl->vkLocalAuthActive = true;
+        m_impl->isVkAuthBusy = true;
         m_impl->vkAuthMessage = "Открываю окно входа VK...";
+        m_impl->vkCooldownUntilMs.store(0);
     }
-    m_impl->runAsync([this, onDone]() {
+    m_impl->runAsync([this, onDone, epoch]() {
         if (ensureEmbeddedPlaywrightRuntime(&m_impl->shutdownRequested).empty()) {
             std::string msg = "Не удалось подготовить компонент входа VK";
+            bool stale = false;
             {
                 std::lock_guard<std::mutex> lock(m_impl->authMutex);
-                m_impl->vkAuthMessage = msg;
+                if (m_impl->vkAuthEpoch.load() != epoch) {
+                    stale = true;
+                } else {
+                    m_impl->vkAuthMessage = msg;
+                    m_impl->isVkAuthBusy = false;
+                    m_impl->vkLocalAuthActive = false;
+                }
             }
-            m_impl->isVkAuthBusy = false;
-            if (onDone) onDone(false, msg);
+            if (onDone) onDone(false, stale ? "Вход VK отменён" : msg);
             return;
         }
-        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, L"/vk/login", 15000, m_impl->bridgeKey);
+        bool stale = false;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->authMutex);
+            stale = (m_impl->vkAuthEpoch.load() != epoch);
+        }
+        if (stale) {
+            if (onDone) onDone(false, "Вход VK отменён");
+            return;
+        }
+        int httpStatus = 0;
+        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, L"/vk/login", 15000,
+                                             m_impl->bridgeKey, &httpStatus, true);
         bool started = !resp.empty() && extractJsonString(resp, "status") == "ok";
         if (!started) {
             std::string msg = extractJsonString(resp, "message");
             if (msg.empty()) {
                 msg = resp.empty() ? "Нет ответа от локального моста VK" : "Не удалось запустить вход VK через браузер";
             }
+            stale = false;
             {
                 std::lock_guard<std::mutex> lock(m_impl->authMutex);
-                m_impl->vkAuthMessage = msg;
+                if (m_impl->vkAuthEpoch.load() != epoch) {
+                    stale = true;
+                } else {
+                    m_impl->vkAuthMessage = msg;
+                    m_impl->isVkAuthBusy = false;
+                    m_impl->vkLocalAuthActive = false;
+                }
             }
-            m_impl->isVkAuthBusy = false;
-            if (onDone) onDone(false, msg);
+            if (onDone) onDone(false, stale ? "Вход VK отменён" : msg);
             return;
         }
         bool authenticated = extractJsonBool(resp, "authenticated");
         std::string user = extractJsonString(resp, "user");
         std::string statusMsg = extractJsonString(resp, "message");
         bool busy = extractJsonBool(resp, "busy");
+        stale = false;
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
-            m_impl->isVkAuthenticated = authenticated;
-            m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
-            m_impl->vkUserName = user;
-            if (!statusMsg.empty()) m_impl->vkAuthMessage = statusMsg;
+            if (m_impl->vkAuthEpoch.load() != epoch) {
+                stale = true;
+            } else {
+                m_impl->isVkAuthenticated = authenticated;
+                m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
+                m_impl->vkUserName = user;
+                if (!statusMsg.empty()) m_impl->vkAuthMessage = statusMsg;
+                m_impl->isVkAuthBusy = true;
+            }
+        }
+        if (stale) {
+            if (onDone) onDone(false, "Вход VK отменён");
+            return;
         }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(15);
         while (!m_impl->shutdownRequested && busy && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             if (m_impl->shutdownRequested) break;
-            std::string st = httpGetLocalUtf8(m_impl->bridgePort, L"/status", 500, m_impl->bridgeKey);
-            if (st.empty()) continue;
-            authenticated = extractJsonBool(st, "vk_authenticated");
-            user = extractJsonString(st, "vk_user");
-            statusMsg = extractJsonString(st, "vk_message");
-            busy = extractJsonBool(st, "vk_busy");
             {
                 std::lock_guard<std::mutex> lock(m_impl->authMutex);
+                if (m_impl->vkAuthEpoch.load() != epoch) {
+                    stale = true;
+                    break;
+                }
+            }
+            std::string st = httpGetLocalUtf8(m_impl->bridgePort, L"/status", 500, m_impl->bridgeKey);
+            if (st.empty()) continue;
+            const bool nextAuth = extractJsonBool(st, "vk_authenticated");
+            const std::string nextUser = extractJsonString(st, "vk_user");
+            const std::string nextMsg = extractJsonString(st, "vk_message");
+            const bool nextBusy = extractJsonBool(st, "vk_busy");
+            {
+                std::lock_guard<std::mutex> lock(m_impl->authMutex);
+                if (m_impl->vkAuthEpoch.load() != epoch) {
+                    stale = true;
+                    break;
+                }
+                authenticated = nextAuth;
+                user = nextUser;
+                statusMsg = nextMsg;
+                busy = nextBusy;
                 m_impl->isVkAuthenticated = authenticated;
                 m_impl->isVkSessionExpired = extractJsonBool(st, "vk_session_expired");
                 m_impl->vkUserName = user;
                 if (!statusMsg.empty()) m_impl->vkAuthMessage = statusMsg;
+                m_impl->isVkAuthBusy = true;
             }
+        }
+        if (stale) {
+            if (onDone) onDone(false, "Вход VK отменён");
+            return;
         }
         if (busy) {
             statusMsg = "Время ожидания входа VK истекло";
@@ -954,24 +1216,57 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
         }
         {
             std::lock_guard<std::mutex> lock(m_impl->authMutex);
-            m_impl->isVkAuthenticated = authenticated;
-            if (authenticated) m_impl->isVkSessionExpired = false;
-            m_impl->vkUserName = user;
-            m_impl->vkAuthMessage = statusMsg;
+            if (m_impl->vkAuthEpoch.load() != epoch) {
+                stale = true;
+            } else {
+                m_impl->isVkAuthenticated = authenticated;
+                if (authenticated) {
+                    m_impl->isVkSessionExpired = false;
+                    m_impl->vkCooldownUntilMs.store(0);
+                }
+                m_impl->vkUserName = user;
+                m_impl->vkAuthMessage = statusMsg;
+                m_impl->isVkAuthBusy = false;
+                m_impl->vkLocalAuthActive = false;
+            }
         }
-        m_impl->isVkAuthBusy = false;
+        if (stale) {
+            if (onDone) onDone(false, "Вход VK отменён");
+            return;
+        }
         if (onDone) onDone(authenticated, statusMsg);
     });
 }
 
 void YandexMusicManager::cancelVkBrowserLoginAsync() {
     if (!m_impl) return;
+    uint64_t epoch;
     {
         std::lock_guard<std::mutex> lock(m_impl->authMutex);
+        epoch = m_impl->vkAuthEpoch.fetch_add(1) + 1;
+        m_impl->vkLocalAuthActive = true;
+        m_impl->isVkAuthBusy = false;
         m_impl->vkAuthMessage = "Отмена входа VK...";
     }
-    m_impl->runAsync([this]() {
-        httpGetLocalUtf8(m_impl->bridgePort, L"/vk/login/cancel", 5000, m_impl->bridgeKey);
+    m_impl->runAsync([this, epoch]() {
+        int httpStatus = 0;
+        const std::string resp = httpGetLocalUtf8(m_impl->bridgePort, L"/vk/login/cancel", 5000,
+                                                   m_impl->bridgeKey, &httpStatus, true);
+        {
+            std::lock_guard<std::mutex> lock(m_impl->authMutex);
+            if (m_impl->vkAuthEpoch.load() == epoch) {
+                m_impl->vkLocalAuthActive = false;
+                m_impl->isVkAuthBusy = false;
+                std::string msg = extractJsonString(resp, "message");
+                if (msg.empty()) msg = "Вход отменён";
+                if (!resp.empty() && extractJsonString(resp, "status") == "ok") {
+                    m_impl->isVkAuthenticated = extractJsonBool(resp, "authenticated");
+                    m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
+                    m_impl->vkUserName = extractJsonString(resp, "user");
+                }
+                m_impl->vkAuthMessage = msg;
+            }
+        }
     });
 }
 
@@ -1100,6 +1395,19 @@ void YandexMusicManager::searchAsync(const std::string& query, bool soundCloud, 
         }
         if (m_impl->shutdownRequested || seq != m_impl->searchSeq) return;
 
+        if (vkMusic) {
+            const long long untilMs = m_impl->vkCooldownUntilMs.load();
+            if (untilMs > 0 && steadyNowMs() < untilMs) {
+                std::lock_guard<std::mutex> lock(m_impl->searchMutex);
+                if (seq == m_impl->searchSeq) {
+                    m_impl->searchResult = std::make_shared<const YmSearchResult>(YmSearchResult{
+                        {}, "VK временно ограничил частоту запросов. Повторите позже.", false,
+                        "RATE_LIMITED", 429});
+                }
+                return;
+            }
+        }
+
         std::string encoded = urlEncodeUtf8(query);
         std::wstring path;
         if (vkMusic) {
@@ -1108,7 +1416,11 @@ void YandexMusicManager::searchAsync(const std::string& query, bool soundCloud, 
             path = (soundCloud ? L"/soundcloud/search?q=" : L"/search?q=") + MetadataParser::utf8ToWide(encoded);
         }
         const int timeoutMs = vkMusic ? 45000 : (soundCloud ? 90000 : 26000);
-        std::string resp = httpGetLocalUtf8(m_impl->bridgePort, path, timeoutMs, m_impl->bridgeKey);
+        const uint64_t vkEpoch = m_impl->vkAuthEpoch.load();
+        int httpStatus = 0;
+        std::string resp = vkMusic
+            ? httpGetLocalUtf8(m_impl->bridgePort, path, timeoutMs, m_impl->bridgeKey, &httpStatus, true)
+            : httpGetLocalUtf8(m_impl->bridgePort, path, timeoutMs, m_impl->bridgeKey);
 
         if (seq != m_impl->searchSeq) {
             // Устаревший запрос — игнорируем
@@ -1117,6 +1429,7 @@ void YandexMusicManager::searchAsync(const std::string& query, bool soundCloud, 
 
         std::vector<YmTrack> parsedTracks;
         std::string error;
+        std::string errorCode;
         if (!resp.empty() && resp[0] == '[') {
             auto objs = extractJsonObjects(resp);
             parsedTracks.reserve(objs.size());
@@ -1138,12 +1451,26 @@ void YandexMusicManager::searchAsync(const std::string& query, bool soundCloud, 
         } else {
             error = extractJsonString(resp, "message");
             if (error.empty()) error = "Нет ответа от локального моста поиска";
+            if (vkMusic) {
+                errorCode = extractJsonString(resp, "code");
+                if (errorCode == "RATE_LIMITED") {
+                    const double retryAfter = extractJsonDouble(resp, "retry_after");
+                    if (retryAfter > 0.0 && m_impl->vkAuthEpoch.load() == vkEpoch) {
+                        const long long untilMs = steadyNowMs() +
+                            static_cast<long long>(retryAfter * 1000.0);
+                        if (untilMs > m_impl->vkCooldownUntilMs.load()) {
+                            m_impl->vkCooldownUntilMs.store(untilMs);
+                        }
+                    }
+                }
+            }
         }
 
         std::lock_guard<std::mutex> lock(m_impl->searchMutex);
         if (seq == m_impl->searchSeq) {
             m_impl->searchResult = std::make_shared<const YmSearchResult>(YmSearchResult{
-                std::move(parsedTracks), std::move(error), false});
+                std::move(parsedTracks), std::move(error), false,
+                std::move(errorCode), vkMusic ? httpStatus : 0});
         }
     });
 }
@@ -1312,6 +1639,177 @@ std::vector<YmCompletedDownload> YandexMusicManager::pollCompletedDownloads() {
     std::vector<YmCompletedDownload> result = std::move(m_impl->completedDownloads);
     m_impl->completedDownloads.clear();
     return result;
+}
+
+YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bool allowNetwork, int timeoutMs) {
+    YmVkLibraryPage page;
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        page.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return page;
+    }
+
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    std::wstring path = L"/vk/library/page?offset=" + std::to_wstring(offset) +
+                        L"&limit=" + std::to_wstring(limit);
+    if (!allowNetwork) path += L"&cache_only=1";
+
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, path, timeoutMs, bridgeKey, &httpStatus, true);
+    page.httpStatus = httpStatus;
+    if (resp.empty()) {
+        page.error = "Нет ответа от локального моста VK";
+        return page;
+    }
+
+    const std::string status = extractJsonString(resp, "status");
+    const std::string errorField = extractJsonString(resp, "error");
+    std::string message = extractJsonString(resp, "message");
+    const std::string vkStoppedMessage = extractJsonString(resp, "vk_stopped_message");
+    const std::string vkLastCode = extractJsonString(resp, "vk_last_code");
+    const std::string code = extractJsonString(resp, "code");
+    if (message.empty()) message = vkStoppedMessage;
+    if (message.empty()) message = errorField;
+
+    page.errorCode = code;
+    page.retryAfter = extractJsonDouble(resp, "retry_after");
+    page.sessionExpired = extractJsonBool(resp, "session_expired") || extractJsonBool(resp, "vk_session_expired");
+    page.authRequired = extractJsonBool(resp, "auth_required");
+    page.vkStopped = extractJsonBool(resp, "vk_stopped") || code == "VK_STOPPED" || vkLastCode == "VK_STOPPED";
+    page.cacheMiss = extractJsonBool(resp, "cache_miss");
+    page.message = message;
+
+    if (status != "ok") {
+        std::string err = message;
+        if (err.empty()) {
+            if (page.vkStopped || code == "VK_STOPPED") err = "VK ограничил доступ к музыке";
+            else if (code == "AUTH_REQUIRED" || httpStatus == 401 || page.sessionExpired) err = "Требуется авторизация VK";
+            else if (code == "RATE_LIMITED" || httpStatus == 429) err = "VK временно ограничил частоту запросов. Повторите позже.";
+            else err = "Не удалось загрузить библиотеку VK";
+        }
+        page.error = err;
+        page.message = err;
+        return page;
+    }
+
+    int parsed = 0;
+    page.offset = extractJsonNullableInt(resp, "offset", parsed) ? parsed : offset;
+    page.limit = extractJsonNullableInt(resp, "limit", parsed) ? parsed : limit;
+    page.total = extractJsonNullableInt(resp, "total", parsed) ? parsed : -1;
+    page.loadedCount = extractJsonInt(resp, "loaded_count");
+    page.hasMore = extractJsonBool(resp, "has_more");
+    page.complete = extractJsonBool(resp, "complete");
+    page.source = extractJsonString(resp, "source");
+    page.accountId = extractJsonInt(resp, "account_id");
+
+    auto items = extractJsonObjectArrayField(resp, "items");
+    if (items.empty()) items = extractJsonObjectArrayField(resp, "tracks");
+    page.tracks.reserve(items.size());
+    for (const auto& item : items) {
+        YmTrack track;
+        track.id = extractJsonString(item, "id");
+        if (track.id.empty()) continue;
+        track.title = extractJsonString(item, "title");
+        track.artist = extractJsonString(item, "artist");
+        track.album = extractJsonString(item, "album");
+        track.duration = extractJsonInt(item, "duration");
+        if (extractJsonBool(item, "has_thumbnail")) {
+            track.thumbnailKey = L"ym:" + MetadataParser::utf8ToWide(track.id);
+        }
+        page.tracks.push_back(std::move(track));
+    }
+    if (extractJsonNullableInt(resp, "next_offset", parsed)) {
+        page.nextOffset = parsed;
+    } else {
+        page.nextOffset = page.offset + static_cast<int>(page.tracks.size());
+    }
+    return page;
+}
+
+YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs) {
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        YmVkLibrarySyncInfo info;
+        info.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return info;
+    }
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, L"/vk/library/sync?start=1", timeoutMs, bridgeKey, &httpStatus, true);
+    return parseVkSyncInfo(resp, httpStatus);
+}
+
+YmVkLibrarySyncInfo YandexMusicManager::pollVkLibrarySync(int timeoutMs) {
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        YmVkLibrarySyncInfo info;
+        info.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return info;
+    }
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, L"/vk/library/sync", timeoutMs, bridgeKey, &httpStatus, true);
+    return parseVkSyncInfo(resp, httpStatus);
+}
+
+YmVkLibrarySyncInfo YandexMusicManager::cancelVkLibrarySync(int timeoutMs) {
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        YmVkLibrarySyncInfo info;
+        info.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return info;
+    }
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, L"/vk/library/sync/cancel", timeoutMs, bridgeKey, &httpStatus, true);
+    return parseVkSyncInfo(resp, httpStatus);
+}
+
+YmVkLibraryStatus YandexMusicManager::fetchVkLibraryStatus(int timeoutMs) {
+    YmVkLibraryStatus status;
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        status.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return status;
+    }
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, L"/vk/library/status", timeoutMs, bridgeKey, &httpStatus, true);
+    status.httpStatus = httpStatus;
+    if (resp.empty()) {
+        status.error = "Нет ответа от локального моста VK";
+        return status;
+    }
+
+    const std::string responseStatus = extractJsonString(resp, "status");
+    status.accountId = extractJsonInt(resp, "account_id");
+    status.loadedCount = extractJsonInt(resp, "loaded_count");
+    int total = 0;
+    status.total = extractJsonNullableInt(resp, "total", total) ? total : -1;
+    status.nextOffset = extractJsonInt(resp, "next_offset");
+    status.complete = extractJsonBool(resp, "complete");
+    status.hasCache = extractJsonBool(resp, "has_cache");
+    status.syncing = extractJsonBool(resp, "syncing");
+    status.stopped = extractJsonBool(resp, "stopped") || extractJsonBool(resp, "vk_stopped");
+    status.lastCode = extractJsonString(resp, "last_code");
+    if (status.lastCode.empty()) status.lastCode = extractJsonString(resp, "vk_last_code");
+    status.stoppedMessage = extractJsonString(resp, "stopped_message");
+    if (status.stoppedMessage.empty()) status.stoppedMessage = extractJsonString(resp, "vk_stopped_message");
+
+    const std::string syncJson = extractJsonObjectField(resp, "sync");
+    status.sync = parseVkSyncInfo(syncJson.empty() ? resp : syncJson, httpStatus);
+
+    if (responseStatus != "ok" || (httpStatus != 0 && httpStatus >= 400)) {
+        std::string err = extractJsonString(resp, "message");
+        if (err.empty()) err = extractJsonString(resp, "error");
+        if (err.empty()) {
+            if (httpStatus == 401) err = "Требуется авторизация VK";
+            else if (httpStatus == 429) err = "VK временно ограничил частоту запросов. Повторите позже.";
+            else err = "Не удалось получить состояние библиотеки VK";
+        }
+        status.error = err;
+    }
+    return status;
 }
 
 std::string YandexMusicManager::getAuthMessage() const {

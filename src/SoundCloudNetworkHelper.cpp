@@ -13,6 +13,22 @@
 namespace {
 std::vector<HANDLE> g_assetLocks;
 
+std::wstring executablePath() {
+    constexpr size_t kMaxExecutablePath = 32768;
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0) return {};
+        if (length < buffer.size()) {
+            buffer.resize(length);
+            return buffer;
+        }
+        if (buffer.size() >= kMaxExecutablePath) return {};
+        const size_t doubled = buffer.size() * 2;
+        buffer.resize(doubled < kMaxExecutablePath ? doubled : kMaxExecutablePath);
+    }
+}
+
 void closeAssetLocks() {
     for (HANDLE handle : g_assetLocks) {
         if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
@@ -208,9 +224,8 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring token(argv[2]);
     if (token.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return 2;
 
-    wchar_t executable[32768];
-    const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
-    if (!length || length == std::size(executable)) return 3;
+    const std::wstring executable = executablePath();
+    if (executable.empty()) return 3;
     const auto directory = std::filesystem::path(executable).parent_path() / L"Zapret";
     if (!validateAssets(directory)) return 4;
 

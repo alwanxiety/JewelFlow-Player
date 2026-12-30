@@ -61,6 +61,7 @@ bool g_inspectShowFront = false;
 float g_inspectProgress = 0.0f;
 float g_inspectFrontFlip = 0.0f;
 float g_lyricsWindowProgress = 0.0f;
+bool g_inspectOffscreenBranch = false;
 double g_lastScrollTime = 0.0;
 
 static void drawSoftGlassPanel(ImDrawList* dl, const ImVec2& baseMin, const ImVec2& baseMax,
@@ -311,10 +312,10 @@ void drawLyricsInspectUI(const LyricsUIContext& ctx) {
     const bool wantWindow = g_lyricsInspectMode && !g_playlist.empty() && !g_inspectShowFront;
     if (wantWindow) {
         if (g_inspectProgress >= 0.68f) {
-            g_lyricsWindowProgress = Animation::advance(g_lyricsWindowProgress, 1.0f, dt / 0.22f);
+            g_lyricsWindowProgress = Animation::advance(g_lyricsWindowProgress, 1.0f, dt / (g_inspectOffscreenBranch ? 0.22f : 0.174f));
         }
     } else {
-        g_lyricsWindowProgress = Animation::advance(g_lyricsWindowProgress, 0.0f, dt / 0.10f);
+        g_lyricsWindowProgress = Animation::advance(g_lyricsWindowProgress, 0.0f, dt / (g_inspectOffscreenBranch ? 0.10f : 0.088f));
     }
     const float windowEase = Animation::smoothStep(std::clamp(g_lyricsWindowProgress, 0.0f, 1.0f));
     const float backAlpha = windowEase * (1.0f - glm::smoothstep(0.0f, 0.16f, g_inspectFrontFlip));
@@ -553,6 +554,12 @@ void drawLyricsInspectUI(const LyricsUIContext& ctx) {
                         refreshAnim.outcome = refreshStatus.outcome;
                         refreshAnim.hasOutcome = true;
                     }
+                } else if (refreshStatus.requestId != 0 &&
+                           refreshStatus.outcome == LyricsRefreshOutcome::Pending) {
+                    // Новый запрос того же трека заменил текущий — продолжаем вращение до финала.
+                    refreshAnim.token = refreshStatus.requestId;
+                    refreshAnim.outcome = LyricsRefreshOutcome::None;
+                    refreshAnim.hasOutcome = false;
                 } else if (refreshAnim.token != 0) {
                     refreshAnim.outcome = LyricsRefreshOutcome::NoChange;
                     refreshAnim.hasOutcome = true;

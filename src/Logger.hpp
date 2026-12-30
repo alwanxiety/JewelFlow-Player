@@ -7,6 +7,8 @@
 #include <sstream>
 #include <filesystem>
 
+#include "StoragePaths.hpp"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,9 +56,9 @@ private:
 
     static std::filesystem::path logPath() {
 #if defined(_WIN32)
-        wchar_t exePath[MAX_PATH] = {0};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-            return std::filesystem::path(exePath).parent_path() / L"jewelflow.log";
+        const std::wstring exeDir = StoragePaths::getExecutableDir();
+        if (!exeDir.empty()) {
+            return std::filesystem::path(exeDir) / L"jewelflow.log";
         }
 #endif
         return std::filesystem::current_path() / "jewelflow.log";

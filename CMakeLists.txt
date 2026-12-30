@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.4.10 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.5.0 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -102,6 +102,7 @@ add_executable(JewelPlayer WIN32
         src/ui/PlayerUI.cpp
         src/LibraryController.cpp
         src/PlaybackController.cpp
+        src/ShelfSystem.cpp
         src/StoragePaths.cpp
         src/StorageMigration.cpp
         src/Application.cpp
