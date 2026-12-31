@@ -369,6 +369,100 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
+                {
+                    constexpr const char* shelfLabels[] = {"Локальная медиатека", "Музыка VK"};
+                    const int curShelf = g_openVkOnStartup ? 1 : 0;
+                    const char* shelfPreview = shelfLabels[curShelf];
+                    const float comboWidth = std::min(196.0f * uiScale, contentWidth);
+                    const bool inlineShelf = contentWidth >= 360.0f * uiScale;
+                    const ImVec4 border = CalmGlassBorder(settingsLight);
+                    const ImVec4 island = CalmGlassSurface(settingsLight);
+                    const ImVec4 matte = [&] {
+                        ImVec4 c = SettingsGlassSurface(settingsLight, setAcc);
+                        c.w = 1.0f;
+                        return c;
+                    }();
+                    ImVec4 field = ImLerp(matte, island, island.w);
+                    field.w = 1.0f;
+                    const ImVec4 hover = ImLerp(field, ink, 0.09f);
+                    settingsRow("Полка при запуске по умолчанию",
+                                "Какую полку открывать сразу после запуска плеера.",
+                                inlineShelf ? comboWidth : 0.0f);
+                    if (!inlineShelf)
+                        ImGui::SetCursorPosX(contentRight - comboWidth);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * uiScale, 8.0f * uiScale));
+                    ImGui::PushStyleColor(ImGuiCol_Button, field);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hover);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, hover);
+                    ImGui::PushStyleColor(ImGuiCol_Border, border);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f * uiScale);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+                    auto drawShelfButton = [&](float width) {
+                        const bool pressed = ImGui::Button("##StartupShelfSelector", ImVec2(width, ImGui::GetFrameHeight()));
+                        const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        const ImVec2 textPos(row.Min.x + ImGui::GetStyle().FramePadding.x,
+                            row.GetCenter().y - ImGui::GetTextLineHeight() * 0.5f - 1.0f);
+                        ImGui::RenderTextClipped(textPos, row.Max, shelfPreview, nullptr, nullptr, ImVec2(0, 0), &row);
+                        if (width >= 100.0f * uiScale) {
+                            for (int i = 0; i < 3; ++i)
+                                ImGui::GetWindowDrawList()->AddCircleFilled(
+                                    ImVec2(row.Max.x - 24.0f * uiScale + 5.0f * uiScale * i, row.GetCenter().y),
+                                    1.35f * uiScale, ImGui::GetColorU32(muted));
+                        }
+                        return pressed;
+                    };
+                    if (drawShelfButton(comboWidth))
+                        ImGui::OpenPopup("##StartupShelfOptions");
+                    const ImRect trigger(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                    const float rowHeight = trigger.GetHeight();
+                    const float optionsHeight = IM_ARRAYSIZE(shelfLabels) * rowHeight;
+                    const bool above = trigger.Max.y + optionsHeight > io.DisplaySize.y &&
+                                       trigger.Min.y >= optionsHeight;
+                    ImGui::SetNextWindowPos(ImVec2(trigger.Min.x, above ? trigger.Min.y - optionsHeight : trigger.Min.y));
+                    ImGui::SetNextWindowSize(ImVec2(comboWidth, rowHeight + optionsHeight));
+                    ImGui::PushStyleColor(ImGuiCol_PopupBg, field);
+                    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f * uiScale);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+                    if (ImGui::BeginPopup("##StartupShelfOptions")) {
+                        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+                        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+                        const auto drawHeader = [&] {
+                            if (drawShelfButton(-FLT_MIN))
+                                ImGui::CloseCurrentPopup();
+                        };
+                        if (!above)
+                            drawHeader();
+                        for (int i = 0; i < IM_ARRAYSIZE(shelfLabels); ++i) {
+                            const bool selected = i == curShelf;
+                            if (ImGui::Button(shelfLabels[i], ImVec2(-FLT_MIN, rowHeight))) {
+                                if (!selected) {
+                                    g_openVkOnStartup = (i == 1);
+                                    saveSettingsToDisk(audio);
+                                    lastActiveTime = now;
+                                }
+                                ImGui::CloseCurrentPopup();
+                            }
+                            if (selected && comboWidth >= 100.0f * uiScale) {
+                                const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                                ImGui::RenderCheckMark(ImGui::GetWindowDrawList(),
+                                    ImVec2(row.Max.x - 22.0f * uiScale, row.GetCenter().y - 5.5f * uiScale),
+                                    ImGui::GetColorU32(ink), 11.0f * uiScale);
+                            }
+                        }
+                        if (above)
+                            drawHeader();
+                        ImGui::PopStyleColor();
+                        ImGui::PopStyleVar();
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopStyleVar(7);
+                    ImGui::PopStyleColor();
+                    ImGui::PopStyleColor(4);
+                    ImGui::PopStyleVar();
+                }
 
                 category("Графика");
                 float aaControlHeight = 35.0f;

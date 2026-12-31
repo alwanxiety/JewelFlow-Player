@@ -519,6 +519,8 @@ void drawLyricsInspectUI(const LyricsUIContext& ctx) {
                 float morphDuration = 0.70f;
             };
             static RefreshButtonAnimState refreshAnim;
+            static float refreshTipAlpha = 0.0f;
+            static std::string refreshTipText;
 
             if (refreshAnim.path != curTrack.widePath) {
                 if (!refreshAnim.path.empty()) {
@@ -526,6 +528,8 @@ void drawLyricsInspectUI(const LyricsUIContext& ctx) {
                 }
                 refreshAnim = RefreshButtonAnimState{};
                 refreshAnim.path = curTrack.widePath;
+                refreshTipAlpha = 0.0f;
+                refreshTipText.clear();
             }
 
             const double rdt = std::clamp(static_cast<double>(ctx.dt), 0.0, 0.05);
@@ -670,21 +674,34 @@ void drawLyricsInspectUI(const LyricsUIContext& ctx) {
                 }
                 lastActiveTime = now;
             }
-            if (ImGui::IsItemHovered()) {
-                if (refreshAnim.phase == RefreshButtonAnimState::Phase::Searching) {
-                    showItemTooltip("Поиск текста…");
-                } else if (refreshAnim.phase != RefreshButtonAnimState::Phase::Idle &&
-                           refreshAnim.outcome == LyricsRefreshOutcome::Updated) {
-                    showItemTooltip("Текст обновлён");
-                } else if (refreshAnim.phase != RefreshButtonAnimState::Phase::Idle &&
-                           refreshAnim.outcome == LyricsRefreshOutcome::NoChange) {
-                    showItemTooltip("Более подходящего текста не найдено");
-                } else if (refreshAnim.phase != RefreshButtonAnimState::Phase::Idle &&
-                           refreshAnim.outcome == LyricsRefreshOutcome::Error) {
-                    showItemTooltip("Не удалось обновить текст");
-                } else {
-                    showItemTooltip("Найти текст заново");
+            const auto refreshStatusText = [&]() -> const char* {
+                if (refreshAnim.phase == RefreshButtonAnimState::Phase::Searching) return "Поиск текста…";
+                if (refreshAnim.outcome == LyricsRefreshOutcome::Updated) return "Текст обновлён";
+                if (refreshAnim.outcome == LyricsRefreshOutcome::NoChange) return "Более подходящего текста не найдено";
+                if (refreshAnim.outcome == LyricsRefreshOutcome::Error) return "Не удалось обновить текст";
+                return "Найти текст заново";
+            };
+            const bool autoTipVisible =
+                refreshAnim.phase == RefreshButtonAnimState::Phase::Searching ||
+                refreshAnim.phase == RefreshButtonAnimState::Phase::MorphResult ||
+                refreshAnim.phase == RefreshButtonAnimState::Phase::Holding;
+            if (autoTipVisible) {
+                refreshTipText = refreshStatusText();
+            }
+            const float autoTipTarget = autoTipVisible ? 1.0f : 0.0f;
+            if (refreshTipAlpha != autoTipTarget) {
+                refreshTipAlpha = Animation::advance(refreshTipAlpha, autoTipTarget,
+                    static_cast<float>(rdt) / (autoTipTarget > refreshTipAlpha ? 0.16f : 0.26f));
+                if (std::abs(refreshTipAlpha - autoTipTarget) <= 0.001f) {
+                    refreshTipAlpha = autoTipTarget;
                 }
+                lastActiveTime = now;
+            }
+            const bool refreshHovered = ImGui::IsItemHovered();
+            if (refreshTipAlpha > 0.001f && !refreshTipText.empty()) {
+                showPinnedItemTooltip(refreshTipText.c_str(), refreshTipAlpha);
+            } else if (refreshHovered) {
+                showItemTooltip(refreshStatusText());
             }
 
             // Плашка источника под кнопками «Закрыть» и «Найти текст заново».

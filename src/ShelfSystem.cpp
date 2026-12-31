@@ -44,6 +44,7 @@ extern SearchSource g_lastSearchSource;
 extern std::unordered_map<std::wstring, int> g_trackPaths;
 extern PendingPlayback g_pendingPlayback;
 extern CoverFetcher& g_coverFetcher;
+extern CoverTextureCache g_coverTextures;
 
 using ShelfSystem::OverviewPhase;
 using ShelfSystem::OverviewPose;
@@ -640,6 +641,7 @@ void ensureVkRuntimeStarted() {
     g_vkRuntimeStarted = true;
     if (!g_vkCovers) {
         g_vkCovers = std::make_unique<CoverTextureCache>(CoverTextureCache::Prepare{}, 16 * 1024 * 1024, 2);
+        g_vkCovers->sharePlaceholdersFrom(g_coverTextures);
         g_vkCovers->init();
     }
     g_coverWorker.start();

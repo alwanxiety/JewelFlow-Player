@@ -379,6 +379,7 @@ bool g_showSettingsWindow = false;
 float g_settingsAnimProgress = 0.0f;
 bool g_miniLyricsEnabled = true;
 bool g_edgeArrowsEnabled = true;
+bool g_openVkOnStartup = false;
 bool g_autostartEnabled = false;
 bool g_minimizeToTray = false;
 bool g_autoDownloadNext = false;
@@ -613,6 +614,7 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     out << "volumeNormalization=" << (audio.isVolumeNormalizationEnabled() ? 1 : 0) << "\n";
     out << "miniKaraoke=" << (g_miniLyricsEnabled ? 1 : 0) << "\n";
     out << "edgeArrows=" << (g_edgeArrowsEnabled ? 1 : 0) << "\n";
+    out << "openVkOnStartup=" << (g_openVkOnStartup ? 1 : 0) << "\n";
     out << "autostart=" << (g_autostartEnabled ? 1 : 0) << "\n";
     out << "minimizeToTray=" << (g_minimizeToTray ? 1 : 0) << "\n";
     out << "autoDownloadNext=" << (g_autoDownloadNext ? 1 : 0) << "\n";
@@ -695,6 +697,8 @@ static AudioSettingsValues readSettingsFromDisk() {
                 g_miniLyricsEnabled = (std::stoi(val) != 0);
             } else if (key == "edgeArrows") {
                 g_edgeArrowsEnabled = (std::stoi(val) != 0);
+            } else if (key == "openVkOnStartup") {
+                g_openVkOnStartup = (std::stoi(val) != 0);
             } else if (key == "autostart") {
                 g_autostartEnabled = (std::stoi(val) != 0);
             } else if (key == "minimizeToTray") {
@@ -2530,6 +2534,7 @@ int runApplication() {
     g_coverTextures.init();
     ShelfSystem::init();
     ShelfSystem::prewarmRuntime();
+    if (g_openVkOnStartup) ShelfSystem::setActiveShelf(ShelfKind::Vk);
     renderer.setAAMode(g_savedAAMode);
     renderer.setReflectionsEnabled(g_savedReflections);
     renderer.setParallaxEnabled(g_savedParallax);

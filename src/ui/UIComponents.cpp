@@ -141,28 +141,7 @@ void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU32 colo
     drawList->AddTriangleFilled(a, b, c, color);
 }
 
-void showItemTooltip(const char* text) {
-    static ImGuiID hoveredItem = 0;
-    static int lastHoverFrame = -2;
-    static double hoverStart = 0.0;
-    static bool dismissed = false;
-
-    const int frame = ImGui::GetFrameCount();
-    const double now = ImGui::GetTime();
-    const ImGuiID item = ImGui::GetItemID();
-    if (hoveredItem != item || lastHoverFrame < frame - 1) {
-        hoveredItem = item;
-        hoverStart = now;
-        dismissed = false;
-    }
-    lastHoverFrame = frame;
-    dismissed = dismissed || ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsItemActive();
-    if (dismissed) return;
-
-    constexpr float delay = 0.12f;
-    constexpr float fadeDuration = 0.18f;
-    const float opacity = Animation::smoothStep(std::clamp(
-        (static_cast<float>(now - hoverStart) - delay) / fadeDuration, 0.0f, 1.0f));
+static void drawItemTooltipBox(const char* text, float opacity, float yOffset) {
     if (opacity <= 0.0f) return;
     ImFont* tipFont = g_fontUiSmallBold ? g_fontUiSmallBold : (g_fontMain ? g_fontMain : ImGui::GetFont());
     const ImVec2 padding(10.0f, 6.0f);
@@ -217,6 +196,7 @@ void showItemTooltip(const char* text) {
     float posY = itemMax.y + gap;
     if (posY + tooltipSize.y > viewport.y - edge)
         posY = itemMin.y - tooltipSize.y - gap;
+    posY += yOffset;
     posX = std::clamp(posX, edge, std::max(edge, viewport.x - tooltipSize.x - edge));
     posY = std::clamp(posY, edge, std::max(edge, viewport.y - tooltipSize.y - edge));
     const float alpha = opacity * ImGui::GetStyle().Alpha;
@@ -260,6 +240,36 @@ void showItemTooltip(const char* text) {
     }
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
+}
+
+void showItemTooltip(const char* text) {
+    static ImGuiID hoveredItem = 0;
+    static int lastHoverFrame = -2;
+    static double hoverStart = 0.0;
+    static bool dismissed = false;
+
+    const int frame = ImGui::GetFrameCount();
+    const double now = ImGui::GetTime();
+    const ImGuiID item = ImGui::GetItemID();
+    if (hoveredItem != item || lastHoverFrame < frame - 1) {
+        hoveredItem = item;
+        hoverStart = now;
+        dismissed = false;
+    }
+    lastHoverFrame = frame;
+    dismissed = dismissed || ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsItemActive();
+    if (dismissed) return;
+
+    constexpr float delay = 0.12f;
+    constexpr float fadeDuration = 0.18f;
+    const float opacity = Animation::smoothStep(std::clamp(
+        (static_cast<float>(now - hoverStart) - delay) / fadeDuration, 0.0f, 1.0f));
+    drawItemTooltipBox(text, opacity, 0.0f);
+}
+
+void showPinnedItemTooltip(const char* text, float opacity) {
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    drawItemTooltipBox(text, clamped, (1.0f - clamped) * 4.0f);
 }
 
 ControlAnimationFrame g_controlAnimation;

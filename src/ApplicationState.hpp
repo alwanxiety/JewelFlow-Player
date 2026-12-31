@@ -83,6 +83,7 @@ extern std::unordered_map<std::string, int> g_yandexTrackIndices;
 extern bool g_lightTheme;
 extern bool g_sortShelfByArtist;
 extern bool g_boldInterfaceFont;
+extern bool g_openVkOnStartup;
 extern int g_monitorRefreshRate;
 
 extern ImFont* g_fontMain;

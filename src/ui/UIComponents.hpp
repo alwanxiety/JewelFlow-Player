@@ -168,6 +168,7 @@ inline constexpr float kContextRowGap = 2.0f;
 
 bool CustomScrubber(const char* label, float* value, float max_val, float width, float height, const ImVec4& accentColor, bool seekOnRelease = false, bool* outIsDragging = nullptr, float lightSurface = 0.0f);
 void showItemTooltip(const char* text);
+void showPinnedItemTooltip(const char* text, float opacity);
 bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, float alpha, float lightSurface, float scale = 1.0f);
 bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f, bool dockStyle = false, bool accentHover = false);
 struct RefreshButtonVisual {

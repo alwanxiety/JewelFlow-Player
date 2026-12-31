@@ -27,6 +27,12 @@ size_t textureBytes(int width, int height) {
 
 }
 
+CoverTextureCache::PlaceholderPool::~PlaceholderPool() {
+    for (GLuint id : ids) {
+        if (id) glDeleteTextures(1, &id);
+    }
+}
+
 CoverTextureCache::CoverTextureCache(Prepare prepare, size_t budget, size_t workerCount)
     : m_prepare(std::move(prepare)), m_budget(budget) {
     if (workerCount == 0) {
@@ -43,31 +49,49 @@ CoverTextureCache::CoverTextureCache(Prepare prepare, size_t budget, size_t work
 void CoverTextureCache::beginPlaceholderPreparation() {
     if (m_placeholderStarted) return;
     m_placeholderStarted = true;
-    for (size_t i = 0; i < m_placeholders.size(); ++i) {
+    if (!m_placeholderPool) {
+        m_placeholderPool = std::make_shared<PlaceholderPool>();
+    }
+    for (size_t i = 0; i < kPlaceholderCount; ++i) {
         m_placeholderJobs[i] = std::async(std::launch::async, [i]() {
             return MetadataParser::prepareFallbackCover(MetadataParser::fallbackAccent(static_cast<int>(i)));
         });
     }
 }
 
+bool CoverTextureCache::sharePlaceholdersFrom(const CoverTextureCache& source) {
+    if (m_placeholderStarted || m_placeholderPool || !source.m_placeholderPool || !source.m_placeholdersReady) {
+        return false;
+    }
+    m_placeholderPool = source.m_placeholderPool;
+    m_placeholderStarted = true;
+    m_placeholderBorrowed = true;
+    m_placeholdersReady = true;
+    return true;
+}
+
 void CoverTextureCache::init() {
     beginPlaceholderPreparation();
-    for (size_t i = 0; i < m_placeholders.size(); ++i) {
-        m_placeholders[i] = MetadataParser::uploadPreparedCover(m_placeholderJobs[i].get());
+    if (m_placeholderBorrowed) return;
+    for (size_t i = 0; i < kPlaceholderCount; ++i) {
+        m_placeholderPool->ids[i] = MetadataParser::uploadPreparedCover(m_placeholderJobs[i].get());
     }
+    m_placeholdersReady = true;
 }
 
 GLuint CoverTextureCache::textureFor(const TrackData& track) const {
     if (const auto cover = textureFor(std::wstring_view(track.coverImagePath))) return cover;
+    if (!m_placeholderPool) return 0;
 
-    GLuint closest = m_placeholders.front();
+    const auto& placeholders = m_placeholderPool->ids;
+    GLuint closest = placeholders.front();
     float distance = 4.0f;
-    for (size_t i = 0; i < m_placeholders.size(); ++i) {
+    for (size_t i = 0; i < placeholders.size(); ++i) {
         const auto diff = MetadataParser::fallbackAccent(static_cast<int>(i)) - track.accentColor;
         const float candidate = glm::dot(diff, diff);
         if (candidate < distance) {
             distance = candidate;
-            closest = m_placeholders[i];
+            closest = placeholders[i];
         }
     }
     return closest;
@@ -274,5 +298,7 @@ void CoverTextureCache::shutdown() {
     for (auto& [path, texture] : m_textures) {
         if (texture.id) glDeleteTextures(1, &texture.id);
     }
-    glDeleteTextures(static_cast<GLsizei>(m_placeholders.size()), m_placeholders.data());
+    m_textures.clear();
+    m_placeholderPool.reset();
+    m_placeholdersReady = false;
 }

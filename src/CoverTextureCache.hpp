@@ -9,6 +9,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string_view>
@@ -23,6 +24,7 @@ public:
     explicit CoverTextureCache(Prepare prepare = {}, size_t budget = 128 * 1024 * 1024, size_t workerCount = 0);
     void init();
     void beginPlaceholderPreparation();
+    bool sharePlaceholdersFrom(const CoverTextureCache& source);
     void update(std::span<const std::wstring_view> paths);
     size_t textureBytesInUse() const { return m_textureBytes; }
     uint64_t revision() const { return m_revision; }
@@ -61,14 +63,21 @@ private:
         bool discard = false;
     };
 
+    struct PlaceholderPool {
+        std::array<GLuint, kPlaceholderCount> ids{};
+        ~PlaceholderPool();
+    };
+
     void run(std::stop_token stop);
     void trim();
 
     std::unordered_map<std::wstring, Texture, PathHash, std::equal_to<>> m_textures;
     std::unordered_map<std::wstring, uint8_t> m_failedAttempts;
-    std::array<GLuint, kPlaceholderCount> m_placeholders{};
+    std::shared_ptr<PlaceholderPool> m_placeholderPool;
     std::array<std::future<PreparedCover>, kPlaceholderCount> m_placeholderJobs;
     bool m_placeholderStarted = false;
+    bool m_placeholderBorrowed = false;
+    bool m_placeholdersReady = false;
     size_t m_textureBytes = 0;
     uint64_t m_frame = 0;
     uint64_t m_revision = 0;
