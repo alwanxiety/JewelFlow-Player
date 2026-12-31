@@ -288,13 +288,14 @@ void triggerAutoLyricsForTrack(int trackIdx, const AudioEngine& audio) {
     g_lyricsFetcher.requestLyrics(tr.widePath, tr.title, tr.artist, durSec, tr.hasEmbeddedLyrics);
 }
 
-bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused,
-                         bool useCrossfade, float seekSeconds, bool stopOnFailure) {
+static bool requestTrackPlaybackImpl(int trackIdx, AudioEngine& audio, bool startPaused,
+                                     bool useCrossfade, float seekSeconds, bool stopOnFailure,
+                                     bool bumpSeq) {
     if (trackIdx < 0 || trackIdx >= static_cast<int>(g_playlist.size())) {
         g_shuffleNavigator.cancelPending();
         return false;
     }
-    ShelfSystem::nextInteractionSeq();
+    if (bumpSeq) ShelfSystem::nextInteractionSeq();
     const auto& path = g_playlist[trackIdx].widePath;
     if (path == g_editorWritePath) {
         g_shuffleNavigator.onTrackFailed(path);
@@ -315,12 +316,22 @@ bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused,
     return true;
 }
 
-void stopPlayback(AudioEngine& audio, bool keepDuration) {
-    ShelfSystem::nextInteractionSeq();
+bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused,
+                         bool useCrossfade, float seekSeconds, bool stopOnFailure) {
+    return requestTrackPlaybackImpl(trackIdx, audio, startPaused, useCrossfade,
+                                    seekSeconds, stopOnFailure, true);
+}
+
+static void stopPlaybackInternal(AudioEngine& audio, bool keepDuration) {
     g_shuffleNavigator.cancelPending();
     resetPreloadStateNoCancel();
     g_pendingPlayback = {};
     audio.stop(keepDuration);
+}
+
+void stopPlayback(AudioEngine& audio, bool keepDuration) {
+    ShelfSystem::nextInteractionSeq();
+    stopPlaybackInternal(audio, keepDuration);
 }
 
 void togglePlayback(AudioEngine& audio, int fallbackTrack) {
@@ -331,8 +342,8 @@ void togglePlayback(AudioEngine& audio, int fallbackTrack) {
     } else if (audio.isLoaded()) {
         audio.togglePlayPause();
     } else {
-        requestTrackPlayback(g_activePlayingTrack >= 0 ? g_activePlayingTrack : fallbackTrack, audio,
-                             false, false);
+        requestTrackPlaybackImpl(g_activePlayingTrack >= 0 ? g_activePlayingTrack : fallbackTrack,
+                                 audio, false, false, 0.0f, false, false);
     }
 }
 
@@ -359,7 +370,7 @@ bool applyPendingPlayback(AudioEngine& audio, float& discFlightProgress) {
             if (!vkId.empty()) g_vkShuffleNavigator.onTrackFailed(vkWideId(vkId));
         }
         resetPreloadStateNoCancel();
-        if (request.stopOnFailure) stopPlayback(audio, true);
+        if (request.stopOnFailure) stopPlaybackInternal(audio, true);
         showNotice("Не удалось открыть трек: " + tr.title);
         return true;
     }
@@ -384,7 +395,9 @@ bool applyPendingPlayback(AudioEngine& audio, float& discFlightProgress) {
     if (request.seekSeconds > 0.05f && audio.getDuration() > 0.01f) {
         audio.seekTo(std::clamp(request.seekSeconds / audio.getDuration(), 0.0f, 0.999f));
     }
-    triggerAutoLyricsForTrack(trackIdx, audio);
+    if (!ShelfSystem::startupCacheOnly() || !request.paused) {
+        triggerAutoLyricsForTrack(trackIdx, audio);
+    }
 
     SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
     SmtcManager::instance().updatePlaybackState(!request.paused);
@@ -726,7 +739,7 @@ void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveT
                     if (list && !list->empty()) nextIdx = getNextTrackIndex(*list, lm == LoopMode::All);
                 } else {
                     ShelfSystem::requestVkPlayback(nextVk, VkPlayReason::AutoNext);
-                    stopPlayback(audio, true);
+                    stopPlaybackInternal(audio, true);
                     lastActiveTime = now;
                     return;
                 }
@@ -737,7 +750,7 @@ void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveT
         if (list && !list->empty()) nextIdx = getNextTrackIndex(*list, lm == LoopMode::All);
     }
     if (nextIdx < 0 || nextIdx >= static_cast<int>(g_playlist.size())) {
-        stopPlayback(audio, true);
+        stopPlaybackInternal(audio, true);
         lastActiveTime = now;
         return;
     }
@@ -749,10 +762,10 @@ void checkTrackEndAndAdvance(AudioEngine& audio, double now, double& lastActiveT
             return;
         }
     }
-    if (requestTrackPlayback(nextIdx, audio, false, useFadeIn, 0.0f, true)) {
+    if (requestTrackPlaybackImpl(nextIdx, audio, false, useFadeIn, 0.0f, true, false)) {
         focusTrackOnShelf(nextIdx, g_visibleIndices);
     } else {
-        stopPlayback(audio, true);
+        stopPlaybackInternal(audio, true);
     }
     lastActiveTime = now;
 }
@@ -877,7 +890,7 @@ void updateVkAutoPrefetch(AudioEngine& audio, double now) {
     const auto existing = ShelfSystem::findVkDownloadIntent(nextId);
     const int progress = YandexMusicManager::instance().downloadProgress(nextId);
     if (existing.seq != 0 || progress != -2) return;
-    const uint64_t seq = ShelfSystem::nextInteractionSeq();
+    const uint64_t seq = ShelfSystem::nextPrefetchSeq();
     ShelfSystem::beginVkDownloadIntent(nextId, nextVk, false, false, true, seq);
     g_vkPrefetch.activeId = nextId;
     YmTrack track;

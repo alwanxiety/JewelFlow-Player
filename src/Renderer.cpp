@@ -3,13 +3,19 @@
 #include "RenderProfiler.hpp"
 #include "CoverTextureCache.hpp"
 #include "PlaybackLogic.hpp"
+#include "StoragePaths.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <string>
+#include <vector>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
@@ -1049,6 +1055,22 @@ static GLuint linkProgram(GLuint vs, GLuint fs, const char* name) {
     return prog;
 }
 
+namespace {
+
+using GetProgramBinaryProc = void (APIENTRY *)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
+using ProgramBinaryProc = void (APIENTRY *)(GLuint, GLenum, const void*, GLsizei);
+
+GLuint getOrCompileProgram(const char* vsSrc, const char* fsSrc, const char* name) {
+    const GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+    const GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
+    const GLuint program = linkProgram(vs, fs, name);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return program;
+}
+
+} // namespace
+
 Renderer::Renderer() = default;
 
 Renderer::~Renderer() {
@@ -1056,6 +1078,8 @@ Renderer::~Renderer() {
 }
 
 void Renderer::shutdown() {
+    invalidateUniformCache();
+    m_pipelineWarmupDone = false;
     if (m_bgShader) { glDeleteProgram(m_bgShader); m_bgShader = 0; }
     if (m_caseShader) { glDeleteProgram(m_caseShader); m_caseShader = 0; }
     if (m_caseOpaqueShader) { glDeleteProgram(m_caseOpaqueShader); m_caseOpaqueShader = 0; }
@@ -1117,6 +1141,7 @@ void Renderer::resize(int width, int height) {
     m_proj = glm::perspective(glm::radians(28.0f), static_cast<float>(m_width) / static_cast<float>(m_height), 0.1f, 50.0f);
     m_camPos = glm::vec3(0.0f, 0.12f, 5.6f);
     m_view = glm::lookAt(m_camPos, glm::vec3(0.0f, -0.08f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    invalidateCameraUniformCache();
 
     // 1. Односэмпловый Scene FBO (для FXAA и режима без сглаживания — ультра-низкая нагрузка GPU)
     if (m_sceneFBO) {
@@ -1236,7 +1261,7 @@ void Renderer::applyCameraView() {
     // Небольшое отдаление обычной полки в полноэкранном/максимизированном окне.
     // На обзор полок (v -> 1) и обычное окно не влияет.
     const float shelfPullback = m_shelfPullback * 1.568f * baseW;
-    m_camPos = glm::vec3(
+    const glm::vec3 nextCamPos(
         shiftX * baseW - 0.72f * v,
         0.12f + shiftY * baseW - kShelfRowGap * b + 0.038f * v,
         5.6f + 7.0f * v + 2.2f * legacy + shelfPullback);
@@ -1244,7 +1269,13 @@ void Renderer::applyCameraView() {
         shiftX * 0.35f * baseW - 0.20f * v,
         -0.08f + shiftY * 0.35f * baseW - kShelfRowGap * b + 0.02f * v + 0.12f * legacy,
         0.0f);
-    m_view = glm::lookAt(m_camPos, lookTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 nextView = glm::lookAt(nextCamPos, lookTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+    if (std::memcmp(&nextCamPos, &m_camPos, sizeof(glm::vec3)) != 0 ||
+        std::memcmp(&nextView, &m_view, sizeof(glm::mat4)) != 0) {
+        m_camPos = nextCamPos;
+        m_view = nextView;
+        invalidateCameraUniformCache();
+    }
 }
 
 void Renderer::setOverviewCamera(float departureV, float betweenB) {
@@ -1289,11 +1320,7 @@ void Renderer::updateParallax(float normMouseX, float normMouseY, float dt, bool
 }
 
 void Renderer::compileShaders() {
-    GLuint bgVs = compile(GL_VERTEX_SHADER, kBgVS);
-    GLuint bgFs = compile(GL_FRAGMENT_SHADER, kBgFS);
-    m_bgShader = linkProgram(bgVs, bgFs, "background");
-    glDeleteShader(bgVs);
-    glDeleteShader(bgFs);
+    m_bgShader = getOrCompileProgram(kBgVS, kBgFS, "background");
 
     m_bgLocAccent      = glGetUniformLocation(m_bgShader, "uAccent");
     m_bgLocPrevAccent  = glGetUniformLocation(m_bgShader, "uPrevAccent");
@@ -1308,9 +1335,7 @@ void Renderer::compileShaders() {
     m_bgLocRowHighlights = glGetUniformLocation(m_bgShader, "uRowHighlights");
     m_bgLocRowVisibility = glGetUniformLocation(m_bgShader, "uRowVisibility");
 
-    GLuint vs = compile(GL_VERTEX_SHADER, kCaseVS);
-    GLuint fsCase = compile(GL_FRAGMENT_SHADER, kCaseFS);
-    m_caseShader = linkProgram(vs, fsCase, "case");
+    m_caseShader = getOrCompileProgram(kCaseVS, kCaseFS, "case");
 
     m_caseLocModel     = glGetUniformLocation(m_caseShader, "uModel");
     m_caseLocView      = glGetUniformLocation(m_caseShader, "uView");
@@ -1336,8 +1361,7 @@ void Renderer::compileShaders() {
     glUniform1iv(glGetUniformLocation(m_caseShader, "uShelfTextures"), kShelfTextureSlots, textureUnits.data());
     glUseProgram(0);
 
-    GLuint fsCaseOpaque = compile(GL_FRAGMENT_SHADER, kCaseOpaqueFS);
-    m_caseOpaqueShader = linkProgram(vs, fsCaseOpaque, "case_opaque");
+    m_caseOpaqueShader = getOrCompileProgram(kCaseVS, kCaseOpaqueFS, "case_opaque");
     m_caseOpaqueLocProj        = glGetUniformLocation(m_caseOpaqueShader, "uProj");
     m_caseOpaqueLocView        = glGetUniformLocation(m_caseOpaqueShader, "uView");
     m_caseOpaqueLocCamPos      = glGetUniformLocation(m_caseOpaqueShader, "uCamPos");
@@ -1350,12 +1374,8 @@ void Renderer::compileShaders() {
     glUseProgram(m_caseOpaqueShader);
     glUniform1iv(glGetUniformLocation(m_caseOpaqueShader, "uShelfTextures"), kShelfTextureSlots, textureUnits.data());
     glUseProgram(0);
-    glDeleteShader(fsCaseOpaque);
 
-    GLuint vsShadow = compile(GL_VERTEX_SHADER, kShadowVS);
-    GLuint fsShadow = compile(GL_FRAGMENT_SHADER, kShadowFS);
-    m_shadowShader = linkProgram(vsShadow, fsShadow, "shadow");
-    glDeleteShader(vsShadow);
+    m_shadowShader = getOrCompileProgram(kShadowVS, kShadowFS, "shadow");
 
     m_shLocModel = glGetUniformLocation(m_shadowShader, "uModel");
     m_shLocView  = glGetUniformLocation(m_shadowShader, "uView");
@@ -1363,20 +1383,246 @@ void Renderer::compileShaders() {
     m_shLocStyle = glGetUniformLocation(m_shadowShader, "uStyle");
     m_shLocOpacity = glGetUniformLocation(m_shadowShader, "uShadowOpacity");
 
-    glDeleteShader(vs);
-    glDeleteShader(fsCase);
-    glDeleteShader(fsShadow);
-
     // FXAA post-process.
-    GLuint fxaaVs = compile(GL_VERTEX_SHADER, kFxaaVS);
-    GLuint fxaaFs = compile(GL_FRAGMENT_SHADER, kFxaaFS);
-    m_fxaaShader = linkProgram(fxaaVs, fxaaFs, "fxaa");
-    glDeleteShader(fxaaFs);
+    m_fxaaShader = getOrCompileProgram(kFxaaVS, kFxaaFS, "fxaa");
 
     m_fxaaLocTex      = glGetUniformLocation(m_fxaaShader, "uTex");
     m_fxaaLocRcpFrame = glGetUniformLocation(m_fxaaShader, "uRcpFrame");
+}
 
-    glDeleteShader(fxaaVs);
+void Renderer::warmupPipelineResources() {
+    if (m_pipelineWarmupDone) return;
+    if (!m_bgShader || !m_caseShader || !m_caseOpaqueShader || !m_shadowShader || !m_fxaaShader) return;
+    m_pipelineWarmupDone = true;
+
+    GLint prevFbo = 0, prevViewport[4] = {}, prevProgram = 0, prevVao = 0;
+    GLint prevActiveTexture = GL_TEXTURE0, prevTex = 0;
+    GLfloat prevClearColor[4] = {};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearColor);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    const bool prevDepth = glIsEnabled(GL_DEPTH_TEST) != GL_FALSE;
+    const bool prevBlend = glIsEnabled(GL_BLEND) != GL_FALSE;
+    const bool prevCull = glIsEnabled(GL_CULL_FACE) != GL_FALSE;
+    const bool prevScissor = glIsEnabled(GL_SCISSOR_TEST) != GL_FALSE;
+
+    GLuint colorRb = 0, depthRb = 0, fbo = 0, dummyTex = 0;
+    glGenRenderbuffers(1, &colorRb);
+    glBindRenderbuffer(GL_RENDERBUFFER, colorRb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 8, 8);
+    glGenRenderbuffers(1, &depthRb);
+    glBindRenderbuffer(GL_RENDERBUFFER, depthRb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 8, 8);
+    glGenTextures(1, &dummyTex);
+    glBindTexture(GL_TEXTURE_2D, dummyTex);
+    const unsigned char whitePixel[4] = {255, 255, 255, 255};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, colorRb);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depthRb);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        glViewport(0, 0, 8, 8);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        const glm::mat4 identity(1.0f);
+        const glm::vec4 style(0.5f, 0.5f, 0.5f, 0.0f);
+        const GLint slot = 0;
+        const GLint statusKind = 1;
+        const GLint statusPrevKind = 1;
+        const GLfloat statusProgress = 0.5f;
+        const GLfloat statusBlend = 1.0f;
+
+        // Background pass.
+        glUseProgram(m_bgShader);
+        glUniform3f(m_bgLocAccent, 0.52f, 0.53f, 0.55f);
+        glUniform3f(m_bgLocPrevAccent, 0.52f, 0.53f, 0.55f);
+        glUniform1f(m_bgLocTransition, 1.0f);
+        glUniform2f(m_bgLocOrigin, 0.5f, 0.5f);
+        glUniform1f(m_bgLocAspect, 1.0f);
+        glUniform2f(m_bgLocGlowCenter, 0.5f, 0.5f);
+        glUniform1f(m_bgLocThemeProgress, 0.0f);
+        glUniform1f(m_bgLocTwoShelves, 0.0f);
+        glUniform1f(m_bgLocHorizonTop, 0.235f);
+        glUniform1f(m_bgLocHorizonBottom, -10.0f);
+        glUniform2f(m_bgLocRowHighlights, 0.0f, 0.0f);
+        glUniform2f(m_bgLocRowVisibility, 1.0f, 1.0f);
+        glBindVertexArray(m_bgVAO);
+        glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+
+        // Box pass (opaque and textured/reflection/badge/status variants).
+        glUseProgram(m_caseOpaqueShader);
+        glUniformMatrix4fv(m_caseOpaqueLocProj, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(m_caseOpaqueLocView, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniform3f(m_caseOpaqueLocCamPos, 0.0f, 0.12f, 5.6f);
+        glUniform3f(m_caseOpaqueLocBaseColor, 0.15f, 0.17f, 0.22f);
+        glUniform1f(m_caseOpaqueLocOpacity, 1.0f);
+        glUniform1i(m_caseOpaqueLocShelfBatch, GL_TRUE);
+        glUniformMatrix4fv(m_caseOpaqueLocShelfModels, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniform4fv(m_caseOpaqueLocShelfStyles, 1, glm::value_ptr(style));
+        glUniform1iv(m_caseOpaqueLocShelfSlots, 1, &slot);
+        glBindVertexArray(m_boxVAO);
+        glDrawElementsInstanced(GL_TRIANGLES, 30, GL_UNSIGNED_INT, nullptr, 1);
+
+        glUseProgram(m_caseShader);
+        glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniform3f(m_caseLocCamPos, 0.0f, 0.12f, 5.6f);
+        uploadCaseBaseColor();
+        glUniform3f(m_caseLocAccent, 0.52f, 0.53f, 0.55f);
+        glUniform1i(m_caseLocTex, 0);
+        glUniform1f(m_caseLocOpacity, 1.0f);
+        glUniform1f(m_caseLocHighlight, 0.0f);
+        glUniform1i(m_caseLocShelfBatch, GL_TRUE);
+        glUniformMatrix4fv(m_caseLocShelfModels, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniform4fv(m_caseLocShelfStyles, 1, glm::value_ptr(style));
+        glUniform1iv(m_caseLocShelfSlots, 1, &slot);
+        glUniform1iv(m_caseLocShelfStatus, 1, &statusKind);
+        glUniform1fv(m_caseLocShelfProgress, 1, &statusProgress);
+        glUniform1iv(m_caseLocShelfStatusPrev, 1, &statusPrevKind);
+        glUniform1fv(m_caseLocShelfStatusBlend, 1, &statusBlend);
+        glBindVertexArray(m_boxVAO);
+        glUniform1i(m_caseLocType, -1);
+        glDrawElementsInstanced(GL_TRIANGLES, 30, GL_UNSIGNED_INT, nullptr, 1);
+        glUniform1i(m_caseLocType, 3);
+        glDrawElementsInstanced(GL_TRIANGLES, 30, GL_UNSIGNED_INT, nullptr, 1);
+        glBindVertexArray(m_reflVAO);
+        glUniform1i(m_caseLocType, 6);
+        glDrawElementsInstanced(GL_TRIANGLES, 12, GL_UNSIGNED_INT, nullptr, 1);
+        glBindVertexArray(m_badgeVAO);
+        glUniform1i(m_caseLocType, 4);
+        glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 1);
+        glBindVertexArray(m_statusVAO);
+        glUniform1i(m_caseLocType, 7);
+        glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 1);
+
+        // Shadow pass.
+        glUseProgram(m_shadowShader);
+        glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(m_shLocModel, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniform4fv(m_shLocStyle, 1, glm::value_ptr(style));
+        glUniform1f(m_shLocOpacity, 1.0f);
+        glBindVertexArray(m_shadowVAO);
+        glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, 1);
+
+        // FXAA pass.
+        glUseProgram(m_fxaaShader);
+        glUniform1i(m_fxaaLocTex, 0);
+        glUniform2f(m_fxaaLocRcpFrame, 1.0f / 8.0f, 1.0f / 8.0f);
+        glBindVertexArray(m_bgVAO);
+        glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glUseProgram(static_cast<GLuint>(prevProgram));
+    glBindVertexArray(static_cast<GLuint>(prevVao));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    glActiveTexture(static_cast<GLenum>(prevActiveTexture));
+    glClearColor(prevClearColor[0], prevClearColor[1], prevClearColor[2], prevClearColor[3]);
+    if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &depthRb);
+    glDeleteRenderbuffers(1, &colorRb);
+    glDeleteTextures(1, &dummyTex);
+    invalidateUniformCache();
+}
+
+void Renderer::invalidateCameraUniformCache() {
+    m_caseCameraCache = CameraUniformCache{};
+    m_caseOpaqueCameraCache = CameraUniformCache{};
+    m_shadowCameraCache = CameraUniformCache{};
+}
+
+void Renderer::invalidateUniformCache() {
+    invalidateCameraUniformCache();
+    m_caseBaseColorValid = false;
+    m_caseOpaqueBaseColorValid = false;
+    m_caseTexUnitValid = false;
+    m_caseShelfBatchCache = -1;
+    m_caseOpaqueShelfBatchCache = -1;
+}
+
+void Renderer::uploadCameraUniforms(GLint locProj, GLint locView, GLint locCamPos, CameraUniformCache& cache) {
+    if (!cache.projValid) {
+        glUniformMatrix4fv(locProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+        cache.projValid = true;
+    }
+    if (!cache.viewValid) {
+        glUniformMatrix4fv(locView, 1, GL_FALSE, glm::value_ptr(m_view));
+        cache.viewValid = true;
+    }
+    if (!cache.camPosValid) {
+        glUniform3fv(locCamPos, 1, glm::value_ptr(m_camPos));
+        cache.camPosValid = true;
+    }
+}
+
+void Renderer::uploadCaseCamera() {
+    uploadCameraUniforms(m_caseLocProj, m_caseLocView, m_caseLocCamPos, m_caseCameraCache);
+}
+
+void Renderer::uploadCaseOpaqueCamera() {
+    uploadCameraUniforms(m_caseOpaqueLocProj, m_caseOpaqueLocView, m_caseOpaqueLocCamPos, m_caseOpaqueCameraCache);
+}
+
+void Renderer::uploadShadowCamera() {
+    auto& cache = m_shadowCameraCache;
+    if (!cache.projValid) {
+        glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
+        cache.projValid = true;
+    }
+    if (!cache.viewValid) {
+        glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+        cache.viewValid = true;
+    }
+}
+
+void Renderer::uploadCaseBaseColor() {
+    if (m_caseBaseColorValid) return;
+    glUniform3f(m_caseLocBaseColor, 0.15f, 0.17f, 0.22f);
+    m_caseBaseColorValid = true;
+}
+
+void Renderer::uploadCaseOpaqueBaseColor() {
+    if (m_caseOpaqueBaseColorValid) return;
+    glUniform3f(m_caseOpaqueLocBaseColor, 0.15f, 0.17f, 0.22f);
+    m_caseOpaqueBaseColorValid = true;
+}
+
+void Renderer::uploadCaseTexUnit() {
+    if (m_caseTexUnitValid) return;
+    glUniform1i(m_caseLocTex, 0);
+    m_caseTexUnitValid = true;
+}
+
+void Renderer::setCaseShelfBatch(int value) {
+    if (m_caseShelfBatchCache == value) return;
+    glUniform1i(m_caseLocShelfBatch, value);
+    m_caseShelfBatchCache = value;
+}
+
+void Renderer::setCaseOpaqueShelfBatch(int value) {
+    if (m_caseOpaqueShelfBatchCache == value) return;
+    glUniform1i(m_caseOpaqueLocShelfBatch, value);
+    m_caseOpaqueShelfBatchCache = value;
 }
 
 void Renderer::buildGeometry() {
@@ -1563,6 +1809,7 @@ bool Renderer::init() {
     }
     buildGeometry();
     resize(1380, 800);
+    warmupPipelineResources();
     return true;
 }
 
@@ -2233,10 +2480,8 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         }
 
     glUseProgram(m_caseShader);
-    glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-    glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-    glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
-    glUniform1i(m_caseLocTex, 0);
+    uploadCaseCamera();
+    uploadCaseTexUnit();
     glActiveTexture(GL_TEXTURE0);
 
     glEnable(GL_DEPTH_TEST);
@@ -2253,8 +2498,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glDepthMask(GL_FALSE);
         glUseProgram(m_shadowShader);
         glUniform1f(m_shLocOpacity, 1.0f);
-        glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-        glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+        uploadShadowCamera();
         glBindVertexArray(m_shadowVAO);
 
         std::array<glm::mat4, kShadowBatchSize> models;
@@ -2339,10 +2583,8 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glDisable(GL_BLEND);
 
         glUseProgram(m_caseShader);
-        glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-        glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-        glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
-        glUniform1i(m_caseLocTex, 0);
+        uploadCaseCamera();
+        uploadCaseTexUnit();
         glActiveTexture(GL_TEXTURE0);
     }
 
@@ -2371,12 +2613,12 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
                 boundTextures[slot] = textures[slot];
             }
             if (pass < 0) {
-                glUniform1i(m_caseOpaqueLocShelfBatch, GL_TRUE);
+                setCaseOpaqueShelfBatch(GL_TRUE);
                 glUniformMatrix4fv(m_caseOpaqueLocShelfModels, count, GL_FALSE, glm::value_ptr(models.front()));
                 glUniform4fv(m_caseOpaqueLocShelfStyles, count, glm::value_ptr(styles.front()));
                 glUniform1iv(m_caseOpaqueLocShelfSlots, count, slots.data());
             } else {
-                glUniform1i(m_caseLocShelfBatch, GL_TRUE);
+                setCaseShelfBatch(GL_TRUE);
                 glUniformMatrix4fv(m_caseLocShelfModels, count, GL_FALSE, glm::value_ptr(models.front()));
                 glUniform4fv(m_caseLocShelfStyles, count, glm::value_ptr(styles.front()));
                 glUniform1iv(m_caseLocShelfSlots, count, slots.data());
@@ -2401,19 +2643,15 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             RenderProfiler::Scope timing(profiler, stage);
             if (pass < 0) {
                 glUseProgram(m_caseOpaqueShader);
-                glUniformMatrix4fv(m_caseOpaqueLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-                glUniformMatrix4fv(m_caseOpaqueLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-                glUniform3fv(m_caseOpaqueLocCamPos, 1, glm::value_ptr(m_camPos));
+                uploadCaseOpaqueCamera();
+                uploadCaseOpaqueBaseColor();
                 glUniform1f(m_caseOpaqueLocOpacity, shelfDimOpacity);
-                glUniform3f(m_caseOpaqueLocBaseColor, 0.15f, 0.17f, 0.22f);
             } else {
                 glUseProgram(m_caseShader);
-                glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-                glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-                glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
-                glUniform1i(m_caseLocTex, 0);
+                uploadCaseCamera();
+                uploadCaseTexUnit();
+                uploadCaseBaseColor();
                 glUniform1f(m_caseLocOpacity, shelfDimOpacity);
-                glUniform3f(m_caseLocBaseColor, 0.15f, 0.17f, 0.22f);
                 glUniform1i(m_caseLocType, pass);
             }
             glBindVertexArray(vao);
@@ -2516,7 +2754,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             drawShelfPass(7, m_statusVAO, RenderStage::Badges);
         }
         glUseProgram(m_caseShader);
-        glUniform1i(m_caseLocShelfBatch, GL_FALSE);
+        setCaseShelfBatch(GL_FALSE);
         glActiveTexture(GL_TEXTURE0);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
@@ -2538,7 +2776,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         if (profiler) profiler->bind();
 
         glUniform1i(m_caseLocType, -1);
-        glUniform3f(m_caseLocBaseColor, 0.15f, 0.17f, 0.22f);
+        uploadCaseBaseColor();
         glDrawElements(GL_TRIANGLES, includeBackFace ? 36 : 30, GL_UNSIGNED_INT, nullptr);
         if (profiler) profiler->draw(includeBackFace ? 12 : 10);
 
@@ -2690,8 +2928,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         glDepthMask(GL_FALSE);
         glUseProgram(m_shadowShader);
         glUniform1f(m_shLocOpacity, ease);
-        glUniformMatrix4fv(m_shLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-        glUniformMatrix4fv(m_shLocView, 1, GL_FALSE, glm::value_ptr(m_view));
+        uploadShadowCamera();
         glBindVertexArray(m_shadowVAO);
         const glm::vec4 shadowStyle(glm::vec3(0.008f, 0.010f, 0.016f), 0.10f * (1.0f - ease));
         glUniform4fv(m_shLocStyle, 1, glm::value_ptr(shadowStyle));
@@ -2706,10 +2943,8 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
 
         // Восстанавливаем шейдер кейса
         glUseProgram(m_caseShader);
-        glUniformMatrix4fv(m_caseLocProj, 1, GL_FALSE, glm::value_ptr(m_proj));
-        glUniformMatrix4fv(m_caseLocView, 1, GL_FALSE, glm::value_ptr(m_view));
-        glUniform3fv(m_caseLocCamPos, 1, glm::value_ptr(m_camPos));
-        glUniform1i(m_caseLocTex, 0);
+        uploadCaseCamera();
+        uploadCaseTexUnit();
         glActiveTexture(GL_TEXTURE0);
 
         glm::mat4 inspM(1.0f);

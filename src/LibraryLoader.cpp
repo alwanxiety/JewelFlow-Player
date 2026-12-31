@@ -126,6 +126,28 @@ bool isSupportedAudioExt(const fs::path& path) {
     return ext == L".mp3" || ext == L".flac" || ext == L".wav" || ext == L".ogg" || ext == L".m4a";
 }
 
+bool writeTextFileAtomic(const fs::path& target, const std::string& data) {
+    std::error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+    const fs::path temp = target.wstring() + L".tmp_" + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) return false;
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        file.flush();
+        if (!file.good()) {
+            file.close();
+            DeleteFileW(temp.c_str());
+            return false;
+        }
+    }
+    if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    return true;
+}
+
 void LibraryLoader::enqueue(Job job) {
     {
         std::lock_guard lock(m_mutex);
@@ -265,6 +287,8 @@ void PlaylistWriter::run(std::stop_token stop) {
             std::error_code error;
             fs::remove(temporary, error);
             AppLog("[LibraryLoader] Failed to save playlist");
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_writeFailed = true;
         }
     }
 }

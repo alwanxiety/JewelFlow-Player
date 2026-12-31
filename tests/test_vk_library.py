@@ -1048,7 +1048,7 @@ class VKLibraryIncrementalSyncTests(unittest.TestCase):
         self.assertEqual(self._read_all_ids(service, 300), expected)
         self.assertEqual(len(set(expected)), 300)
 
-    def test_deleted_track_in_scanned_prefix_is_dropped(self):
+    def test_deleted_track_in_scanned_prefix_requires_full_sync(self):
         write_library_cache(self.data_dir, 42, total=250, prefix="Track")
         old = cached_library_tracks(250, "Track")
         new = make_head_track(0)
@@ -1057,11 +1057,24 @@ class VKLibraryIncrementalSyncTests(unittest.TestCase):
 
         service.start_library_sync()
         state = wait_sync_finished(service)
-        self.assertEqual(state["status"], "done")
-        self.assertTrue(state["complete"])
-        self.assertEqual(state["total"], 250)
-        self.assertEqual(state["loaded_count"], 250)
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(state["code"], "FULL_SYNC_REQUIRED")
+        self.assertTrue(state["needs_full_sync"])
+        self.assertFalse(state["complete"])
         self.assertEqual(client.metadata_calls, [(0, 100)])
+        self.assertTrue(service.library_sync_status()["needs_full_sync"])
+        self.assertEqual(self._read_all_ids(service, 250),
+                         [f"vk_{track.id}" for track in old])
+
+        client.metadata_calls.clear()
+        service.start_library_sync(full=True)
+        done = wait_sync_finished(service)
+        self.assertEqual(done["status"], "done")
+        self.assertTrue(done["complete"])
+        self.assertEqual(done["total"], 250)
+        self.assertEqual(done["loaded_count"], 250)
+        self.assertEqual(client.metadata_calls,
+                         [(0, 100), (100, 100), (200, 100)])
         expected = [f"vk_{new.id}"] + [
             f"vk_{track.id}" for index, track in enumerate(old) if index != 3
         ]
@@ -1447,6 +1460,11 @@ class VKLibrarySafeIncrementalTests(unittest.TestCase):
         old = cached_library_tracks(250, "Track")
         return old, {
             "move_first_to_end": old[1:] + old[:1],
+            "move_second_to_end": old[:1] + old[2:] + old[1:2],
+            "move_third_to_end": old[:2] + old[3:] + old[2:3],
+            "move_50th_to_end": old[:49] + old[50:] + old[49:50],
+            "move_98th_to_end": old[:97] + old[98:] + old[97:98],
+            "move_99th_to_end": old[:98] + old[99:] + old[98:99],
             "delete_200th": old[:199] + old[200:],
             "swap_100_101": old[:99] + [old[100], old[99]] + old[101:],
             "move_last_100_to_front": old[150:] + old[:150],
@@ -1469,7 +1487,9 @@ class VKLibrarySafeIncrementalTests(unittest.TestCase):
         from vk_music.library import LibraryCache
 
         old, scenarios = self._scenarios()
-        for name in ("move_first_to_end", "swap_100_101", "move_last_100_to_front"):
+        for name in ("move_first_to_end", "move_second_to_end", "move_third_to_end",
+                     "move_50th_to_end", "move_98th_to_end", "move_99th_to_end",
+                     "swap_100_101", "move_last_100_to_front"):
             with self.subTest(scenario=name):
                 dir_for_case = self.data_dir / name
                 write_library_cache(dir_for_case, 42, total=250, prefix="Track")
@@ -1490,9 +1510,61 @@ class VKLibrarySafeIncrementalTests(unittest.TestCase):
                 self.assertTrue(reloaded.snapshot()["needs_full_sync"])
                 self.assertEqual(self._cache_ids(reloaded, 250), [track.id for track in old])
 
+    def test_mixed_changes_on_5000_and_10000_tracks_keep_cache_and_require_full_sync(self):
+        from vk_music.library import LibraryCache
+
+        cases = (
+            (5000, "move_2_to_end", lambda old: old[:1] + old[2:] + old[1:2]),
+            (5000, "delete_50th", lambda old: old[:49] + old[50:]),
+            (10000, "move_99th_to_end", lambda old: old[:98] + old[99:] + old[98:99]),
+            (10000, "swap_50_51", lambda old: old[:49] + [old[50], old[49]] + old[51:]),
+            (10000, "insert_and_move",
+             lambda old: [make_head_track(0), old[1]] + old[2:] + [old[0]]),
+        )
+        for total, name, mutate in cases:
+            with self.subTest(total=total, name=name):
+                dir_for_case = self.data_dir / f"mixed_{total}_{name}"
+                write_library_cache(dir_for_case, 42, total=total, prefix="Big")
+                old = cached_library_tracks(total, "Big")
+                current = mutate(old)
+                cache = LibraryCache(dir_for_case, 42)
+                summary = cache.apply_incremental(current[:100], terminal=False)
+                self.assertTrue(summary["needs_full_sync"])
+                self.assertFalse(summary["complete"])
+                self.assertFalse(summary["changed"])
+                self.assertEqual(summary["loaded_count"], total)
+                self.assertEqual(summary["total"], total)
+                self.assertEqual(self._cache_ids(cache, total), [track.id for track in old])
+                reloaded = LibraryCache(dir_for_case, 42)
+                self.assertTrue(reloaded.snapshot()["needs_full_sync"])
+                self.assertEqual(self._cache_ids(reloaded, total),
+                                 [track.id for track in old])
+
+        with self.subTest(total=5000, name="insert_3_head"):
+            dir_for_case = self.data_dir / "mixed_5000_insert_3_head"
+            write_library_cache(dir_for_case, 42, total=5000, prefix="Big")
+            old = cached_library_tracks(5000, "Big")
+            new = [make_head_track(i) for i in range(3)]
+            cache = LibraryCache(dir_for_case, 42)
+            summary = cache.apply_incremental((new + old)[:100], terminal=False)
+            self.assertFalse(summary["needs_full_sync"])
+            self.assertTrue(summary["complete"])
+            self.assertTrue(summary["changed"])
+            self.assertEqual(summary["added"], 3)
+            self.assertEqual(summary["removed"], 0)
+            self.assertEqual(summary["loaded_count"], 5003)
+            self.assertEqual(summary["total"], 5003)
+            expected = [track.id for track in new + old]
+            self.assertEqual(self._cache_ids(cache, 5003), expected)
+            reloaded = LibraryCache(dir_for_case, 42)
+            self.assertFalse(reloaded.snapshot()["needs_full_sync"])
+            self.assertEqual(self._cache_ids(reloaded, 5003), expected)
+
     def test_incremental_sync_reports_full_sync_required_and_manual_full_sync_reconciles(self):
         old, scenarios = self._scenarios()
-        for name in ("move_first_to_end", "swap_100_101", "move_last_100_to_front", "delete_200th"):
+        for name in ("move_first_to_end", "move_second_to_end", "move_third_to_end",
+                     "move_50th_to_end", "move_98th_to_end", "move_99th_to_end",
+                     "swap_100_101", "move_last_100_to_front", "delete_200th"):
             with self.subTest(scenario=name):
                 dir_for_case = self.data_dir / name
                 current = scenarios[name]
@@ -1666,6 +1738,44 @@ class VKClientLibrarySafetyTests(unittest.TestCase):
         self.assertEqual(track.id, "1_2")
         self.assertEqual(track.cover_url, "https://sun9-1.userapi.com/cover.jpg")
         self.assertIsNone(client.account_id)
+
+
+class VKLibraryCacheFailureTests(unittest.TestCase):
+    def test_insert_page_failure_rolls_back_memory_and_preserves_disk(self):
+        from vk_music.library import LibraryCache
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data_dir = Path(tmp)
+            write_library_cache(data_dir, 42, total=100, prefix="Track")
+            cache = LibraryCache(data_dir, 42)
+            before_bytes = cache.path.read_bytes()
+            before_ids = [entry["id"] for entry in cache.slice(0, 100)[0]]
+            replacement = [make_head_track(i) for i in range(100)]
+            with patch("vk_music.library.os.replace", side_effect=OSError("disk full")):
+                self.assertFalse(cache.insert_page(0, replacement, terminal=True))
+            self.assertEqual(cache.path.read_bytes(), before_bytes)
+            self.assertEqual([entry["id"] for entry in cache.slice(0, 100)[0]], before_ids)
+            self.assertEqual(cache.snapshot()["loaded_count"], 100)
+            self.assertFalse(cache._dirty)
+
+    def test_apply_incremental_failure_rolls_back_memory_and_preserves_disk(self):
+        from vk_music.library import LibraryCache
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            data_dir = Path(tmp)
+            write_library_cache(data_dir, 42, total=250, prefix="Track")
+            cache = LibraryCache(data_dir, 42)
+            before_bytes = cache.path.read_bytes()
+            old = cached_library_tracks(250, "Track")
+            new = [make_head_track(i) for i in range(3)] + old
+            with patch("vk_music.library.os.replace", side_effect=OSError("disk full")):
+                summary = cache.apply_incremental(new[:100], terminal=False)
+            self.assertTrue(summary.get("save_failed"))
+            self.assertFalse(summary["changed"])
+            self.assertFalse(summary["needs_full_sync"])
+            self.assertEqual(cache.path.read_bytes(), before_bytes)
+            self.assertEqual([entry["id"] for entry in cache.slice(0, 250)[0]],
+                             [track.id for track in old])
 
 
 if __name__ == "__main__":

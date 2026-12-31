@@ -264,9 +264,36 @@ private:
     InvalidateFramebufferProc m_invalidateFramebuffer = nullptr;
     int m_samples = 2;
 
+    struct CameraUniformCache {
+        bool projValid = false;
+        bool viewValid = false;
+        bool camPosValid = false;
+    };
+    CameraUniformCache m_caseCameraCache;
+    CameraUniformCache m_caseOpaqueCameraCache;
+    CameraUniformCache m_shadowCameraCache;
+    bool m_caseBaseColorValid = false;
+    bool m_caseOpaqueBaseColorValid = false;
+    bool m_caseTexUnitValid = false;
+    int m_caseShelfBatchCache = -1;
+    int m_caseOpaqueShelfBatchCache = -1;
+
     void buildGeometry();
     void compileShaders();
+    void warmupPipelineResources();
     void applyCameraView();
+    void uploadCameraUniforms(GLint locProj, GLint locView, GLint locCamPos, CameraUniformCache& cache);
+    void uploadCaseCamera();
+    void uploadCaseOpaqueCamera();
+    void uploadShadowCamera();
+    void uploadCaseBaseColor();
+    void uploadCaseOpaqueBaseColor();
+    void uploadCaseTexUnit();
+    void setCaseShelfBatch(int value);
+    void setCaseOpaqueShelfBatch(int value);
+    void invalidateCameraUniformCache();
+    void invalidateUniformCache();
+    bool m_pipelineWarmupDone = false;
 
     struct VisibleCase {
         int trackIdx;

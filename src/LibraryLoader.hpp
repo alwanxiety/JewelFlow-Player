@@ -11,6 +11,7 @@
 #include <vector>
 
 bool isSupportedAudioExt(const std::filesystem::path& path);
+bool writeTextFileAtomic(const std::filesystem::path& target, const std::string& data);
 
 class LibraryLoader {
 public:
@@ -47,6 +48,12 @@ public:
     ~PlaylistWriter() { finish(); }
     void save(std::filesystem::path file, std::vector<std::wstring> paths);
     void finish();
+    bool takeFailure() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const bool failed = m_writeFailed;
+        m_writeFailed = false;
+        return failed;
+    }
 
 private:
     struct Save {
@@ -58,5 +65,6 @@ private:
     std::mutex m_mutex;
     std::condition_variable_any m_ready;
     std::optional<Save> m_pending;
+    bool m_writeFailed = false;
     std::jthread m_worker{[this](std::stop_token stop) { run(stop); }};
 };

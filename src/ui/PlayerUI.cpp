@@ -147,8 +147,18 @@ void drawUnderBoxHoverPopup(const UnderBoxHoverContext& ctx) {
             }
 
             glm::vec2 anchor = renderer.getBoxBottomScreenPos(bestHoverSlot, bestHoverWeight, g_shelfScroll);
-            std::string titleText = truncateUtf8(ht.title, 30);
-            std::string artistText = truncateUtf8(ht.artist, 32);
+            static std::string s_hoverSourceTitle;
+            static std::string s_hoverSourceArtist;
+            static std::string s_hoverTitle;
+            static std::string s_hoverArtist;
+            if (ht.title != s_hoverSourceTitle || ht.artist != s_hoverSourceArtist) {
+                s_hoverSourceTitle = ht.title;
+                s_hoverSourceArtist = ht.artist;
+                s_hoverTitle = truncateUtf8(ht.title, 30);
+                s_hoverArtist = truncateUtf8(ht.artist, 32);
+            }
+            const std::string& titleText = s_hoverTitle;
+            const std::string& artistText = s_hoverArtist;
 
             ImVec2 tSz = ImGui::CalcTextSize(titleText.c_str());
             ImVec2 aSz = ImGui::CalcTextSize(artistText.c_str());
@@ -332,7 +342,6 @@ void drawTopLeftPills(const TopPillsContext& ctx) {
                 lastActiveTime = now;
             }
             if (ImGui::IsItemHovered()) {
-                lastActiveTime = now;
                 showItemTooltip("Все полки");
             }
         }
@@ -626,8 +635,22 @@ void drawPlayerDock(const DockUIContext& ctx) {
                 s_scrubTime = curSec;
             }
 
-            std::string curTimeStr = formatTime(s_isScrubbing ? s_scrubTime : curSec);
-            std::string totTimeStr = formatTime(totSec);
+            static int s_cachedCurSeconds = INT_MIN;
+            static int s_cachedTotSeconds = INT_MIN;
+            static std::string s_cachedCurTimeStr;
+            static std::string s_cachedTotTimeStr;
+            const int curSeconds = static_cast<int>(std::floor(s_isScrubbing ? s_scrubTime : curSec));
+            const int totSeconds = static_cast<int>(std::floor(totSec));
+            if (curSeconds != s_cachedCurSeconds) {
+                s_cachedCurSeconds = curSeconds;
+                s_cachedCurTimeStr = formatTime(s_isScrubbing ? s_scrubTime : curSec);
+            }
+            if (totSeconds != s_cachedTotSeconds) {
+                s_cachedTotSeconds = totSeconds;
+                s_cachedTotTimeStr = formatTime(totSec);
+            }
+            const std::string& curTimeStr = s_cachedCurTimeStr;
+            const std::string& totTimeStr = s_cachedTotTimeStr;
 
             ImVec2 curTimeSz = ImGui::CalcTextSize(curTimeStr.c_str());
             ImVec2 totTimeSz = ImGui::CalcTextSize(totTimeStr.c_str());

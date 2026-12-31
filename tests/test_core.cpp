@@ -2,6 +2,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "Animation.hpp"
+#include "FramePacing.hpp"
+#include "FrameDiagnostics.hpp"
 #include "LyricsFetcher.hpp"
 #include "CoverFetcher.hpp"
 #include "Metadata.hpp"
@@ -66,8 +68,8 @@ static std::string taggedMp4(const std::string& picture, const std::string& albu
 }
 
 int main(int argc, char** argv) {
-    // ??? ????? ?????????? ????????????? ????????? ??????? ??????,
-    // ????? ?? ??????????? ???????? ??????????/???? ????????????.
+    // Данные теста размещаем во временном каталоге с уникальным именем,
+    // чтобы не пересекаться с другими запусками и не трогать файлы пользователя.
     wchar_t testTempPath[MAX_PATH]{};
     wchar_t testTempRoot[MAX_PATH]{};
     std::wstring testDataDir;
@@ -868,6 +870,67 @@ int main(int argc, char** argv) {
             CHECK(fetcher.getLyrics(audioA.wstring())->status == LyricsStatus::None);
             const auto stA = fetcher.getRefreshStatus(audioA.wstring());
             CHECK(stA.requestId == 0 && stA.outcome == LyricsRefreshOutcome::None);
+        }
+
+        // Ошибка записи обновлённого текста не должна показывать успех и терять прежний текст.
+        {
+            const fs::path audio = folder / "save_fail.mp3";
+            const fs::path lrc = folder / "save_fail.lrc";
+            { std::ofstream(audio, std::ios::binary) << "fake-audio-save-fail"; }
+            { std::ofstream(lrc, std::ios::binary) << "[00:01.00]line one here\n"; }
+            providerText = "line one here\nline two here\nline three here\nline four here\n";
+            fetcher.setDownloadedLyricsProvider([&](const std::wstring&) { return providerText; });
+            const uint64_t token1 = fetcher.forceRefresh(audio.wstring(), "Save Fail", "Mock Artist", 120, false);
+            CHECK(token1 != 0);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token1 && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            const auto baseline = fetcher.getLyrics(audio.wstring());
+            CHECK(baseline && baseline->status == LyricsStatus::FoundPlain);
+            const std::string baselineText = baseline ? baseline->plainText : std::string();
+
+            const std::string hash = StoragePaths::pathCacheHash(audio.wstring());
+            const std::wstring wideHash(hash.begin(), hash.end());
+            const fs::path cacheFile = fs::path(StoragePaths::layout().cacheLyrics) / (wideHash + L".lrc");
+            const HANDLE cacheLock = CreateFileW(cacheFile.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(cacheLock != INVALID_HANDLE_VALUE);
+
+            { std::ofstream(lrc, std::ios::binary)
+                << "[00:01.00]line one here\n[00:04.00]line two here\n"
+                   "[00:08.00]line three here\n[00:12.00]line four here\n"; }
+            const uint64_t token2 = fetcher.forceRefresh(audio.wstring(), "Save Fail", "Mock Artist", 120, false);
+            CHECK(token2 != 0 && token2 != token1);
+            bool sawUpdated = false;
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                if (st.requestId == token2 && st.outcome == LyricsRefreshOutcome::Updated) sawUpdated = true;
+                return st.requestId == token2 && st.outcome != LyricsRefreshOutcome::Pending;
+            }));
+            CHECK(!sawUpdated);
+            CHECK(fetcher.getRefreshStatus(audio.wstring()).outcome == LyricsRefreshOutcome::Error);
+            const auto afterFailure = fetcher.getLyrics(audio.wstring());
+            CHECK(afterFailure == baseline);
+            CHECK(afterFailure && afterFailure->plainText == baselineText);
+            LyricsResult disk;
+            CHECK(LyricsFetcher::loadFromDiskCache(audio.wstring(), disk));
+            CHECK(disk.status == LyricsStatus::FoundPlain && disk.plainText == baselineText);
+            if (cacheLock != INVALID_HANDLE_VALUE) CloseHandle(cacheLock);
+
+            const uint64_t token3 = fetcher.forceRefresh(audio.wstring(), "Save Fail", "Mock Artist", 120, false);
+            CHECK(token3 != 0 && token3 != token2);
+            CHECK(waitFor([&] {
+                const auto st = fetcher.getRefreshStatus(audio.wstring());
+                return st.requestId == token3 && st.outcome == LyricsRefreshOutcome::Updated;
+            }));
+            const auto recovered = fetcher.getLyrics(audio.wstring());
+            CHECK(recovered && recovered != baseline && recovered->status == LyricsStatus::FoundSynced);
+            CHECK(recovered && recovered->lines.size() == 4);
+            LyricsResult recoveredDisk;
+            CHECK(LyricsFetcher::loadFromDiskCache(audio.wstring(), recoveredDisk));
+            CHECK(recoveredDisk.status == LyricsStatus::FoundSynced);
+            CHECK(recovered && recoveredDisk.plainText == recovered->plainText);
         }
 
         std::error_code cleanup;
@@ -1769,6 +1832,177 @@ int main(int argc, char** argv) {
                                     false, true, true, 0, false, true));
         CHECK(!shouldAutoPaginateVk(false, false, true, false, false, false, true, false,
                                     false, true, true, 0, false, true));
+    }
+
+    {
+        namespace fs2 = std::filesystem;
+        const fs2::path atomicTestDir = fs2::temp_directory_path() /
+            (L"jf_atomic_fail_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()));
+        fs2::create_directories(atomicTestDir);
+        const fs2::path atomicTarget = atomicTestDir / L"data.cfg";
+        { std::ofstream(atomicTarget, std::ios::binary) << "old-data"; }
+        const HANDLE lock = CreateFileW(atomicTarget.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lock != INVALID_HANDLE_VALUE);
+        CHECK(!writeTextFileAtomic(atomicTarget, "new-data"));
+        { std::ifstream in(atomicTarget, std::ios::binary); std::ostringstream ss; ss << in.rdbuf(); CHECK(ss.str() == "old-data"); }
+        CloseHandle(lock);
+        CHECK(writeTextFileAtomic(atomicTarget, "new-data"));
+        { std::ifstream in(atomicTarget, std::ios::binary); std::ostringstream ss; ss << in.rdbuf(); CHECK(ss.str() == "new-data"); }
+        PlaylistWriter writer;
+        { std::ofstream(atomicTarget, std::ios::binary) << "old-playlist"; }
+        const HANDLE playlistLock = CreateFileW(atomicTarget.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(playlistLock != INVALID_HANDLE_VALUE);
+        writer.save(atomicTarget, {L"C:\\music\\one.mp3"});
+        writer.finish();
+        CHECK(writer.takeFailure());
+        { std::ifstream in(atomicTarget, std::ios::binary); std::ostringstream ss; ss << in.rdbuf(); CHECK(ss.str() == "old-playlist"); }
+        if (playlistLock != INVALID_HANDLE_VALUE) CloseHandle(playlistLock);
+        std::error_code cleanup2;
+        fs2::remove_all(atomicTestDir, cleanup2);
+    }
+
+    {
+        // Frame pacing: refresh rates, divisors, caps and software-wait policy.
+        CHECK(FramePacing::normalizeRefreshHz(0.0) == 60.0);
+        CHECK(FramePacing::normalizeRefreshHz(59.940, 60.0) == 59.94);
+        CHECK(FramePacing::normalizeRefreshHz(239.760) == 239.76);
+        CHECK(FramePacing::normalizeRefreshHz(240.001) == 240.0);
+        CHECK(FramePacing::normalizeRefreshHz(10000.0) == 60.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Standard, 240.001) == 40.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Active, 240.001, 120.0) == 120.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Panel, 240.001) == 60.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Active, 240.0) == 240.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Active, 165.0) == 165.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Active, 359.0) == 359.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Active, 240.0, 120.0) == 120.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Active, 165.0, 120.0) == 82.5);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Panel, 240.0) == 60.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Paused, 240.0) == 4.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Paused, 144.0) == 4.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Standard, 240.0) == 40.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Panel, 165.0, 0.0, true) == 60.0);
+        CHECK(FramePacing::targetFps(FramePacing::Mode::Panel, 75.0, 0.0, true) == 60.0);
+        CHECK(!FramePacing::needsSoftwarePacing(FramePacing::Mode::Active, 240.0));
+        CHECK(FramePacing::needsSoftwarePacing(FramePacing::Mode::Active, 240.0, 120.0));
+        CHECK(FramePacing::needsSoftwarePacing(FramePacing::Mode::Panel, 240.0));
+        CHECK(FramePacing::needsSoftwarePacing(FramePacing::Mode::Paused, 60.0));
+        CHECK(FramePacing::waitLeadSeconds(1.0 / 240.0) >= 0.00035);
+        CHECK(FramePacing::waitLeadSeconds(0.25) <= 0.0015);
+
+        FramePacing::MonitorRefreshTracker tracker(60.0);
+        CHECK(!tracker.sample(240.0, 1.0));
+        CHECK(tracker.current() == 60.0);
+        CHECK(tracker.sample(240.0, 1.1));
+        CHECK(tracker.current() == 240.0);
+        CHECK(!tracker.sample(239.76, 1.2));
+        CHECK(tracker.sample(239.76, 1.3));
+        CHECK(tracker.current() == 239.76);
+        tracker.force(144.0);
+        CHECK(tracker.current() == 144.0);
+        CHECK(!tracker.sample(59.94, 2.0));
+        CHECK(tracker.sample(59.94, 2.1));
+        CHECK(tracker.current() == 59.94);
+
+        FramePacing::AdaptiveActiveCap cap;
+        for (int i = 0; i < 60; ++i) cap.update(0.008, 240.0, true);
+        CHECK(cap.divisor() == 2.0);
+        CHECK(std::abs(cap.update(0.00833, 240.0, true) - 120.0) < 0.01);
+        for (int i = 0; i < 1500; ++i) cap.update(1.0 / 240.0, 240.0, true);
+        CHECK(cap.divisor() == 1.0);
+        for (int i = 0; i < 60; ++i) cap.update(0.008, 240.0, true);
+        CHECK(cap.divisor() == 2.0);
+        cap.update(0.25, 240.0, false);
+        CHECK(cap.divisor() == 1.0);
+        CHECK(!cap.degraded());
+    }
+
+    {
+        // Float precision at large scroll coordinates must terminate rather
+        // than looping forever with a non-moving value (bug #4).
+        float value = 1000000.0f;
+        const float target = 1500000.0f;
+        int iter = 0;
+        while (value != target && iter < 5000) {
+            const float next = Animation::follow(value, target, 0.1f, 0.0001f);
+            CHECK(next != value); // always makes representable progress
+            CHECK(std::isfinite(next));
+            value = next;
+            ++iter;
+        }
+        CHECK(value == target);
+        CHECK(iter < 5000);
+
+        float huge = 1.0e7f;
+        const float hugeTarget = huge + 4096.0f;
+        iter = 0;
+        while (huge != hugeTarget && iter < 20000) {
+            const float next = Animation::follow(huge, hugeTarget, Animation::followWeight(13.5f, 1.0f / 120.0f), 0.0001f);
+            CHECK(next != huge);
+            huge = next;
+            ++iter;
+        }
+        CHECK(huge == hugeTarget);
+
+        CHECK(Animation::follow(0.0f, 0.0005f, 0.5f, 0.001f) == 0.0005f);
+        CHECK(Animation::advance(1.0f, 2.0f, 1e-9f) == 2.0f);
+        CHECK(Animation::advance(2.0f, 1.0f, 0.25f) == 1.75f);
+
+        // Same exponential follow trajectory regardless of frame rate.
+        float a = 10000.0f, b = 10000.0f;
+        for (int i = 0; i < 30; ++i)
+            a = Animation::follow(a, 0.0f, Animation::followWeight(13.5f, 1.0f / 30.0f), 0.00001f);
+        for (int i = 0; i < 240; ++i)
+            b = Animation::follow(b, 0.0f, Animation::followWeight(13.5f, 1.0f / 240.0f), 0.00001f);
+        CHECK(std::abs(a - b) < 2.0f);
+        CHECK(std::abs(a - 10000.0f * std::exp(-13.5f)) < 5.0f);
+    }
+
+    {
+        FrameDiagnostics diagnostics;
+        diagnostics.reset();
+        FrameDiagnosticSample base;
+        base.intervalMs = 4.17;
+        base.cpuMs = 1.0;
+        base.gpuMs = 2.0;
+        base.swapMs = 0.5;
+        base.targetFps = 240.0;
+        base.activeMode = true;
+        base.modeId = 3;
+        for (int i = 0; i < 100; ++i) diagnostics.record(base);
+        FrameDiagnosticSample drop = base;
+        drop.intervalMs = 26.0;
+        diagnostics.record(drop);
+        FrameDiagnosticSample idle;
+        idle.intervalMs = 250.0;
+        idle.cpuMs = 1.0;
+        idle.gpuMs = 2.0;
+        idle.targetFps = 4.0;
+        idle.activeMode = false;
+        idle.modeId = 0;
+        diagnostics.record(idle);
+        FrameDiagnosticSample idleHitch = idle;
+        idleHitch.intervalMs = 500.0;
+        diagnostics.record(idleHitch);
+        const auto& s = diagnostics.summarize();
+        CHECK(s.frames == 103);
+        CHECK(s.activeFrames == 101);
+        CHECK(s.economyFrames == 2);
+        CHECK(s.realDropFrames == 1);
+        CHECK(s.missedTargetFrames >= 5);
+        CHECK(s.over8_33 == 1);
+        CHECK(s.over12 == 1);
+        CHECK(s.over25 == 1);
+        CHECK(s.over50 == 0);
+        CHECK(s.transitions == 1);
+        CHECK(s.modeFrames[3] == 101);
+        CHECK(s.modeFrames[0] == 2);
+        CHECK(s.p50 > 4.0 && s.p50 < 4.5);
+        CHECK(s.p999 >= 26.0);
+        CHECK(s.low1Fps > 0.0 && s.low01Fps > 0.0);
+        CHECK(std::abs(s.avgCpuMs - 1.0) < 0.001);
+        CHECK(std::abs(s.avgGpuMs - 2.0) < 0.001);
     }
 
     if (g_failures == 0) {

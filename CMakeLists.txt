@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.5.2 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.5.3 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)

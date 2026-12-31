@@ -94,9 +94,19 @@ public:
         m_file.flush();
     }
 
+    void diag(const std::string& extra) {
+        if (!m_enabled) return;
+        const double t = elapsedMs();
+        const double age = processAgeMs();
+        m_file << "diag,0," << fmt(t) << "," << fmt(age);
+        for (int i = 0; i < 27; ++i) m_file << ",";
+        m_file << sanitize(extra.c_str()) << "\n";
+    }
+
     void frame(int rate, bool vkShelf, bool overview, float scrollVel,
                bool playing, double audioPosSec,
-               const RenderProfiler* profiler, bool profilerActive, size_t textureBytes) {
+               const RenderProfiler* profiler, bool profilerActive, size_t textureBytes,
+               const std::string& extra = std::string()) {
         if (!m_enabled) return;
         const double nowMs = glfwGetTimeMs();
         const double t = elapsedMs();
@@ -148,8 +158,12 @@ public:
         for (size_t i = 0; i < kRenderStageCount; ++i) m_file << "," << fmt(profilerActive ? gpu[i] : 0.0f);
         m_file << "," << fmt(cpuMs) << "," << fmt(rssMb) << "," << fmt(privMb)
                << "," << fmt(vramMb) << "," << fmt(static_cast<double>(textureBytes) / (1024.0 * 1024.0));
-        if (m_frame == 1) m_file << ",first_frame";
-        m_file << "\n";
+        std::string extraCol = (m_frame == 1) ? "first_frame" : std::string();
+        if (!extra.empty()) {
+            if (!extraCol.empty()) extraCol += ";";
+            extraCol += extra;
+        }
+        m_file << "," << extraCol << "\n";
         if ((m_frame % 60) == 0) m_file.flush();
     }
 

@@ -21,7 +21,7 @@
 extern bool g_showTrackEditor;
 extern int g_trackEditorIndex;
 extern char g_editorUrl[2048];
-extern char g_editorLyrics[65536];
+extern std::string g_editorLyrics;
 extern std::wstring g_editorCoverPath;
 extern GLuint g_editorCoverTex;
 extern int g_editorCoverW;
@@ -77,3 +77,6 @@ void saveEditorTrackNames(int index, AudioEngine& audio);
 void startEditorCoverEmbed(int trackIdx, AudioEngine& audio);
 void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio);
 void processEditorJobs(AudioEngine& audio);
+void cleanupEditorThreads();
+bool InputEditorLyricsMultiline(const char* label, std::string& text, const ImVec2& size,
+                                ImGuiInputTextFlags flags);

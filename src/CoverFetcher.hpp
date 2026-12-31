@@ -6,7 +6,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <unordered_set>
+#include <unordered_map>
 #include <deque>
+#include <chrono>
 #include <filesystem>
 #include <cstdint>
 #include <span>
@@ -70,5 +72,6 @@ private:
 
     std::deque<RequestItem> m_queue;
     std::unordered_set<std::wstring> m_inFlight;
+    std::unordered_map<std::wstring, std::chrono::steady_clock::time_point> m_negativeUntil;
     std::vector<CoverResult> m_completed;
 };

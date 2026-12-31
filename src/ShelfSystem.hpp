@@ -35,6 +35,8 @@ struct VkShelfTrack {
     double localExistsCheckedAt = -1.0;
     bool localExists = false;
     int localIndexCache = -1;
+    uint64_t localCheckRequest = 0;
+    bool localCheckQueued = false;
 };
 
 struct ShelfDiagnostics {
@@ -89,6 +91,12 @@ int activeSelectedIndex();
 std::vector<int>& activeHoverList();
 int& activeLastHoverIndex();
 void markActiveSearchChanged();
+void setStartupCacheOnly(bool enabled);
+bool startupCacheOnly();
+bool vkManualLoadRequired();
+void loadVkLibraryManually();
+std::string localShelfSearchQuery();
+bool localShelfSearchIsOnline();
 
 // Overview mode (real two-row spatial transition state machine)
 enum class OverviewPhase { Closed, Opening, Overview, Approach, Return };
@@ -169,6 +177,10 @@ const std::vector<float>& vkStatusProgress();
 const std::vector<int>& vkStatusPrevKinds();
 const std::vector<float>& vkStatusBlend();
 
+// Marks recent direct user scrolling input for the VK shelf so cover loading
+// can cancel stale work immediately while still settling quickly afterwards.
+void notifyVkUserScroll();
+
 // Updates covers/badges/status/prefetch while the VK shelf is active.
 bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
                    bool* outVisibleTexturesPending = nullptr,
@@ -209,6 +221,7 @@ struct VkDownloadIntent {
 };
 uint64_t nextInteractionSeq();
 uint64_t currentInteractionSeq();
+uint64_t nextPrefetchSeq();
 void beginVkDownloadIntent(const std::string& trackId, int vkIndex, bool playAfter,
                            bool userSelected, bool autoPrefetch, uint64_t seq);
 void clearVkDownloadIntent(const std::string& trackId);

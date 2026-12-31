@@ -2439,7 +2439,6 @@ void LyricsFetcher::workerFunc(const Request& req) {
             const bool hadNotFound = currentIt != m_cache.end() && currentIt->second.result &&
                 currentIt->second.result->status == LyricsStatus::NotFound;
             if (outcome == LyricsRefreshOutcome::Updated) {
-                storeCachedLyrics(widePath, snapshot);
                 saveDisk = true;
             } else if (!hadFound && !hadNotFound) {
                 storeCachedLyrics(widePath, snapshot);
@@ -2447,19 +2446,20 @@ void LyricsFetcher::workerFunc(const Request& req) {
         }
         if (saveDisk) {
             std::lock_guard diskLock(m_diskMutex);
-            {
-                std::lock_guard lock(m_mutex);
-                if (m_requestId.load() != reqId) return;
-                const auto current = m_cache.find(widePath);
-                if (current == m_cache.end() || current->second.result != snapshot) return;
-            }
-            saveToDiskCache(widePath, *snapshot);
-            if (publishOutcome) {
+            if (m_requestId.load() != reqId) return;
+            if (!saveToDiskCache(widePath, *snapshot)) {
                 std::lock_guard lock(m_mutex);
                 if (m_requestId.load() == reqId &&
                     m_refresh.path == widePath && m_refresh.requestId == reqId) {
-                    m_refresh.outcome = outcome;
+                    m_refresh.outcome = LyricsRefreshOutcome::Error;
                 }
+                return;
+            }
+            std::lock_guard lock(m_mutex);
+            if (m_requestId.load() != reqId) return;
+            storeCachedLyrics(widePath, snapshot);
+            if (publishOutcome && m_refresh.path == widePath && m_refresh.requestId == reqId) {
+                m_refresh.outcome = outcome;
             }
         } else if (publishOutcome) {
             std::lock_guard lock(m_mutex);

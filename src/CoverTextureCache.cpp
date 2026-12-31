@@ -13,7 +13,6 @@ constexpr size_t kMaxCachedEntries = 128;
 constexpr size_t kMaxDecodedCovers = 8;
 constexpr size_t kDecodedQueueBudget = 8 * 1024 * 1024;
 constexpr size_t kMaxUploadsPerFrame = 8;
-constexpr auto kUploadTimeBudget = std::chrono::milliseconds(4);
 
 size_t textureBytes(int width, int height) {
     size_t bytes = 0;
@@ -39,9 +38,14 @@ CoverTextureCache::CoverTextureCache(Prepare prepare, size_t budget, size_t work
         const unsigned hw = std::thread::hardware_concurrency();
         workerCount = std::clamp<size_t>((static_cast<size_t>(hw) + 1) / 2, 2, 4);
     }
-    const size_t count = std::max<size_t>(1, workerCount);
-    m_workers.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
+    m_workerCount = std::max<size_t>(1, workerCount);
+    m_workers.reserve(m_workerCount);
+}
+
+void CoverTextureCache::startWorkersLocked() {
+    if (m_workersStarted || m_shutdown || m_workerCount == 0) return;
+    m_workersStarted = true;
+    for (size_t i = 0; i < m_workerCount; ++i) {
         m_workers.emplace_back([this](std::stop_token stop) { run(stop); });
     }
 }
@@ -114,6 +118,10 @@ std::pair<int, int> CoverTextureCache::sourceSize(std::wstring_view path) const 
 }
 
 void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_shutdown) return;
+    }
     ++m_frame;
     m_missing.clear();
     std::unordered_set<std::wstring_view> seen;
@@ -134,9 +142,9 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
     }
 
     const std::unordered_set<std::wstring_view> wanted(m_missing.begin(), m_missing.end());
-    const auto started = std::chrono::steady_clock::now();
     std::vector<Decoded> uploads;
     uploads.reserve(kMaxUploadsPerFrame);
+    auto& uploadBudget = sharedUploadBudget();
     if (m_workRequested || !m_missing.empty()) {
         {
             std::lock_guard lock(m_mutex);
@@ -170,6 +178,7 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
             size_t activeDecoding = 0;
             for (const auto& entry : m_decoding) if (!entry.discard) ++activeDecoding;
             m_workRequested = !m_missing.empty() || !m_decoded.empty() || activeDecoding > 0 || !m_jobs.empty();
+            if (!m_jobs.empty()) startWorkersLocked();
         }
         m_ready.notify_all();
     }
@@ -177,11 +186,14 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
     std::vector<Decoded> leftover;
     size_t uploadedCount = 0;
     for (auto& item : uploads) {
-        if (uploadedCount > 0 && std::chrono::steady_clock::now() - started >= kUploadTimeBudget) {
+        if (!uploadBudget.canUpload()) {
             leftover.push_back(std::move(item));
             continue;
         }
+        const auto uploadStarted = std::chrono::steady_clock::now();
         const GLuint id = MetadataParser::uploadPreparedCover(item.cover);
+        uploadBudget.recordUpload(
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStarted).count());
         const size_t bytes = id ? textureBytes(item.cover.width, item.cover.height) : 0;
         m_textureBytes += bytes;
         if (id) ++m_revision;
@@ -285,20 +297,33 @@ void CoverTextureCache::run(std::stop_token stop) {
                 [&](const InFlight& entry) { return entry.path == path; });
             const bool discard = it != m_decoding.end() && it->discard;
             if (it != m_decoding.end()) m_decoding.erase(it);
-            if (!discard) m_decoded.push_back({std::move(path), std::move(cover)});
+            if (!discard && !m_shutdown) m_decoded.push_back({std::move(path), std::move(cover)});
         }
         m_ready.notify_all();
     }
 }
 
 void CoverTextureCache::shutdown() {
-    for (auto& worker : m_workers) worker.request_stop();
+    std::vector<std::jthread> workers;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_shutdown) return;
+        m_shutdown = true;
+        workers.swap(m_workers);
+        m_jobs.clear();
+        m_decoded.clear();
+        m_decoding.clear();
+        m_workRequested = false;
+    }
+    for (auto& worker : workers) worker.request_stop();
     m_ready.notify_all();
-    for (auto& worker : m_workers) worker.join();
+    for (auto& worker : workers) if (worker.joinable()) worker.join();
     for (auto& [path, texture] : m_textures) {
         if (texture.id) glDeleteTextures(1, &texture.id);
     }
     m_textures.clear();
+    m_failedAttempts.clear();
+    m_textureBytes = 0;
     m_placeholderPool.reset();
     m_placeholdersReady = false;
 }

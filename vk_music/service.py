@@ -921,7 +921,9 @@ class VKService:
         resolved, tracks, terminal = self._fetch_library_page_network_data(
             account_id, offset, fetch_limit, cancel_event, epoch)
         store = self._library_store(resolved)
-        store.insert_page(offset, tracks, terminal=terminal)
+        if store.insert_page(offset, tracks, terminal=terminal) is False:
+            raise VKError("CACHE_WRITE_FAILED", "Не удалось сохранить кэш библиотеки VK",
+                          stage="library", retryable=False)
         self._remember_library_account(resolved)
         return resolved
 
@@ -1342,11 +1344,20 @@ class VKService:
 
         store = self._library_store(account_id)
         try:
-            store.apply_incremental(entries, terminal=True)
+            full_summary = store.apply_incremental(entries, terminal=True)
         except Exception as exc:
             self._finish_sync(
                 gen, "error", code="VK_ERROR",
                 message=sanitize(str(exc)) or "Не удалось обновить кэш библиотеки VK",
+                account_id=account_id, next_offset=old_next,
+                loaded_count=old_loaded, total=old_total, complete=False,
+                needs_full_sync=old_needs, retry_after=0.0,
+                pages_fetched=pages_fetched, pages_skipped=0)
+            return
+        if full_summary.get("save_failed"):
+            self._finish_sync(
+                gen, "error", code="CACHE_WRITE_FAILED",
+                message="Не удалось сохранить кэш библиотеки VK",
                 account_id=account_id, next_offset=old_next,
                 loaded_count=old_loaded, total=old_total, complete=False,
                 needs_full_sync=old_needs, retry_after=0.0,
@@ -1512,6 +1523,14 @@ class VKService:
                             self._finish_sync(
                                 gen, "error", code="VK_ERROR",
                                 message=sanitize(str(exc)) or "Не удалось обновить кэш библиотеки VK",
+                                retry_after=0.0, next_offset=int(snap["next_offset"]),
+                                pages_fetched=pages_fetched,
+                                pages_skipped=pages_skipped)
+                            return
+                        if summary.get("save_failed"):
+                            self._finish_sync(
+                                gen, "error", code="CACHE_WRITE_FAILED",
+                                message="Не удалось сохранить кэш библиотеки VK",
                                 retry_after=0.0, next_offset=int(snap["next_offset"]),
                                 pages_fetched=pages_fetched,
                                 pages_skipped=pages_skipped)

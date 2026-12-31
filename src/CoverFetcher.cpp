@@ -373,9 +373,37 @@ void CoverFetcher::requestCover(const std::wstring& widePath,
                                 bool forceRefresh) {
     if (widePath.empty() || title.empty()) return;
     std::unique_lock<std::mutex> lock(m_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (!forceRefresh) {
+        const auto negative = m_negativeUntil.find(widePath);
+        if (negative != m_negativeUntil.end()) {
+            if (now < negative->second) return;
+            m_negativeUntil.erase(negative);
+        }
+    } else {
+        m_negativeUntil.erase(widePath);
+    }
     if (!forceRefresh && m_inFlight.count(widePath)) return;
-    m_inFlight.insert(widePath);
-    m_queue.push_back({widePath, artist, title, album, forceRefresh});
+    constexpr size_t kMaxQueue = 256;
+    if (forceRefresh) {
+        for (auto it = m_queue.begin(); it != m_queue.end();) {
+            if (it->widePath == widePath) {
+                it = m_queue.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (m_queue.size() >= kMaxQueue) {
+            m_inFlight.erase(m_queue.back().widePath);
+            m_queue.pop_back();
+        }
+        m_inFlight.insert(widePath);
+        m_queue.push_front({widePath, artist, title, album, true});
+    } else {
+        if (m_queue.size() >= kMaxQueue) return;
+        m_inFlight.insert(widePath);
+        m_queue.push_back({widePath, artist, title, album, false});
+    }
     m_cv.notify_one();
 }
 
@@ -409,6 +437,11 @@ void CoverFetcher::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             m_inFlight.erase(req.widePath);
+            if (ok) {
+                m_negativeUntil.erase(req.widePath);
+            } else {
+                m_negativeUntil[req.widePath] = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+            }
             m_completed.push_back({std::move(req.widePath), ok ? cachePath.wstring() : std::wstring{},
                                    req.forceRefresh, fileUpdated, ok});
         }
@@ -553,7 +586,7 @@ std::string deezerArtistName(const std::string& object) {
 bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cachePath, bool& fileUpdated) {
     fileUpdated = false;
     if (req.artist.empty() && req.title.empty()) return false;
-    {
+    if (!req.forceRefresh) {
         std::error_code error;
         const auto size = fs::file_size(cachePath, error);
         if (!error && size > 500 && size < 20 * 1024 * 1024) return true;
@@ -581,7 +614,14 @@ bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cach
     const auto cacheImage = [&] {
         if (artworkUrl.empty()) return false;
         std::vector<uint8_t> data;
-        if (!downloadBinaryFromUrl(artworkUrl, data) || data.empty()) return false;
+        if (!downloadBinaryFromUrl(artworkUrl, data) || data.size() < 64 || data.size() > 20 * 1024 * 1024) {
+            return false;
+        }
+        const bool isJpeg = data.size() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+        const bool isPng = data.size() >= 8 && data[0] == 0x89 && data[1] == 0x50 &&
+                           data[2] == 0x4E && data[3] == 0x47 && data[4] == 0x0D &&
+                           data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A;
+        if (!isJpeg && !isPng) return false;
         std::error_code ec;
         fs::create_directories(cachePath.parent_path(), ec);
         const fs::path temp = cachePath.wstring() + L".tmp_" + std::to_wstring(GetCurrentProcessId());
@@ -590,6 +630,12 @@ bool CoverFetcher::fetchCoverOnline(const RequestItem& req, const fs::path& cach
             out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
             out.flush();
             if (!out.good()) { std::error_code re; fs::remove(temp, re); return false; }
+        }
+        const PreparedCover probe = MetadataParser::prepareCoverFromFile(temp, false);
+        if (probe.width <= 0 || probe.height <= 0 || probe.pixels.empty()) {
+            std::error_code re;
+            fs::remove(temp, re);
+            return false;
         }
         if (!MoveFileExW(temp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             std::error_code re; fs::remove(temp, re);

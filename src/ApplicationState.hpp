@@ -121,4 +121,5 @@ bool ensureJewelFlowStartMenuShortcut();
 bool createJewelFlowDesktopShortcut();
 bool isJewelFlowDesktopShortcutPresent();
 bool isJewelFlowStartMenuShortcutPresent();
+void refreshJewelFlowShortcutPresenceCache();
 bool setJewelFlowAutostartEnabled(bool enabled);

@@ -84,6 +84,8 @@ public:
         history_.clear();
         historyPos_ = -1;
         pool_.clear();
+        poolLookup_.clear();
+        currentRemovedId_.clear();
         poolInitialized_ = false;
         pendingId_.clear();
         pendingHistoryTarget_ = -1;
@@ -99,6 +101,8 @@ public:
             if (shuffleEnabled_) {
                 bag_.clear();
                 pool_.clear();
+                poolLookup_.clear();
+                currentRemovedId_.clear();
                 poolInitialized_ = false;
                 clearPending();
             }
@@ -109,6 +113,8 @@ public:
         if (!shuffleEnabled_) {
             shuffleEnabled_ = true;
             pool_ = pool;
+            rebuildPoolLookup();
+            currentRemovedId_.clear();
             poolInitialized_ = true;
             clearPending();
             buildBag(pool, currentId, rng);
@@ -124,6 +130,8 @@ public:
 
         if (!poolInitialized_) {
             pool_ = pool;
+            rebuildPoolLookup();
+            currentRemovedId_.clear();
             poolInitialized_ = true;
             buildBag(pool, currentId, rng);
             return;
@@ -132,15 +140,23 @@ public:
         if (!samePoolSet(pool_, pool)) {
             // Search/filter/library mutations start a fresh bag for the new pool.
             pool_ = pool;
+            rebuildPoolLookup();
+            currentRemovedId_.clear();
             buildBag(pool, currentId, rng);
             return;
         }
 
         // Текущая композиция не должна оставаться в оставшейся части цикла.
         if (!currentId.empty()) {
-            bag_.erase(std::remove(bag_.begin(), bag_.end(), currentId), bag_.end());
-        } else if (bag_.empty() && !pool.empty()) {
-            buildBag(pool, {}, rng);
+            if (currentId != currentRemovedId_) {
+                bag_.erase(std::remove(bag_.begin(), bag_.end(), currentId), bag_.end());
+                currentRemovedId_ = currentId;
+            }
+        } else {
+            currentRemovedId_.clear();
+            if (bag_.empty() && !pool.empty()) {
+                buildBag(pool, {}, rng);
+            }
         }
     }
 
@@ -313,6 +329,8 @@ private:
     std::vector<std::wstring> history_;
     int historyPos_ = -1;
     std::vector<std::wstring> pool_;
+    std::unordered_set<std::wstring> poolLookup_;
+    std::wstring currentRemovedId_;
     bool poolInitialized_ = false;
 
     std::wstring pendingId_;
@@ -320,9 +338,16 @@ private:
     bool pendingFromBag_ = false;
     bool pendingFromHistory_ = false;
 
+    void rebuildPoolLookup() {
+        poolLookup_.clear();
+        poolLookup_.reserve(pool_.size());
+        for (const auto& id : pool_) poolLookup_.insert(id);
+    }
+
     static bool samePoolSet(const std::vector<std::wstring>& a,
                             const std::vector<std::wstring>& b) {
         if (a.size() != b.size()) return false;
+        if (a == b) return true;
         std::vector<const std::wstring*> sa;
         std::vector<const std::wstring*> sb;
         sa.reserve(a.size());
@@ -371,19 +396,19 @@ private:
     }
 
     int findHistoryForward(const std::vector<std::wstring>& pool, int pos) const {
+        (void)pool;
         if (pos < -1) return -1;
-        const std::unordered_set<std::wstring> available(pool.begin(), pool.end());
         for (int i = pos + 1; i < static_cast<int>(history_.size()); ++i) {
-            if (available.find(history_[i]) != available.end()) return i;
+            if (poolLookup_.find(history_[i]) != poolLookup_.end()) return i;
         }
         return -1;
     }
 
     int findHistoryBackward(const std::vector<std::wstring>& pool, int pos) const {
+        (void)pool;
         if (pos < 0) return -1;
-        const std::unordered_set<std::wstring> available(pool.begin(), pool.end());
         for (int i = std::min(pos, static_cast<int>(history_.size()) - 1); i >= 0; --i) {
-            if (available.find(history_[i]) != available.end()) return i;
+            if (poolLookup_.find(history_[i]) != poolLookup_.end()) return i;
         }
         return -1;
     }

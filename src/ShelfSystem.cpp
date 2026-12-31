@@ -98,6 +98,10 @@ struct VkState {
     double nextSyncPollAt = 0.0;
     double nextPageAllowedAt = 0.0;
     double lastVkScrollTime = -10.0;
+    double lastVkUserActionTime = -10.0;
+    double lastVkVisibleChangeTime = -10.0;
+    int lastVkVisibleFirst = -1;
+    int lastVkVisibleLast = -1;
     float lastObservedScroll = 0.0f;
 
     std::string errorCode;
@@ -110,6 +114,8 @@ struct VkState {
     bool antiAbuseBlocked = false;
     bool needsFullSync = false;
     bool cachePreviewAttempted = false;
+    bool startupCacheOnly = false;
+    bool manualLoadRequired = false;
     bool bridgeRetry = false;
     int bridgeRetryCount = 0;
     double bridgeRetryAt = 0.0;
@@ -358,6 +364,7 @@ std::atomic<uint64_t> g_maxCoverConcurrentAtomic{0};
 ShelfDiagnostics g_diag;
 
 std::atomic<uint64_t> g_interactionSeq{1};
+std::atomic<uint64_t> g_prefetchSeq{1};
 std::atomic<uint64_t> g_navigationOrderVersion{1};
 std::unordered_map<std::string, ShelfSystem::VkDownloadIntent> g_intents;
 std::unordered_set<std::string> g_failedDownloads;
@@ -407,21 +414,136 @@ void joinWorkers() {
     g_workers.clear();
 }
 
-class VkCoverWorker {
+class VkPoolCheckWorker {
 public:
-    void start() {
-        if (m_started) return;
-        m_started = true;
-        for (int i = 0; i < 2; ++i) {
-            m_workers.emplace_back([this](std::stop_token stop) { run(stop); });
-        }
+    struct Result {
+        std::string id;
+        int vkIndex = -1;
+        int localIndex = -1;
+        std::wstring path;
+        bool exists = false;
+        uint64_t requestId = 0;
+    };
+
+    bool request(int vkIndex, const std::string& id, int localIndex,
+                 const std::wstring& path, uint64_t requestId) {
+        std::lock_guard lock(m_mutex);
+        if (m_queued.contains(id) || m_queue.size() + m_running >= 256) return false;
+        m_queued.insert(id);
+        m_queue.push_back({id, vkIndex, localIndex, path, false, requestId});
+        startLocked();
+        m_cv.notify_one();
+        return true;
+    }
+
+    void takeResults(std::vector<Result>& out) {
+        std::lock_guard lock(m_mutex);
+        out.swap(m_results);
     }
 
     void stop() {
-        for (auto& w : m_workers) w.request_stop();
+        std::vector<std::jthread> workers;
+        {
+            std::lock_guard lock(m_mutex);
+            workers.swap(m_workers);
+            m_started = false;
+            m_queue.clear();
+            m_queued.clear();
+            m_running = 0;
+            m_results.clear();
+        }
+        for (auto& w : workers) w.request_stop();
         m_cv.notify_all();
-        m_workers.clear();
-        m_started = false;
+        for (auto& w : workers) if (w.joinable()) w.join();
+    }
+
+private:
+    void startLocked() {
+        if (m_started) return;
+        m_started = true;
+        m_workers.emplace_back([this](std::stop_token stop) { run(stop); });
+    }
+
+    void run(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            Result job;
+            {
+                std::unique_lock lock(m_mutex);
+                if (!m_cv.wait(lock, stop, [this] { return !m_queue.empty(); })) return;
+                job = std::move(m_queue.front());
+                m_queue.pop_front();
+                ++m_running;
+            }
+            std::error_code ec;
+            job.exists = std::filesystem::is_regular_file(job.path, ec) && !ec;
+            {
+                std::lock_guard lock(m_mutex);
+                m_queued.erase(job.id);
+                --m_running;
+                if (!stop.stop_requested()) m_results.push_back(std::move(job));
+            }
+            m_cv.notify_all();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable_any m_cv;
+    std::deque<Result> m_queue;
+    std::unordered_set<std::string> m_queued;
+    std::vector<Result> m_results;
+    size_t m_running = 0;
+    bool m_started = false;
+    std::vector<std::jthread> m_workers;
+};
+
+VkPoolCheckWorker g_vkPoolCheckWorker;
+
+void processVkPoolCheckResults(double now) {
+    std::vector<VkPoolCheckWorker::Result> results;
+    g_vkPoolCheckWorker.takeResults(results);
+    for (const auto& res : results) {
+        if (res.vkIndex < 0 || res.vkIndex >= static_cast<int>(g_vk.tracks.size())) continue;
+        auto& tr = g_vk.tracks[res.vkIndex];
+        if (tr.id != res.id || tr.localCheckRequest != res.requestId) continue;
+        tr.localCheckQueued = false;
+        const bool changed = tr.localExists != res.exists ||
+                             tr.localIndexCache != res.localIndex ||
+                             tr.localExistsCheckedAt < 0.0;
+        tr.localExists = res.exists;
+        tr.localIndexCache = res.exists ? res.localIndex : -1;
+        tr.localExistsCheckedAt = now;
+        if (changed) {
+            g_vkPoolDirty = true;
+            g_summaryDirty = true;
+        }
+    }
+}
+
+class VkCoverWorker {
+public:
+    void start() {
+        std::lock_guard lock(m_mutex);
+        startLocked();
+    }
+
+    void stop() {
+        std::vector<std::jthread> workers;
+        {
+            std::lock_guard lock(m_mutex);
+            workers.swap(m_workers);
+            m_started = false;
+            m_queue.clear();
+            m_queuedIds.clear();
+            m_runningIds.clear();
+            m_results.clear();
+            m_wantedOrder.clear();
+            m_wantedSet.clear();
+        }
+        for (auto& w : workers) w.request_stop();
+        m_cv.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
     }
 
     void setWanted(const std::vector<std::pair<int, std::string>>& ordered) {
@@ -461,6 +583,7 @@ public:
         if (m_queue.size() + m_runningIds.size() >= 16) return false;
         m_queue.push_back({index, id});
         m_queuedIds.insert(id);
+        startLocked();
         m_cv.notify_one();
         return true;
     }
@@ -482,6 +605,14 @@ public:
 
 private:
     struct Job { int index; std::string id; };
+
+    void startLocked() {
+        if (m_started) return;
+        m_started = true;
+        for (int i = 0; i < 2; ++i) {
+            m_workers.emplace_back([this](std::stop_token stop) { run(stop); });
+        }
+    }
 
     void run(std::stop_token stop) {
         while (!stop.stop_requested()) {
@@ -547,60 +678,89 @@ public:
 
     bool update(const std::vector<int>& wanted, std::vector<VkShelfTrack>& tracks,
                 uint64_t& revision) {
-        if (!m_worker.joinable()) return false;
         std::vector<Job> completed;
+        completed.swap(m_pendingUploads);
+        bool busy = false;
         {
             std::lock_guard lock(m_mutex);
-            if (!m_busy) completed.swap(m_completed);
-            else return true;
+            busy = m_busy;
+            if (!busy) {
+                for (auto& job : m_completed) completed.push_back(std::move(job));
+                m_completed.clear();
+            }
         }
+        std::vector<Job> leftover;
+        auto& budget = sharedUploadBudget();
         for (auto& job : completed) {
             if (std::find(wanted.begin(), wanted.end(), job.index) == wanted.end()) continue;
             if (job.index < 0 || job.index >= static_cast<int>(tracks.size())) continue;
             if (tracks[job.index].id != job.id) continue;
             auto& tr = tracks[job.index];
             if (tr.render.badgeTex) continue;
+            if (!budget.canUpload()) {
+                leftover.push_back(std::move(job));
+                continue;
+            }
+            const auto uploadStarted = std::chrono::steady_clock::now();
             const GLuint tex = MetadataParser::uploadCoverBadge(job.mask);
+            budget.recordUpload(std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - uploadStarted).count());
             if (!tex) continue;
             tr.render.badgeTex = tex;
             revision++;
         }
+        m_pendingUploads = std::move(leftover);
         std::vector<Job> batch;
-        for (int index : wanted) {
-            if (index < 0 || index >= static_cast<int>(tracks.size())) continue;
-            const auto& tr = tracks[index];
-            if (tr.render.badgeTex) continue;
-            bool already = false;
-            for (const auto& c : completed) {
-                if (c.index == index) { already = true; break; }
+        if (!busy) {
+            for (int index : wanted) {
+                if (index < 0 || index >= static_cast<int>(tracks.size())) continue;
+                const auto& tr = tracks[index];
+                if (tr.render.badgeTex) continue;
+                const bool alreadyPending = std::any_of(m_pendingUploads.begin(), m_pendingUploads.end(),
+                    [&](const Job& j) { return j.index == index; });
+                if (alreadyPending) continue;
+                batch.push_back({index, tr.id, tr.artist, tr.title, {}});
+                if (batch.size() == 4) break;
             }
-            if (already) continue;
-            batch.push_back({index, tr.id, tr.artist, tr.title, {}});
-            if (batch.size() == 4) break;
+            if (!batch.empty()) {
+                std::lock_guard lock(m_mutex);
+                m_jobs = std::move(batch);
+                m_busy = true;
+                busy = true;
+                startLocked();
+            }
         }
-        if (batch.empty()) return false;
-        {
-            std::lock_guard lock(m_mutex);
-            m_jobs = std::move(batch);
-            m_busy = true;
-        }
-        m_ready.notify_one();
-        return true;
+        if (busy) m_ready.notify_one();
+        return busy || !m_pendingUploads.empty();
     }
 
     void start() {
+        std::lock_guard lock(m_mutex);
+        startLocked();
+    }
+
+    void shutdown() {
+        std::jthread worker;
+        {
+            std::lock_guard lock(m_mutex);
+            worker = std::move(m_worker);
+            m_jobs.clear();
+            m_completed.clear();
+            m_pendingUploads.clear();
+            m_busy = false;
+        }
+        if (!worker.joinable()) return;
+        worker.request_stop();
+        m_ready.notify_all();
+        worker.join();
+    }
+
+private:
+    void startLocked() {
         if (m_worker.joinable()) return;
         m_worker = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 
-    void shutdown() {
-        if (!m_worker.joinable()) return;
-        m_worker.request_stop();
-        m_ready.notify_all();
-        m_worker = std::jthread{};
-    }
-
-private:
     void run(std::stop_token stop) {
         while (!stop.stop_requested()) {
             std::vector<Job> batch;
@@ -615,6 +775,7 @@ private:
             }
             {
                 std::lock_guard lock(m_mutex);
+                if (stop.stop_requested()) return;
                 m_completed = std::move(batch);
                 m_busy = false;
             }
@@ -625,6 +786,7 @@ private:
     std::condition_variable_any m_ready;
     std::vector<Job> m_jobs;
     std::vector<Job> m_completed;
+    std::vector<Job> m_pendingUploads;
     bool m_busy = false;
     std::jthread m_worker;
 };
@@ -644,8 +806,6 @@ void ensureVkRuntimeStarted() {
         g_vkCovers->sharePlaceholdersFrom(g_coverTextures);
         g_vkCovers->init();
     }
-    g_coverWorker.start();
-    g_vkBadgeWorker.start();
 }
 
 void deleteAllVkBadges() {
@@ -822,6 +982,10 @@ void runCacheFillIfNeeded() {
 }
 
 void scheduleInitialLoad() {
+    if (g_vk.startupCacheOnly) {
+        ShelfSystem::ensureVkLibraryCachePreview();
+        return;
+    }
     if (g_vk.initialInFlight || g_vk.pageInFlight) return;
     const auto& ym = YandexMusicManager::instance();
     if (!ym.isBridgeRunning()) {
@@ -1102,11 +1266,12 @@ void applyPageOutcome(VkPageOutcome& outcome) {
     if (outcome.initial) g_vk.initialInFlight = false;
     if (g_vk.reloadAfterSync && !outcome.initial) return;
     if (page.cacheMiss && !outcome.allowNetwork && outcome.initial) {
-        // Overview cache preview: no cache yet; normal VK open will load it later.
+        // Overview cache preview / startup: no cache yet; do not hit network.
         g_vk.initialRequested = false;
         g_vk.initialInFlight = false;
         g_vk.loaded = false;
         g_vk.cachePreviewAttempted = true;
+        if (g_vk.startupCacheOnly) g_vk.manualLoadRequired = true;
         return;
     }
     const bool hasError = !page.error.empty() || !page.errorCode.empty() ||
@@ -1235,6 +1400,7 @@ void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
 }
 
 void rebuildVkPoolIfNeeded() {
+    processVkPoolCheckResults(steadyNowSec());
     if (!g_vkPoolDirty) return;
     g_vkDownloadedPool.clear();
     const double now = steadyNowSec();
@@ -1264,6 +1430,7 @@ void prewarmRuntime() {
 
 void shutdown() {
     g_shutdownRequested.store(true);
+    g_vkPoolCheckWorker.stop();
     g_coverWorker.stop();
     joinWorkers();
     deleteAllVkBadges();
@@ -1276,6 +1443,7 @@ void shutdown() {
 }
 
 void requestVkCoverFallback(VkShelfTrack& tr) {
+    if (g_vk.startupCacheOnly) return;
     if (tr.coverFallbackRequested || tr.render.hasRealCover || !tr.render.coverImagePath.empty()) return;
     if (tr.title.empty()) return;
     const double now = steadyNowSec();
@@ -1347,7 +1515,7 @@ void pumpVkResults(double now) {
     if (g_vk.bridgeRetry && g_vk.bridgeRetryCount < 8 &&
         steadyNowSec() >= g_vk.bridgeRetryAt && !g_vk.initialInFlight && !g_vk.pageInFlight) {
         g_vk.bridgeRetry = false;
-        if (!g_vk.loaded && g_activeShelf == ShelfKind::Vk) scheduleInitialLoad();
+        if (!g_vk.startupCacheOnly && !g_vk.loaded && g_activeShelf == ShelfKind::Vk) scheduleInitialLoad();
     }
 }
 
@@ -1396,6 +1564,7 @@ void update(double now, double dt) {
     g_localHighlight.update(static_cast<float>(dt));
     g_vkHighlight.update(static_cast<float>(dt));
 
+    processVkPoolCheckResults(now);
     if (g_vk.syncing && !g_vk.syncPollInFlight && !g_vk.syncStartInFlight &&
         steadyNowSec() >= g_vk.nextSyncPollAt) {
         requestSyncPollAsync();
@@ -1512,6 +1681,33 @@ void markActiveSearchChanged() {
     } else {
         g_searchDirty = true;
     }
+}
+
+void setStartupCacheOnly(bool enabled) {
+    g_vk.startupCacheOnly = enabled;
+    if (enabled) {
+        g_vk.manualLoadRequired = false;
+        g_vk.cachePreviewAttempted = false;
+    }
+}
+
+bool startupCacheOnly() { return g_vk.startupCacheOnly; }
+bool vkManualLoadRequired() { return g_vk.manualLoadRequired; }
+
+void loadVkLibraryManually() {
+    g_vk.startupCacheOnly = false;
+    g_vk.manualLoadRequired = false;
+    g_vk.cachePreviewAttempted = false;
+    retryVkLibrary();
+}
+
+std::string localShelfSearchQuery() {
+    return g_activeShelf == ShelfKind::Vk ? g_localSavedQuery : std::string(g_searchQuery);
+}
+
+bool localShelfSearchIsOnline() {
+    const SearchSource source = g_activeShelf == ShelfKind::Vk ? g_localSavedSource : g_searchSource;
+    return source != SearchSource::Local;
 }
 
 bool overviewOpen() { return g_overviewPhase != OverviewPhase::Closed; }
@@ -1663,6 +1859,10 @@ void ensureVkLibraryCachePreview() {
 void ensureVkLibraryLoaded() {
     ensureVkRuntimeStarted();
     if (g_vk.loaded || g_vk.initialRequested || g_vk.initialInFlight || g_vk.pageInFlight) return;
+    if (g_vk.startupCacheOnly) {
+        if (!g_vk.manualLoadRequired) ensureVkLibraryCachePreview();
+        return;
+    }
     const auto& ym = YandexMusicManager::instance();
     if (!ym.isVkAuthenticated() || ym.isVkSessionExpired()) return;
     if (g_vk.autoBlocked || vkCooldownRemaining(0.0) > 0.0) return;
@@ -1672,6 +1872,9 @@ void ensureVkLibraryLoaded() {
 void retryVkLibrary() {
     if (vkCooldownRemaining(0.0) > 0.0) return;
     if (g_vk.sessionExpired || g_vk.authRequired || g_vk.stopped) return;
+    g_vk.startupCacheOnly = false;
+    g_vk.manualLoadRequired = false;
+    g_vk.cachePreviewAttempted = false;
     if (g_vk.needsFullSync || g_vk.errorCode == "FULL_SYNC_REQUIRED") {
         startVkSync(true);
         return;
@@ -1693,6 +1896,7 @@ void retryVkLibrary() {
 }
 
 void requestNextVkPage() {
+    if (g_vk.startupCacheOnly) return;
     const double now = steadyNowSec();
     if (!g_vk.loaded || g_vk.pageInFlight || g_vk.initialInFlight || g_vk.syncing || g_vk.reloadAfterSync || g_vk.reloadInFlight ||
         g_vk.autoBlocked || vkCooldownRemaining(now) > 0.0 || g_vk.stopped ||
@@ -1711,6 +1915,8 @@ void requestNextVkPage() {
 
 void startVkSync(bool full) {
     const double now = steadyNowSec();
+    g_vk.startupCacheOnly = false;
+    g_vk.manualLoadRequired = false;
     if (g_vk.syncing || g_vk.syncStartInFlight || g_vk.reloadInFlight) return;
     if (vkCooldownRemaining(now) > 0.0) return;
     if (g_vk.sessionExpired || g_vk.authRequired || g_vk.stopped) return;
@@ -1817,19 +2023,19 @@ bool vkTrackDownloaded(const std::string& id, int* localIndex, double now) {
     bool exists = true;
     if (vkIdx >= 0) {
         auto& tr = g_vk.tracks[vkIdx];
-        if (tr.localIndexCache != idx || tr.localExistsCheckedAt < 0.0 ||
-            nowSec - tr.localExistsCheckedAt > 1.0 || nowSec < tr.localExistsCheckedAt) {
-            std::error_code ec;
-            exists = fs::exists(g_playlist[idx].widePath, ec) && !ec;
-            tr.localIndexCache = idx;
-            tr.localExists = exists;
-            tr.localExistsCheckedAt = nowSec;
-        } else {
-            exists = tr.localExists;
+        const bool stale = tr.localIndexCache != idx || tr.localExistsCheckedAt < 0.0 ||
+                           nowSec - tr.localExistsCheckedAt > 2.0 || nowSec < tr.localExistsCheckedAt;
+        if (stale) {
+            if (!tr.localCheckQueued) {
+                tr.localCheckRequest++;
+                tr.localCheckQueued = true;
+                if (!g_vkPoolCheckWorker.request(vkIdx, id, idx, g_playlist[idx].widePath,
+                                                 tr.localCheckRequest)) {
+                    tr.localCheckQueued = false;
+                }
+            }
         }
-    } else {
-        std::error_code ec;
-        exists = fs::exists(g_playlist[idx].widePath, ec) && !ec;
+        exists = tr.localExists && tr.localIndexCache == idx;
     }
     if (!exists) return false;
     if (localIndex) *localIndex = idx;
@@ -1863,18 +2069,20 @@ const std::vector<float>& vkStatusProgress() { return g_vk.statusProgress; }
 const std::vector<int>& vkStatusPrevKinds() { return g_vk.statusPrevKinds; }
 const std::vector<float>& vkStatusBlend() { return g_vk.statusBlend; }
 
+void notifyVkUserScroll() {
+    g_vk.lastVkUserActionTime = steadyNowSec();
+}
+
 bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
                    bool* outVisibleTexturesPending, float viewScale, float cullBleed) {
     ensureVkRuntimeStarted();
     (void)dt;
-    (void)now;
     if (outVisibleTexturesPending) *outVisibleTexturesPending = false;
-    if (g_vk.scroll != g_vk.lastObservedScroll) {
-        g_vk.lastVkScrollTime = steadyNowSec();
-        g_vk.lastObservedScroll = g_vk.scroll;
-    }
     const double steadyNow = steadyNowSec();
-    const bool fastScroll = std::abs(scrollVelocity) > 1.3 || (steadyNow - g_vk.lastVkScrollTime) < 0.12;
+    if (std::abs(scrollVelocity) > 0.2) {
+        g_vk.lastVkScrollTime = steadyNow;
+    }
+    g_vk.lastObservedScroll = g_vk.scroll;
 
     const int visibleCount = static_cast<int>(g_vk.visible.size());
     int first = 0, last = -1;
@@ -1888,6 +2096,17 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
         first = std::max(0, first);
         last = std::min(visibleCount - 1, last);
     }
+    if (first != g_vk.lastVkVisibleFirst || last != g_vk.lastVkVisibleLast) {
+        g_vk.lastVkVisibleFirst = first;
+        g_vk.lastVkVisibleLast = last;
+        g_vk.lastVkVisibleChangeTime = steadyNow;
+    }
+    // Do not let the tiny exponential tail of a finished scroll keep resetting
+    // the fast-scroll timer. Use real motion, recent user input and visible
+    // box stability instead, so covers start loading promptly after one notch.
+    const bool fastScroll = std::abs(scrollVelocity) > 1.3 ||
+        (steadyNow - g_vk.lastVkUserActionTime) < 0.10 ||
+        (steadyNow - g_vk.lastVkVisibleChangeTime) < 0.06;
     std::vector<int> visibleTracks;
     if (last >= first) {
         visibleTracks.reserve(static_cast<size_t>(last - first + 1));
@@ -1941,7 +2160,7 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
         }
     }
 
-    if (fastScroll || ShelfSystem::overviewOpen()) {
+    if (fastScroll || ShelfSystem::overviewOpen() || g_vk.startupCacheOnly) {
         g_coverWorker.clearQueue();
     } else {
         g_coverWorker.setWanted(wantedOrder);
@@ -2083,7 +2302,7 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
     trimVkBadgesInternal();
 
     // On-demand pagination at the left (oldest) edge only after scroll settles.
-    if (visibleCount > 0 && ShelfLogic::shouldAutoPaginateVk(
+    if (!g_vk.startupCacheOnly && visibleCount > 0 && ShelfLogic::shouldAutoPaginateVk(
             g_activeShelf == ShelfKind::Vk, ShelfSystem::overviewOpen(),
             g_vk.loaded, g_vk.syncing, g_vk.pageInFlight, g_vk.initialInFlight, g_vk.hasMore,
             g_vk.autoBlocked, vkLocallyFiltered(), vkCooldownRemaining(steadyNow) <= 0.0,
@@ -2126,7 +2345,6 @@ bool applyFetchedVkCover(const std::wstring& keyWide, const std::wstring& cacheP
     tr.coverResolveCheckedAt = -1.0;
     tr.accentFromCover = false;
     pushRenderToPlaylist(idx);
-    g_vkPoolDirty = true;
     return true;
 }
 
@@ -2164,7 +2382,6 @@ void syncVkCoverFromLocalTrack(int localIndex, const std::wstring& coverPath) {
     tr.coverResolveCheckedAt = -1.0;
     tr.accentFromCover = false;
     pushRenderToPlaylist(vkIdx);
-    g_vkPoolDirty = true;
 }
 uint64_t vkBadgeRevision() { return g_vkBadgeRevision; }
 void trimVkBadges() { trimVkBadgesInternal(); }
@@ -2299,6 +2516,9 @@ void cancelAllAutoPrefetchIntents() {
 
 uint64_t nextInteractionSeq() { return g_interactionSeq.fetch_add(1) + 1; }
 uint64_t currentInteractionSeq() { return g_interactionSeq.load(); }
+uint64_t nextPrefetchSeq() {
+    return (uint64_t{1} << 63) | (g_prefetchSeq.fetch_add(1) + 1);
+}
 
 void beginVkDownloadIntent(const std::string& trackId, int vkIndex, bool playAfter,
                            bool userSelected, bool autoPrefetch, uint64_t seq) {
@@ -2354,10 +2574,12 @@ bool shouldAutoplayDownload(const std::string& trackId, bool hasOrigin, bool& ou
 
 bool onDownloadOutcome(const std::string& trackId, bool success, bool cancelled) {
     bool suppressNotice = false;
+    bool cancelledOutcome = cancelled;
     auto it = g_intents.find(trackId);
     if (it != g_intents.end()) {
         const bool wasCancelled = it->second.cancelled || cancelled;
         if (!success && wasCancelled) {
+            cancelledOutcome = true;
             suppressNotice = true;
             g_suppressedErrorIds.insert(trackId);
         }
@@ -2366,8 +2588,8 @@ bool onDownloadOutcome(const std::string& trackId, bool success, bool cancelled)
         suppressNotice = true;
         g_suppressedErrorIds.insert(trackId);
     }
-    if (!success) g_failedDownloads.insert(trackId);
-    else g_failedDownloads.erase(trackId);
+    if (!success && !cancelledOutcome) g_failedDownloads.insert(trackId);
+    else if (success) g_failedDownloads.erase(trackId);
     g_vkPoolDirty = true;
     g_summaryDirty = true;
     return suppressNotice;

@@ -88,7 +88,7 @@ void invalidateTrackBadge(int idx);
 bool g_showTrackEditor = false;
 int g_trackEditorIndex = -1;
 char g_editorUrl[2048] = {0};
-char g_editorLyrics[65536] = {0};
+std::string g_editorLyrics;
 std::wstring g_editorCoverPath;
 GLuint g_editorCoverTex = 0;
 int g_editorCoverW = 0;
@@ -103,6 +103,7 @@ std::string g_editorFetchedLyrics;
 LyricsResult g_editorFetchedResult;
 LyricsResult g_editorFetchedResultPending;
 std::thread g_editorFetchThread;
+std::vector<std::thread> g_editorRetiredFetchThreads;
 bool g_editorCoverApplyPending = false;
 std::wstring g_editorCoverApplyPath;
 int g_editorCoverApplyIndex = -1;
@@ -218,11 +219,7 @@ void openTrackEditor(int idx) {
     } else if (tr.hasEmbeddedLyrics) {
         g_editorLyricsToRead = tr.widePath;
     }
-    if (current.empty()) {
-        g_editorLyrics[0] = '\0';
-    } else {
-        strncpy_s(g_editorLyrics, sizeof(g_editorLyrics), current.c_str(), _TRUNCATE);
-    }
+    g_editorLyrics = current;
 
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
@@ -259,13 +256,46 @@ std::string serializeLyricsLrc(const LyricsResult& result) {
     return out.str();
 }
 
+namespace {
+int editorLyricsResizeCallback(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* text = static_cast<std::string*>(data->UserData);
+        text->resize(data->BufTextLen);
+        data->Buf = text->data();
+    }
+    return 0;
+}
+}
+
+bool InputEditorLyricsMultiline(const char* label, std::string& text, const ImVec2& size,
+                                ImGuiInputTextFlags flags) {
+    text.reserve(text.size() + 64);
+    return ImGui::InputTextMultiline(label, text.data(), text.capacity() + 1, size,
+                                     flags | ImGuiInputTextFlags_CallbackResize,
+                                     &editorLyricsResizeCallback, &text);
+}
+
+static void markEditorResumeIfInterrupted(int trackIdx, const std::wstring& path) {
+    if (g_editorResumeTrack == trackIdx && g_editorResumePath == path) {
+        g_editorResumePending = true;
+    }
+}
+
+void cleanupEditorThreads() {
+    if (g_editorFetchThread.joinable()) g_editorFetchThread.join();
+    for (auto& thread : g_editorRetiredFetchThreads) {
+        if (thread.joinable()) thread.join();
+    }
+    g_editorRetiredFetchThreads.clear();
+}
+
 void startEditorUrlFetch(const std::string& url, int trackIdx) {
     if (url.empty()) {
         setEditorStatusLocked("Вставьте ссылку на страницу с текстом", false);
         return;
     }
     if (g_editorFetchThread.joinable()) {
-        g_editorFetchThread.detach();
+        g_editorRetiredFetchThreads.push_back(std::move(g_editorFetchThread));
     }
     const uint64_t requestGeneration = g_editorFetchGeneration.fetch_add(1) + 1;
     const uint64_t openGeneration = g_editorOpenGeneration.load();
@@ -303,13 +333,15 @@ void startEditorUrlFetch(const std::string& url, int trackIdx) {
 void stopPlaybackForEditorTagging(int trackIdx, AudioEngine& audio) {
     const auto& path = g_playlist[trackIdx].widePath;
     g_editorWritePath = path;
-    g_editorResumePath = path;
+    g_editorResumePending = false;
+    g_editorResumeTrack = -1;
+    g_editorResumePath.clear();
     if (g_pendingPlayback.path == path) {
         g_pendingPlayback = {};
         audio.cancelPendingFile();
     }
     if (trackIdx != g_activePlayingTrack || !audio.isLoaded()) return;
-    g_editorResumePending = false;
+    g_editorResumePath = path;
     g_editorResumeTrack = trackIdx;
     g_editorResumePos = audio.getPlaybackPosition();
     g_editorResumePaused = !audio.isPlaying();
@@ -328,13 +360,13 @@ void saveEditorTrackNames(int index, AudioEngine& audio) {
         g_editorStatus = "Сохраняю название и исполнителя…";
     }
     stopPlaybackForEditorTagging(index, audio);
-    g_editorWriteJob = [path, title, artist] {
+    g_editorWriteJob = [path, title, artist, index] {
         YandexMusicManager::instance().tagLocalFileAsync(path, {}, {},
-            [path, title, artist](bool ok, const std::string& message) {
+            [path, title, artist, index](bool ok, const std::string& message) {
                 std::lock_guard lock(g_editorMutex);
                 g_editorBusy = false;
                 g_editorStatusOk = ok;
-                g_editorResumePending = true;
+                markEditorResumeIfInterrupted(index, path);
                 g_editorStatus = ok ? "Название и исполнитель сохранены" : message;
                 if (ok) g_editorMetadataApplied.emplace(path, title, artist);
             }, title, artist);
@@ -372,7 +404,7 @@ void startEditorCoverEmbed(int trackIdx, AudioEngine& audio) {
             std::lock_guard<std::mutex> lock(g_editorMutex);
             g_editorBusy = false;
             g_editorStatusOk = ok;
-            g_editorResumePending = true;
+            markEditorResumeIfInterrupted(trackIdx, audioPath);
             if (ok) {
                 g_editorCoverApplyPending = true;
                 g_editorCoverApplyPath = std::move(appliedCover);
@@ -477,7 +509,7 @@ void startEditorLyricsEmbed(int trackIdx, AudioEngine& audio) {
             std::lock_guard<std::mutex> lock(g_editorMutex);
             g_editorBusy = false;
             g_editorStatusOk = ok;
-            g_editorResumePending = true;
+            markEditorResumeIfInterrupted(trackIdx, audioPath);
             if (ok) {
                 g_editorLyricsApplyPending = true;
                 g_editorLyricsApplyIndex = trackIdx;
@@ -500,8 +532,8 @@ void processEditorJobs(AudioEngine& audio) {
         try {
             const auto text = g_editorEmbeddedRead.get();
             if (g_showTrackEditor && g_editorReadingGeneration == g_editorReadGeneration &&
-                g_editorLyrics[0] == '\0' && g_editorFetchedDisplay.empty()) {
-                strncpy_s(g_editorLyrics, sizeof(g_editorLyrics), text.c_str(), _TRUNCATE);
+                g_editorLyrics.empty() && g_editorFetchedDisplay.empty()) {
+                g_editorLyrics = text;
             }
         } catch (const std::exception&) {
             // Metadata read failures leave the editable field available.
@@ -538,7 +570,7 @@ void processEditorJobs(AudioEngine& audio) {
         fetchTrack >= 0 && fetchTrack < static_cast<int>(g_playlist.size())) {
         g_editorFetchedResult = fetchedResult;
         g_editorFetchedDisplay = fetchedText;
-        strncpy_s(g_editorLyrics, sizeof(g_editorLyrics), fetchedText.c_str(), _TRUNCATE);
+        g_editorLyrics = fetchedText;
     }
 
     decltype(g_editorMetadataApplied) names;

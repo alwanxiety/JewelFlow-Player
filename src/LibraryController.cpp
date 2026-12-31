@@ -52,6 +52,8 @@
 #include "AudioEngine.hpp"
 #include "Animation.hpp"
 #include "Metadata.hpp"
+#include <chrono>
+
 #include "LibraryLoader.hpp"
 #include "LyricsFetcher.hpp"
 #include "LyricsLayout.hpp"
@@ -125,32 +127,44 @@ static fs::path getSavedPlaylistPath() {
 }
 
 static std::unordered_set<std::wstring> g_savedPlaylistPaths;
-static std::vector<std::wstring> g_missingSavedPlaylistPaths;
+static std::unordered_set<std::wstring> g_missingSavedPlaylistPaths;
+static std::vector<std::wstring> g_savedPlaylistOrder;
 
 void forgetSavedPlaylistPath(const std::wstring& path) {
     g_savedPlaylistPaths.erase(path);
-    g_missingSavedPlaylistPaths.erase(
-        std::remove(g_missingSavedPlaylistPaths.begin(), g_missingSavedPlaylistPaths.end(), path),
-        g_missingSavedPlaylistPaths.end());
+    g_missingSavedPlaylistPaths.erase(path);
 }
 
 void savePlaylistToDisk() {
-    std::vector<std::wstring> paths;
-    paths.reserve(g_playlist.size() + g_pendingLoadQueue.size() + g_missingSavedPlaylistPaths.size());
-    std::unordered_set<std::wstring> written;
+    std::vector<std::wstring> current;
+    current.reserve(g_playlist.size() + g_pendingLoadQueue.size());
+    std::unordered_set<std::wstring> currentSet;
     for (const auto& t : g_playlist) {
-        paths.push_back(t.widePath);
-        written.insert(t.widePath);
+        if (currentSet.insert(t.widePath).second) current.push_back(t.widePath);
     }
     for (const auto& wp : g_pendingLoadQueue) {
         const auto known = g_trackPaths.find(wp);
         if (known == g_trackPaths.end() || known->second >= 0) continue;
-        paths.push_back(wp);
-        written.insert(wp);
+        if (currentSet.insert(wp).second) current.push_back(wp);
+    }
+    std::vector<std::wstring> paths;
+    paths.reserve(current.size() + g_missingSavedPlaylistPaths.size());
+    std::unordered_set<std::wstring> written;
+    if (!g_missingSavedPlaylistPaths.empty() && !g_savedPlaylistOrder.empty()) {
+        for (const auto& saved : g_savedPlaylistOrder) {
+            if ((currentSet.contains(saved) || g_missingSavedPlaylistPaths.contains(saved)) &&
+                written.insert(saved).second) {
+                paths.push_back(saved);
+            }
+        }
+    }
+    for (const auto& wp : current) {
+        if (written.insert(wp).second) paths.push_back(wp);
     }
     for (const auto& wp : g_missingSavedPlaylistPaths) {
         if (written.insert(wp).second) paths.push_back(wp);
     }
+    g_savedPlaylistOrder = paths;
     g_playlistWriter.save(getSavedPlaylistPath(), std::move(paths));
     g_playlistSaveAt = 0.0;
 }
@@ -184,10 +198,12 @@ static void appendTrack(TrackData track) {
     indexTrack(track, index);
     if (!track.hasRealCover) {
         track.accentColor = MetadataParser::fallbackAccent(index);
-        g_coverFetcher.requestCover(track.widePath, track.artist, track.title, track.album);
+        if (!ShelfSystem::startupCacheOnly()) {
+            g_coverFetcher.requestCover(track.widePath, track.artist, track.title, track.album);
+        }
     }
     bool visibleAdded = false;
-    if (!g_sortShelfByArtist && !g_searchDirty && (g_lastSearchSource != SearchSource::Local ||
+    if (!g_sortShelfByArtist && !g_searchDirty && (ShelfSystem::localShelfSearchIsOnline() ||
                           track.searchKeyLower.find(g_localSearchKey) != std::wstring::npos)) {
         g_visibleIndices.push_back(index);
         visibleAdded = true;
@@ -236,37 +252,60 @@ public:
 
     bool update(const std::vector<int>& wanted) {
         std::vector<Job> completed;
+        completed.swap(m_pendingUploads);
+        bool busy = false;
         {
             std::lock_guard lock(m_mutex);
-            if (m_busy) return true;
-            completed.swap(m_completed);
+            busy = m_busy;
+            if (!busy) {
+                for (auto& job : m_completed) completed.push_back(std::move(job));
+                m_completed.clear();
+            }
         }
+        std::vector<Job> leftover;
+        auto& budget = sharedUploadBudget();
         for (auto& job : completed) {
             if (std::find(wanted.begin(), wanted.end(), job.index) == wanted.end()) continue;
+            if (job.index < 0 || job.index >= static_cast<int>(g_playlist.size())) continue;
             auto& track = g_playlist[job.index];
             if (track.badgeTex || track.widePath != job.path ||
                 track.artist != job.artist || track.title != job.title) continue;
-            track.badgeTex = MetadataParser::uploadCoverBadge(job.mask);
-            if (!track.badgeTex) continue;
+            if (!budget.canUpload()) {
+                leftover.push_back(std::move(job));
+                continue;
+            }
+            const auto uploadStarted = std::chrono::steady_clock::now();
+            const GLuint tex = MetadataParser::uploadCoverBadge(job.mask);
+            budget.recordUpload(std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - uploadStarted).count());
+            if (!tex) continue;
+            track.badgeTex = tex;
             ++g_badgeRevision;
             g_texTracked[job.index] = 1;
             g_texOrder.push_back(job.index);
         }
+        m_pendingUploads = std::move(leftover);
         std::vector<Job> batch;
-        for (int index : wanted) {
-            const auto& track = g_playlist[index];
-            if (track.badgeTex) continue;
-            batch.push_back({index, track.widePath, track.artist, track.title, {}});
-            if (batch.size() == kMaxBadgeUploadsPerFrame) break;
+        if (!busy) {
+            for (int index : wanted) {
+                if (index < 0 || index >= static_cast<int>(g_playlist.size())) continue;
+                const auto& track = g_playlist[index];
+                if (track.badgeTex) continue;
+                const bool alreadyPending = std::any_of(m_pendingUploads.begin(), m_pendingUploads.end(),
+                    [&](const Job& j) { return j.index == index; });
+                if (alreadyPending) continue;
+                batch.push_back({index, track.widePath, track.artist, track.title, {}});
+                if (batch.size() == kMaxBadgeUploadsPerFrame) break;
+            }
+            if (!batch.empty()) {
+                std::lock_guard lock(m_mutex);
+                m_jobs = std::move(batch);
+                m_busy = true;
+                busy = true;
+            }
         }
-        if (batch.empty()) return false;
-        {
-            std::lock_guard lock(m_mutex);
-            m_jobs = std::move(batch);
-            m_busy = true;
-        }
-        m_ready.notify_one();
-        return true;
+        if (busy) m_ready.notify_one();
+        return busy || !m_pendingUploads.empty();
     }
 
 private:
@@ -292,6 +331,7 @@ private:
     std::condition_variable_any m_ready;
     std::vector<Job> m_jobs;
     std::vector<Job> m_completed;
+    std::vector<Job> m_pendingUploads;
     bool m_busy = false;
     std::jthread m_worker{[this](std::stop_token stop) { run(stop); }};
 };
@@ -452,6 +492,8 @@ void queuePlaylistFromDisk() {
         }
         ++index;
         if (!wp.empty()) {
+            const auto normalized = normalizedTrackPath(wp);
+            if (!normalized.empty()) g_savedPlaylistOrder.push_back(normalized);
             enqueueTrackForLoad(wp, true);
         }
     }
@@ -517,10 +559,8 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
         if (known == g_trackPaths.end() || known->second >= 0) continue;
         if (!result.track) {
             if (result.path == g_pendingRestorePath) g_pendingRestorePath.clear();
-            if (g_savedPlaylistPaths.contains(result.path) &&
-                std::find(g_missingSavedPlaylistPaths.begin(), g_missingSavedPlaylistPaths.end(), result.path) ==
-                    g_missingSavedPlaylistPaths.end()) {
-                g_missingSavedPlaylistPaths.push_back(result.path);
+            if (g_savedPlaylistPaths.contains(result.path)) {
+                g_missingSavedPlaylistPaths.insert(result.path);
             }
             g_trackPaths.erase(known);
             if (!download.empty()) {
@@ -530,9 +570,7 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
             continue;
         }
         const int index = static_cast<int>(g_playlist.size());
-        g_missingSavedPlaylistPaths.erase(
-            std::remove(g_missingSavedPlaylistPaths.begin(), g_missingSavedPlaylistPaths.end(), result.path),
-            g_missingSavedPlaylistPaths.end());
+        g_missingSavedPlaylistPaths.erase(result.path);
         if (!download.empty()) applyDownloadedMetadata(*result.track, download.mapped());
         appendTrack(std::move(*result.track));
         if (!download.empty()) {
@@ -561,21 +599,32 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
 }
 
 bool rebuildVisibleIndicesIfNeeded() {
-    if (ShelfSystem::activeShelf() != ShelfKind::Local) return false;
-    if (!g_searchDirty && g_lastSearchQuery == g_searchQuery && g_lastSearchSource == g_searchSource) return false;
-    g_lastSearchQuery = g_searchQuery;
-    g_lastSearchSource = g_searchSource;
+    const std::string localQuery = ShelfSystem::localShelfSearchQuery();
+    const bool localOnline = ShelfSystem::localShelfSearchIsOnline();
+    const SearchSource localTag = localOnline ? SearchSource::VK : SearchSource::Local;
+    if (!g_searchDirty && g_lastSearchQuery == localQuery && g_lastSearchSource == localTag) return false;
+    if (g_sortShelfByArtist && g_searchDirty && !g_pendingLoadQueue.empty()) {
+        static auto s_lastSortRebuild = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (s_lastSortRebuild.time_since_epoch().count() != 0 &&
+            now - s_lastSortRebuild < std::chrono::milliseconds(200)) {
+            return false;
+        }
+        s_lastSortRebuild = now;
+    }
+    g_lastSearchQuery = localQuery;
+    g_lastSearchSource = localTag;
     g_searchDirty = false;
 
     const std::vector<int> previousVisible = g_visibleIndices;
     g_visibleIndices.clear();
-    if (g_searchSource != SearchSource::Local) {
-        // В режиме онлайн-поиска Яндекс Музыки не скрываем локальную полку
+    if (localOnline) {
+        // В режиме онлайн-поиска не скрываем локальную полку.
         for (size_t i = 0; i < g_playlist.size(); ++i) {
             g_visibleIndices.push_back(static_cast<int>(i));
         }
     } else {
-        g_localSearchKey = MetadataParser::toLowerWide(MetadataParser::utf8ToWide(g_searchQuery));
+        g_localSearchKey = MetadataParser::toLowerWide(MetadataParser::utf8ToWide(localQuery));
         for (size_t i = 0; i < g_playlist.size(); ++i) {
             if (g_playlist[i].searchKeyLower.find(g_localSearchKey) != std::wstring::npos) {
                 g_visibleIndices.push_back(static_cast<int>(i));
@@ -710,23 +759,9 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
             } else if (known != g_trackPaths.end()) {
                 g_waitingDownloads.insert_or_assign(path, std::move(download));
             } else {
-                bool alreadyAnalyzing = false;
-                for (const auto& pending : pendingDownloadAnalyses) {
-                    if (pending.path == path) {
-                        alreadyAnalyzing = true;
-                        break;
-                    }
-                }
-                if (alreadyAnalyzing) {
-                    g_waitingDownloads.insert_or_assign(path, std::move(download));
-                    continue;
-                }
                 if (audio.isVolumeNormalizationEnabled()) {
                     try {
-                        auto future = audio.precomputeNormalizationGainAsync(path);
-                        pendingDownloadAnalyses.push_back({path, std::move(future)});
-                        g_waitingDownloads.insert_or_assign(path, std::move(download));
-                        continue;
+                        (void)audio.precomputeNormalizationGainAsync(path);
                     } catch (...) {
                         // Ошибка запуска анализа не должна мешать добавлению трека.
                     }

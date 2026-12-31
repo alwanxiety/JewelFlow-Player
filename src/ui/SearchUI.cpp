@@ -718,7 +718,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                                ImVec2(std::round(buttonMin.x + (buttonMax.x - buttonMin.x - labelSize.x) * 0.5f),
                                       std::round(buttonMin.y + (cardButtonH - labelSize.y) * 0.5f)),
                                ImColor(hintInk), buttonLabel);
-                if (loginHovered || loginHeld) lastActiveTime = now;
+                if (loginHeld) lastActiveTime = now;
                 if (loginPressed && !g_searchAuthFlow.settingsFlow) {
                     auto& flow = g_searchAuthFlow;
                     flow.hintVisible = true;
@@ -853,6 +853,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                                     }
                                 } else if (downloading) {
                                     if (track.id.starts_with("vk_")) {
+                                        ShelfSystem::cancelVkDownloadIntent(track.id);
                                         yandex.cancelDownloadAsync(track.id);
                                     }
                                 } else {

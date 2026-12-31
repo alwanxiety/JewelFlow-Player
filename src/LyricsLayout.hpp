@@ -21,8 +21,32 @@ public:
 
     void update(const std::shared_ptr<const LyricsResult>& lyrics, float width, int tier,
                 ImFont* normal, ImFont* heading, int activeIndex = -1, ImFont* activeFont = nullptr, bool plainEnhanced = false) {
-        if (m_lyrics == lyrics && m_width == width && m_tier == tier && m_normal == normal &&
-            m_heading == heading && m_activeIndex == activeIndex && m_activeFont == activeFont && m_plainEnhanced == plainEnhanced) return;
+        const bool sameBase = m_lyrics == lyrics && m_width == width && m_tier == tier && m_normal == normal &&
+            m_heading == heading && m_activeFont == activeFont && m_plainEnhanced == plainEnhanced;
+        if (sameBase) {
+            if (m_activeIndex == activeIndex) return;
+            m_activeIndex = activeIndex;
+            if (lyrics->status != LyricsStatus::FoundSynced) return;
+            const float gap = tier == 2 ? 8.0f : 6.0f;
+            float total = 0.0f;
+            for (size_t i = 0; i < m_rows.size(); ++i) {
+                Row& row = m_rows[i];
+                const bool isActive = static_cast<int>(i) == activeIndex;
+                ImFont* rowFont = (isActive && activeFont) ? activeFont : normal;
+                row.activeFont = rowFont == normal ? nullptr : rowFont;
+                const size_t lineCount = row.endSpan - row.firstSpan;
+                const float textHeight = lineCount > 0
+                    ? rowFont->FontSize + static_cast<float>(lineCount - 1) * rowFont->FontSize * m_lineSpacing
+                    : rowFont->FontSize;
+                row.text.y = textHeight;
+                row.offset = total;
+                row.height = textHeight + (14.0f + (tier == 2 ? 6.0f : 2.0f * tier)) +
+                             (isActive ? (tier >= 1 ? 8.0f : 6.0f) : 0.0f);
+                total += row.height + gap;
+            }
+            m_totalHeight = total;
+            return;
+        }
         m_lyrics = lyrics;
         m_width = width;
         m_tier = tier;

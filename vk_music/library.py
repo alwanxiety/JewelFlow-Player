@@ -123,6 +123,10 @@ class LibraryCache:
         self._updated_at = 0.0
         self._cover_index: dict[str, str] = {}
         self._needs_full_sync = False
+        self._dirty = False
+        self._pending_page_saves = 0
+        self._checkpoint_interval = 1
+        self._checkpoint_saves = 0
         self._load_if_needed()
 
     # --- чтение/загрузка ---
@@ -143,6 +147,10 @@ class LibraryCache:
         self._updated_at = 0.0
         self._cover_index = {}
         self._needs_full_sync = False
+        self._dirty = False
+        self._pending_page_saves = 0
+        self._checkpoint_interval = 1
+        self._checkpoint_saves = 0
 
     def _load_if_needed(self) -> None:
         with self._lock:
@@ -251,7 +259,13 @@ class LibraryCache:
             self._next_offset = cursor
 
     # --- запись ---
-    def _save_locked(self) -> None:
+    def flush(self) -> bool:
+        with self._lock:
+            if not self._dirty:
+                return True
+            return self._save_locked()
+
+    def _save_locked(self) -> bool:
         payload = {
             "version": LIBRARY_CACHE_VERSION,
             "account_id": self.account_id,
@@ -273,14 +287,18 @@ class LibraryCache:
             os.replace(tmp, self.path)
             tmp = None
             self._signature = self._stat_signature()
+            self._dirty = False
+            self._pending_page_saves = 0
+            return True
         except Exception:
             if tmp is not None:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+            return False
 
-    def insert_page(self, offset: int, tracks: Any, *, terminal: bool = False) -> None:
+    def insert_page(self, offset: int, tracks: Any, *, terminal: bool = False) -> bool:
         offset = max(0, int(offset))
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -292,6 +310,12 @@ class LibraryCache:
             items.append(entry)
         with self._lock:
             self._load_if_needed()
+            old_had_page = offset in self._pages
+            old_page = self._pages.get(offset)
+            old_end_bound = self._end_bound
+            old_updated_at = self._updated_at
+            old_dirty = self._dirty
+            old_pending = self._pending_page_saves
             if items:
                 self._pages[offset] = items
             else:
@@ -302,16 +326,33 @@ class LibraryCache:
                     self._end_bound = candidate
             self._updated_at = time.time()
             self._recompute_locked()
-            self._save_locked()
+            self._dirty = True
+            self._pending_page_saves += 1
+            if terminal or self._pending_page_saves >= self._checkpoint_interval:
+                if not self._save_locked():
+                    if old_had_page:
+                        self._pages[offset] = old_page
+                    else:
+                        self._pages.pop(offset, None)
+                    self._end_bound = old_end_bound
+                    self._updated_at = old_updated_at
+                    self._recompute_locked()
+                    self._dirty = old_dirty
+                    self._pending_page_saves = old_pending
+                    return False
+                self._checkpoint_saves += 1
+                if self._checkpoint_saves >= 3:
+                    self._checkpoint_interval = min(32, self._checkpoint_interval * 2)
+            return True
 
     def apply_incremental(self, fetched: Any, *, terminal: bool = False) -> dict[str, Any]:
-        """????????? ????????? ??????? ????? ?????????? (??? ?????? ??????).
+        """Применить дискретно полученную выборку треков к кэшу.
 
-        ??? terminal=True ?????????? ?????? ????????? ???? ??????????? ? ?????????
-        ???????? ???. ??? terminal=False ??????????? ?????? ?????????? ?????????
-        ?????; ???? ??????? ?????? ?????????? ??????????? ?? ?????? ????????
-        (????????????/???????? ? ?????), ??? ?? ??????????, ? sync ?????????? ???
-        ????????? ?????? ?????? ??????.
+        При terminal=True выборка считается полным снимком библиотеки и заменяет
+        кэш целиком. При terminal=False безопасно применяются только однозначные
+        изменения: новые треки в начале, перенос треков в начало и обновление
+        метаданных. При пропусках, перестановках или удалениях в проверенном
+        префиксе старый кэш сохраняется, а sync запрашивает полную сверку.
         """
         fetched_items: list[dict[str, Any]] = []
         seen_fetched: set[str] = set()
@@ -384,6 +425,7 @@ class LibraryCache:
                 clear_needs_flag: bool,
             ) -> dict[str, Any]:
                 new_pages = _make_pages(new_positions)
+                old_updated_at = self._updated_at
                 flag_changed = clear_needs_flag and self._needs_full_sync
                 changed = new_pages != old_pages or new_end_bound != old_end_bound or flag_changed
                 if clear_needs_flag:
@@ -393,7 +435,27 @@ class LibraryCache:
                     self._end_bound = new_end_bound
                     self._updated_at = time.time()
                     self._recompute_locked()
-                    self._save_locked()
+                    if not self._save_locked():
+                        self._pages = old_pages
+                        self._end_bound = old_end_bound
+                        self._needs_full_sync = old_needs_full_sync
+                        self._updated_at = old_updated_at
+                        self._recompute_locked()
+                        return {
+                            "changed": False,
+                            "added": 0,
+                            "removed": 0,
+                            "reordered": 0,
+                            "added_count": 0,
+                            "removed_count": 0,
+                            "reordered_count": 0,
+                            "loaded_count": int(self._loaded_count),
+                            "complete": bool(self._complete and not self._needs_full_sync),
+                            "total": self._total,
+                            "next_offset": int(self._next_offset),
+                            "needs_full_sync": bool(self._needs_full_sync),
+                            "save_failed": True,
+                        }
                 return {
                     "changed": bool(changed),
                     "added": added,
@@ -407,11 +469,13 @@ class LibraryCache:
                     "total": self._total,
                     "next_offset": int(self._next_offset),
                     "needs_full_sync": bool(self._needs_full_sync),
+                    "save_failed": False,
                 }
 
             def _ambiguous() -> dict[str, Any]:
-                # ?????? ?? ?????????????: ?????? ??? ???????? ?????, ?? ?????? ??
-                # ????????? ????????? ????????? ?? ?????? ?????? ??????.
+                # Неоднозначное изменение: состав кэша мог измениться, но по частичной
+                # выборке нельзя отличить удаление от перемещения. Сохраняем старый кэш
+                # и запрашиваем полную сверку.
                 if not self._needs_full_sync:
                     self._needs_full_sync = True
                     self._save_locked()
@@ -483,8 +547,8 @@ class LibraryCache:
             }
 
             if not old_complete:
-                # ??????????? ???: ????????? ?????? ?????????? ????? ?????? ? ??????
-                # ? ?????? ?????????? ???????? ? ??? ???????????? ?????????.
+                # Неполный кэш: новая выборка должна последовательно продолжить уже
+                # загруженное начало без пропусков и перестановок.
                 if head_old_ids:
                     return _ambiguous()
                 expected = 0
@@ -512,64 +576,34 @@ class LibraryCache:
 
             old_count = len(old_entries)
             expected = 0
-            deleted_ids: set[str] = set()
-            pending_gap_ids: list[str] = []
-            gap_run = 0
 
             for entry in fetched_items[old0_fetch_idx:]:
                 track_id = entry["id"]
                 while expected < old_count and old_by_pos[expected]["id"] in head_old_ids:
                     expected += 1
                 if track_id not in old_pos_by_id:
-                    # ????? ???? ????? ?????? ??????? ??????: ??????? ?? ?????????.
+                    # Новый трек в середине выборки меняет порядок: без полной
+                    # сверки применить его нельзя.
                     return _ambiguous()
                 pos = old_pos_by_id[track_id]
-                if pos < expected:
+                if pos != expected:
+                    # Пропуск/перестановка внутри полного кэша: по одной странице
+                    # нельзя отличить удаление от перемещения в конец.
                     return _ambiguous()
-                if pos == expected:
-                    if pending_gap_ids:
-                        gap_run += 1
-                    expected += 1
-                    continue
-                skipped: list[str] = []
-                cursor = expected
-                while cursor < pos:
-                    skipped_id = old_by_pos[cursor]["id"]
-                    if skipped_id not in head_old_ids:
-                        skipped.append(skipped_id)
-                    cursor += 1
-                if not skipped:
-                    if pending_gap_ids:
-                        gap_run += 1
-                    expected = pos + 1
-                    continue
-                if any(sid in fetched_ids for sid in skipped):
-                    return _ambiguous()
-                if pending_gap_ids:
-                    if gap_run < 2:
-                        return _ambiguous()
-                    deleted_ids.update(pending_gap_ids)
-                pending_gap_ids = skipped
-                gap_run = 1
-                expected = pos + 1
-            if pending_gap_ids:
-                if gap_run < 2:
-                    return _ambiguous()
-                deleted_ids.update(pending_gap_ids)
+                expected += 1
 
             result: list[dict[str, Any]] = list(fetched_items)
             for pos in range(old_count):
                 entry = old_by_pos[pos]
                 track_id = entry["id"]
-                if track_id in fetched_ids or track_id in deleted_ids:
+                if track_id in fetched_ids:
                     continue
                 result.append(entry)
             new_positions = {index: entry for index, entry in enumerate(result)}
             added = sum(1 for entry in fetched_items if entry["id"] not in old_ids)
-            removed = len(deleted_ids)
             reordered = len(head_old_ids)
             return _finish(
-                new_positions, len(result), added=added, removed=removed,
+                new_positions, len(result), added=added, removed=0,
                 reordered=reordered, clear_needs_flag=True)
 
     def cached_ids(self) -> set[str]:

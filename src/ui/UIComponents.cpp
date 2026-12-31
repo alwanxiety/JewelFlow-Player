@@ -813,8 +813,8 @@ bool RefreshLyricsButton(const char* idStr, ImVec2 size, const ImVec4& accent, f
 
     const float dt = g_controlAnimation.dt;
     ButtonAnimState& st = s_btnAnimMap[id];
-    st.hover = Animation::follow(st.hover, hovered ? 1.0f : 0.0f, dt, g_controlAnimation.hoverWeight);
-    st.press = Animation::follow(st.press, held ? 1.0f : 0.0f, dt, g_controlAnimation.pressWeight);
+    st.hover = Animation::follow(st.hover, hovered ? 1.0f : 0.0f, g_controlAnimation.hoverWeight, 0.001f);
+    st.press = Animation::follow(st.press, held ? 1.0f : 0.0f, g_controlAnimation.pressWeight, 0.001f);
     st.clickBounce = std::max(0.0f, st.clickBounce - 13.0f * dt);
     if (pressed) st.clickBounce = 1.0f;
 

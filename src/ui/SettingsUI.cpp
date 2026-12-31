@@ -562,6 +562,95 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImGui::PopStyleColor();
                 ImGui::PopStyleColor(4);
                 ImGui::PopStyleVar();
+                {
+                    constexpr const char* fpsLabels[] = {"Авто", "144", "120", "75", "60"};
+                    constexpr int fpsValues[] = {0, 144, 120, 75, 60};
+                    int curFpsIdx = 0;
+                    for (int i = 0; i < IM_ARRAYSIZE(fpsValues); ++i) {
+                        if (fpsValues[i] == g_savedMaxFps) { curFpsIdx = i; break; }
+                    }
+                    const char* fpsPreview = fpsLabels[curFpsIdx];
+                    const float fpsComboWidth = std::min(160.0f * uiScale, contentWidth);
+                    const bool inlineFps = contentWidth >= 310.0f * uiScale;
+                    const ImVec4 fpsBorder = CalmGlassBorder(settingsLight);
+                    const ImVec4 fpsIsland = CalmGlassSurface(settingsLight);
+                    const ImVec4 fpsMatte = [&] {
+                        ImVec4 c = SettingsGlassSurface(settingsLight, setAcc);
+                        c.w = 1.0f;
+                        return c;
+                    }();
+                    ImVec4 fpsField = ImLerp(fpsMatte, fpsIsland, fpsIsland.w);
+                    fpsField.w = 1.0f;
+                    const ImVec4 fpsHover = ImLerp(fpsField, ink, 0.09f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * uiScale, 8.0f * uiScale));
+                    settingsRow("Максимальный FPS", nullptr, inlineFps ? fpsComboWidth : 0.0f);
+                    if (!inlineFps)
+                        ImGui::SetCursorPosX(contentRight - fpsComboWidth);
+                    ImGui::PushStyleColor(ImGuiCol_Button, fpsField);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fpsHover);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, fpsHover);
+                    ImGui::PushStyleColor(ImGuiCol_Border, fpsBorder);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f * uiScale);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+                    auto drawFpsButton = [&](float width) {
+                        const bool pressed = ImGui::Button("##MaxFps", ImVec2(width, ImGui::GetFrameHeight()));
+                        const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        const ImVec2 textPos(row.Min.x + ImGui::GetStyle().FramePadding.x,
+                            row.GetCenter().y - ImGui::GetTextLineHeight() * 0.5f - 1.0f);
+                        ImGui::RenderTextClipped(textPos, row.Max, fpsPreview, nullptr, nullptr, ImVec2(0, 0), &row);
+                        return pressed;
+                    };
+                    if (drawFpsButton(fpsComboWidth))
+                        ImGui::OpenPopup("##MaxFpsOptions");
+                    const ImRect trigger(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                    const float rowHeight = trigger.GetHeight();
+                    const float optionsHeight = IM_ARRAYSIZE(fpsLabels) * rowHeight;
+                    const bool above = trigger.Max.y + optionsHeight > io.DisplaySize.y &&
+                                       trigger.Min.y >= optionsHeight;
+                    ImGui::SetNextWindowPos(ImVec2(trigger.Min.x, above ? trigger.Min.y - optionsHeight : trigger.Min.y));
+                    ImGui::SetNextWindowSize(ImVec2(fpsComboWidth, rowHeight + optionsHeight));
+                    ImGui::PushStyleColor(ImGuiCol_PopupBg, fpsField);
+                    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f * uiScale);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+                    if (ImGui::BeginPopup("##MaxFpsOptions")) {
+                        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+                        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+                        const auto drawHeader = [&] {
+                            if (drawFpsButton(-FLT_MIN))
+                                ImGui::CloseCurrentPopup();
+                        };
+                        if (!above)
+                            drawHeader();
+                        for (int i = 0; i < IM_ARRAYSIZE(fpsLabels); ++i) {
+                            const bool selected = i == curFpsIdx;
+                            if (ImGui::Button(fpsLabels[i], ImVec2(-FLT_MIN, rowHeight))) {
+                                if (!selected) {
+                                    g_savedMaxFps = fpsValues[i];
+                                    saveSettingsToDisk(audio);
+                                    lastActiveTime = now;
+                                }
+                                ImGui::CloseCurrentPopup();
+                            }
+                            if (selected) {
+                                const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                                ImGui::RenderCheckMark(ImGui::GetWindowDrawList(),
+                                    ImVec2(row.Max.x - 22.0f * uiScale, row.GetCenter().y - 5.5f * uiScale),
+                                    ImGui::GetColorU32(ink), 11.0f * uiScale);
+                            }
+                        }
+                        if (above)
+                            drawHeader();
+                        ImGui::PopStyleColor();
+                        ImGui::PopStyleVar();
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopStyleVar(7);
+                    ImGui::PopStyleColor();
+                    ImGui::PopStyleColor(4);
+                }
                 bool reflOn = renderer.isReflectionsEnabled();
                 if (settingsToggle("Отражения под боксами", nullptr, "##ReflToggle", reflOn)) {
                     renderer.setReflectionsEnabled(reflOn);

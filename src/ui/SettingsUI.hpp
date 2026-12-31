@@ -6,6 +6,7 @@ class AudioEngine;
 class Renderer;
 
 extern AAMode g_savedAAMode;
+extern int g_savedMaxFps;
 extern bool g_savedReflections;
 extern bool g_savedParallax;
 

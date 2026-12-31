@@ -40,6 +40,7 @@ public:
     const Counters& lastCounters() const { return last; }
     const std::array<float, kRenderStageCount>& gpuMs() const { return timings; }
     bool hasGpuSample() const { return measured; }
+    uint64_t sampleSerial() const { return serial; }
 
     void setFrameContext(double timeSeconds, int fps) {
         currentTime = timeSeconds;
@@ -95,6 +96,7 @@ public:
                     }
                     stats.hasValue = true;
                     stats.lastTime = sample.time;
+                    ++serial;
                     refreshDisplay();
                 }
                 --pending;
@@ -186,7 +188,8 @@ private:
     void stop(int index) { glQueryCounter(active->ids[index * 2 + 1], GL_TIMESTAMP); }
 
     Counters current, last;
-    std::array<Sample, 6> ring{};
+    std::array<Sample, 2> ring{};
+    uint64_t serial = 0;
     std::array<ModeStats, 5> modeStats{};
     std::array<float, kRenderStageCount> timings{};
     Sample* active = nullptr;

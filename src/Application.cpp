@@ -55,6 +55,7 @@
 
 #include "AudioEngine.hpp"
 #include "Animation.hpp"
+#include "FramePacing.hpp"
 #include "Metadata.hpp"
 #include "LibraryLoader.hpp"
 #include "LyricsFetcher.hpp"
@@ -63,6 +64,7 @@
 #include "CoverTextureCache.hpp"
 #include "Renderer.hpp"
 #include "RenderProfiler.hpp"
+#include "FrameDiagnostics.hpp"
 #include "Telemetry.hpp"
 #include "ImGuiGLCounters.hpp"
 #include "SmtcManager.hpp"
@@ -196,6 +198,7 @@ SearchSource g_lastSearchSource = SearchSource::Local;
 
 
 AAMode g_savedAAMode = AAMode::MSAA;
+int g_savedMaxFps = 0;
 bool g_savedReflections = true;
 bool g_savedParallax = false;
 bool g_lightTheme = false;
@@ -209,13 +212,8 @@ static RenderProfiler g_renderProfiler;
 static float g_graphicsCacheMiB = 0.0f;
 static bool g_debugOverlayFirstOpen = true;
 
-// Read completed GPU timers without waiting on an in-flight frame.
-static constexpr int kGpuQueryCount = 8;
-static GLuint g_gpuQueries[kGpuQueryCount] = {0};
-static bool g_gpuQueryInFlight[kGpuQueryCount] = {false};
-static int g_gpuQueryWriteIdx = 0;
-static bool g_gpuQueriesInitialized = false;
-static uint64_t g_accumGpuTimeNs = 0;
+static uint64_t g_lastGpuSampleSerial = 0;
+static float g_gpuSampleAvgMs = 0.0f;
 
 // 2. Системный замер ЦПУ и Памяти через GetProcessTimes и GetProcessMemoryInfo (совпадает с Диспетчером задач)
 static uint64_t g_prevProcTime = 0;
@@ -258,6 +256,8 @@ struct TimingSamples {
 static TimingSamples g_frameIntervals;
 static TimingSamples g_cpuTimings;
 static TimingSamples g_gpuTimings;
+static FrameDiagnostics g_frameDiagnostics;
+static double g_lastDiagSummaryTime = 0.0;
 
 static inline uint64_t fileTimeToUint64(const FILETIME& ft) {
     ULARGE_INTEGER u;
@@ -603,6 +603,7 @@ void saveSettingsToDisk(const AudioEngine& audio) {
         ? g_playlist[g_activePlayingTrack].widePath : g_pendingRestorePath;
     out << "lastTrackPath=" << MetadataParser::wideToUtf8(lastPath) << "\n";
     out << "aa=" << static_cast<int>(g_savedAAMode) << "\n";
+    out << "maxFps=" << g_savedMaxFps << "\n";
     out << "debug=" << (g_showDebugOverlay ? 1 : 0) << "\n";
     out << "reflections=" << (g_savedReflections ? 1 : 0) << "\n";
     out << "boldFont=" << (g_boldInterfaceFont ? 1 : 0) << "\n";
@@ -621,20 +622,8 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     out << "firstDownloadHintDontShow=" << (g_dontShowFirstDownloadHint ? 1 : 0) << "\n";
     out << "shortcutPromptNextAt=" << g_desktopShortcutPromptNextAt << "\n";
     out << "mute=" << (audio.isMuted() ? 1 : 0) << "\n";
-    const fs::path target = getSavedSettingsPath();
-    std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-    const fs::path temp = target.wstring() + L".tmp_" + std::to_wstring(GetCurrentProcessId());
-    {
-        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-        if (!file.is_open()) return;
-        const std::string data = out.str();
-        file.write(data.data(), static_cast<std::streamsize>(data.size()));
-        file.flush();
-        if (!file.good()) return;
-    }
-    if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temp.c_str());
+    if (!writeTextFileAtomic(getSavedSettingsPath(), out.str())) {
+        showNotice("Не удалось сохранить настройки");
     }
 }
 
@@ -675,6 +664,9 @@ static AudioSettingsValues readSettingsFromDisk() {
             } else if (key == "aa") {
                 int aa = std::clamp(std::stoi(val), 0, 2);
                 g_savedAAMode = static_cast<AAMode>(aa);
+            } else if (key == "maxFps") {
+                int cap = std::stoi(val);
+                g_savedMaxFps = (cap == 144 || cap == 120 || cap == 75 || cap == 60) ? cap : 0;
             } else if (key == "debug") {
                 g_showDebugOverlay = (std::stoi(val) != 0);
             } else if (key == "reflections") {
@@ -848,6 +840,7 @@ static void scrollCallback(GLFWwindow*, double xoffset, double yoffset) {
             target = std::clamp(target, -overscroll, maxScroll + overscroll);
         }
         g_lastScrollTime = glfwGetTime();
+        ShelfSystem::notifyVkUserScroll();
     }
 }
 
@@ -1254,6 +1247,7 @@ static void drawVkShelfStatusBar(int w, int h, double now, float dt, double& las
     bool wantFullButton = false;
     bool wantStopButton = false;
     bool wantRetryButton = false;
+    bool wantLoadButton = false;
     bool wantSettingsButton = false;
     if (!authOk) {
         text = ym.isVkSessionExpired()
@@ -1269,6 +1263,7 @@ static void drawVkShelfStatusBar(int w, int h, double now, float dt, double& las
         } else {
             text = "Музыка VK";
             wantSyncButton = false;
+            wantLoadButton = ShelfSystem::vkManualLoadRequired() || ShelfSystem::startupCacheOnly();
         }
     } else {
         text = "VK · " + std::to_string(ShelfSystem::vkLoadedCount());
@@ -1302,14 +1297,15 @@ static void drawVkShelfStatusBar(int w, int h, double now, float dt, double& las
         if (!ShelfSystem::vkStopped() && !ShelfSystem::vkAuthRequired() &&
             !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkNeedsFullSync()) wantRetryButton = true;
     }
-    if (!authOk) wantSyncButton = wantFullButton = wantStopButton = wantRetryButton = false;
+    if (!authOk) wantSyncButton = wantFullButton = wantStopButton = wantRetryButton = wantLoadButton = false;
 
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text.c_str());
     const float padX = 15.0f * scale;
     const float btnH = 30.0f * scale;
     const float gap = 6.0f * scale;
     const int buttonCount = (wantSyncButton ? 1 : 0) + (wantFullButton ? 1 : 0) +
-        (wantStopButton ? 1 : 0) + (wantRetryButton ? 1 : 0) + (wantSettingsButton ? 1 : 0);
+        (wantStopButton ? 1 : 0) + (wantRetryButton ? 1 : 0) +
+        (wantLoadButton ? 1 : 0) + (wantSettingsButton ? 1 : 0);
     const float buttonsW = buttonCount > 0
         ? static_cast<float>(buttonCount) * btnH + static_cast<float>(buttonCount - 1) * gap
         : 0.0f;
@@ -1381,6 +1377,15 @@ static void drawVkShelfStatusBar(int w, int h, double now, float dt, double& las
         if (interactive && ImGui::IsItemHovered()) showItemTooltip("Повторить синхронизацию");
         bx += btnH + gap;
     }
+    if (wantLoadButton) {
+        if (drawGlassIconSmallButton("##VkLoadLibrary", IconType::Refresh, ImVec2(bx, by), btnH,
+                                     visibility, statusLight, accentCol)) {
+            ShelfSystem::loadVkLibraryManually();
+            lastActiveTime = now;
+        }
+        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Загрузить библиотеку VK");
+        bx += btnH + gap;
+    }
     if (wantSettingsButton) {
         if (drawGlassIconSmallButton("##VkSettings", IconType::Settings, ImVec2(bx, by), btnH,
                                      visibility, statusLight, accentCol)) {
@@ -1412,8 +1417,13 @@ static void drawVkEmptyHint(int w, int h, float themeEase) {
         mainText = "Не удалось загрузить библиотеку VK";
         subText = "Проверьте подключение или повторите попытку";
     } else if (!ShelfSystem::vkLibraryLoaded()) {
-        mainText = "Музыка VK";
-        subText = "Откройте полку, чтобы загрузить добавленные треки";
+        if (ShelfSystem::startupCacheOnly() || ShelfSystem::vkManualLoadRequired()) {
+            mainText = "Нет локального кэша VK";
+            subText = "Нажмите кнопку загрузки на панели ниже";
+        } else {
+            mainText = "Музыка VK";
+            subText = "Откройте полку, чтобы загрузить добавленные треки";
+        }
     } else if (ShelfSystem::vkLoadedCount() == 0) {
         mainText = "В библиотеке VK пока нет добавленных треков";
     } else if (g_searchQuery[0] != '\0' && g_searchSource == SearchSource::Local) {
@@ -1538,7 +1548,7 @@ static void drawVkHoverTooltip(int w, int h, double now, float themeEase, int ho
 // ------------------ РЕНДЕР ДЕБАГ-МОНИТОРА ПРОИЗВОДИТЕЛЬНОСТИ ------------------
 enum class FrameRate { Paused = 4, Standard = 30, Panel = 60, Active = 120 };
 
-static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor, int windowW, int windowH) {
+static void renderDebugOverlay(FrameRate frameRate, double targetFps, const glm::vec3& accentColor, int windowW, int windowH) {
     if (!g_showDebugOverlay) return;
     const bool isActivelyAnimating = frameRate == FrameRate::Active;
 
@@ -1597,7 +1607,7 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
         std::snprintf(value, sizeof(value), "%.1f %%", g_telemetryGpuPercent);
         row("GPU", g_telemetryGpuPercent < 2.0f ? good : (g_telemetryGpuPercent < 8.0f ? warn : bad), value);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("???? ????????? ??????? ?????, ??????? GPU-????????? ?????????? (?? ?????????? ??????? ???????? GPU).");
+            ImGui::SetTooltip("Загрузка CPU при подготовке кадра, включая ожидание результатов GPU-запросов (не загрузка видеокарты).");
 
         const auto percentileRow = [&](const char* label, const TimingSamples& timing) {
             if (timing.p95 <= 0.0f) return;
@@ -1607,6 +1617,21 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
         percentileRow("Frame p95/99", g_frameIntervals);
         percentileRow("CPU p95/99", g_cpuTimings);
         percentileRow("GPU p95/99", g_gpuTimings);
+        const auto& diag = g_frameDiagnostics.latest();
+        if (diag.frames > 0) {
+            char value2[80];
+            std::snprintf(value2, sizeof(value2), "%.2f / %.1f FPS", diag.p999, diag.low1Fps);
+            row("P99.9/1% low", neutral, value2);
+            std::snprintf(value2, sizeof(value2), "%.2f / %.2f / %.2f ms", diag.avgCpuMs, diag.avgGpuMs, diag.avgSwapMs);
+            row("CPU/GPU/Swap", neutral, value2);
+            std::snprintf(value2, sizeof(value2), "%.2f / %.2f ms", diag.avgTimerLateMs, diag.avgInputLatencyMs);
+            row("Timer/Input", neutral, value2);
+            std::snprintf(value2, sizeof(value2), "%llu / %llu / %llu",
+                          static_cast<unsigned long long>(diag.realDropFrames),
+                          static_cast<unsigned long long>(diag.missedTargetFrames),
+                          static_cast<unsigned long long>(diag.transitions));
+            row("Drops/Miss/Sw", neutral, value2);
+        }
 
         std::snprintf(value, sizeof(value), "%.1f MB", g_telemetryRamMb);
         row("RAM", neutral, value);
@@ -1616,7 +1641,7 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
         std::snprintf(value, sizeof(value), "%u binds / %u blits", submitted.textureBinds, submitted.blits);
         row("GL transfers", neutral, value);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("???????? ?????? glBindTexture / glBlitFramebuffer ?? ???? (??????? ImGui, ScreenBlur ? 3D-?????).");
+            ImGui::SetTooltip("Суммарное число вызовов glBindTexture / glBlitFramebuffer за кадр (включая ImGui, ScreenBlur и 3D-сцену).");
         std::snprintf(value, sizeof(value), "%.1f MiB (est.)", g_graphicsCacheMiB);
         row("Render cache", neutral, value);
         row("Editor FBO", neutral, submitted.backdropCached ? "hit" : "-");
@@ -1637,7 +1662,7 @@ static void renderDebugOverlay(FrameRate frameRate, const glm::vec3& accentColor
             case FrameRate::Standard: label = "standard"; break;
             case FrameRate::Paused: label = "paused"; break;
         }
-        std::snprintf(value, sizeof(value), "%d FPS · %s", static_cast<int>(frameRate), label);
+        std::snprintf(value, sizeof(value), "%.1f FPS · %s", targetFps, label);
         row("MODE", isActivelyAnimating ? good : ImVec4(0.55f, 0.70f, 0.95f, 1.0f), value);
 
         ImGui::Separator();
@@ -1747,23 +1772,43 @@ static void writeShortcutState(const std::filesystem::path& linkPath,
 }
 
 static fs::path jewelFlowDesktopShortcutPath() {
-    wchar_t* raw = nullptr;
-    fs::path desktop;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw)) && raw) {
-        desktop = fs::path(raw);
-        CoTaskMemFree(raw);
-    } else {
-        const std::wstring profile = readEnvironmentVariableW(L"USERPROFILE");
-        if (!profile.empty()) desktop = fs::path(profile) / L"Desktop";
-    }
-    return desktop.empty() ? fs::path{} : desktop / L"JewelFlow Player.lnk";
+    static const fs::path cached = []() {
+        wchar_t* raw = nullptr;
+        fs::path desktop;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw)) && raw) {
+            desktop = fs::path(raw);
+            CoTaskMemFree(raw);
+        } else {
+            const std::wstring profile = readEnvironmentVariableW(L"USERPROFILE");
+            if (!profile.empty()) desktop = fs::path(profile) / L"Desktop";
+        }
+        return desktop.empty() ? fs::path{} : desktop / L"JewelFlow Player.lnk";
+    }();
+    return cached;
 }
 
 static fs::path jewelFlowStartMenuShortcutPath() {
-    const std::wstring appData = readEnvironmentVariableW(L"APPDATA");
-    if (appData.empty()) return {};
-    return fs::path(appData) / L"Microsoft" / L"Windows" / L"Start Menu" / L"Programs" /
-           L"JewelFlow Player.lnk";
+    static const fs::path cached = []() {
+        const std::wstring appData = readEnvironmentVariableW(L"APPDATA");
+        if (appData.empty()) return fs::path{};
+        return fs::path(appData) / L"Microsoft" / L"Windows" / L"Start Menu" / L"Programs" /
+               L"JewelFlow Player.lnk";
+    }();
+    return cached;
+}
+
+static bool g_desktopShortcutPresentCache = false;
+static bool g_startMenuShortcutPresentCache = false;
+static bool g_shortcutPresenceInitialized = false;
+
+void refreshJewelFlowShortcutPresenceCache() {
+    std::error_code ec;
+    const bool isolated = StoragePaths::isIsolatedMode();
+    const fs::path desktop = isolated ? fs::path{} : jewelFlowDesktopShortcutPath();
+    const fs::path startMenu = isolated ? fs::path{} : jewelFlowStartMenuShortcutPath();
+    g_desktopShortcutPresentCache = !desktop.empty() && fs::exists(desktop, ec);
+    g_startMenuShortcutPresentCache = !startMenu.empty() && fs::exists(startMenu, ec);
+    g_shortcutPresenceInitialized = true;
 }
 
 static bool ensureJewelFlowShortcutAt(const fs::path& linkPath, const fs::path& statePath) {
@@ -1817,7 +1862,9 @@ bool ensureJewelFlowStartMenuShortcut() {
     const fs::path linkPath = jewelFlowStartMenuShortcutPath();
     if (linkPath.empty()) return false;
     const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"shortcut-state.txt";
-    return ensureJewelFlowShortcutAt(linkPath, statePath);
+    const bool ok = ensureJewelFlowShortcutAt(linkPath, statePath);
+    refreshJewelFlowShortcutPresenceCache();
+    return ok;
 }
 
 bool createJewelFlowDesktopShortcut() {
@@ -1825,23 +1872,21 @@ bool createJewelFlowDesktopShortcut() {
     const fs::path linkPath = jewelFlowDesktopShortcutPath();
     if (linkPath.empty()) return false;
     const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"desktop-shortcut-state.txt";
-    return ensureJewelFlowShortcutAt(linkPath, statePath);
+    const bool ok = ensureJewelFlowShortcutAt(linkPath, statePath);
+    refreshJewelFlowShortcutPresenceCache();
+    return ok;
 }
 
 bool isJewelFlowDesktopShortcutPresent() {
     if (StoragePaths::isIsolatedMode()) return false;
-    const fs::path linkPath = jewelFlowDesktopShortcutPath();
-    if (linkPath.empty()) return false;
-    std::error_code ec;
-    return fs::exists(linkPath, ec);
+    if (!g_shortcutPresenceInitialized) refreshJewelFlowShortcutPresenceCache();
+    return g_desktopShortcutPresentCache;
 }
 
 bool isJewelFlowStartMenuShortcutPresent() {
     if (StoragePaths::isIsolatedMode()) return false;
-    const fs::path linkPath = jewelFlowStartMenuShortcutPath();
-    if (linkPath.empty()) return false;
-    std::error_code ec;
-    return fs::exists(linkPath, ec);
+    if (!g_shortcutPresenceInitialized) refreshJewelFlowShortcutPresenceCache();
+    return g_startMenuShortcutPresentCache;
 }
 
 static void updateExistingJewelFlowDesktopShortcut() {
@@ -1852,6 +1897,7 @@ static void updateExistingJewelFlowDesktopShortcut() {
     if (!fs::exists(linkPath, ec)) return;
     const fs::path statePath = fs::path(StoragePaths::layout().configRoot) / L"desktop-shortcut-state.txt";
     ensureJewelFlowShortcutAt(linkPath, statePath);
+    refreshJewelFlowShortcutPresenceCache();
 }
 
 static std::wstring jewelFlowAutostartCommand() {
@@ -1940,8 +1986,15 @@ static void registerJewelFlowAppIdentity() {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
+struct FrameWaitResult {
+    bool inputWake = false;
+    bool eventWake = false;
+    double latenessSeconds = 0.0;
+};
+
 struct FrameWaitTimer {
     HANDLE timer = nullptr;
+    HANDLE wakeEvent = nullptr;
     FrameWaitTimer() {
         timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
@@ -1949,35 +2002,190 @@ struct FrameWaitTimer {
     ~FrameWaitTimer() {
         if (timer) CloseHandle(timer);
     }
-    void waitUntil(double deadline) {
+    void setWakeEvent(HANDLE eventHandle) { wakeEvent = eventHandle; }
+    FrameWaitResult waitUntil(double deadline, bool wakeOnInput = true) {
+        FrameWaitResult result;
         for (int attempt = 0; attempt < 3; ++attempt) {
             const double remaining = deadline - glfwGetTime();
-            if (remaining <= 0.00005) return;
+            if (remaining <= 0.00005) {
+                const double now = glfwGetTime();
+                result.latenessSeconds = std::max(0.0, now - deadline);
+                return result;
+            }
             if (!timer) {
                 const DWORD ms = static_cast<DWORD>(std::ceil(remaining * 1000.0));
                 if (ms > 0) Sleep(ms);
-                return;
+                const double now = glfwGetTime();
+                result.latenessSeconds = std::max(0.0, now - deadline);
+                return result;
             }
             LARGE_INTEGER due{};
             due.QuadPart = -static_cast<LONGLONG>(std::ceil(remaining * 10000000.0));
             if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
                 const DWORD ms = static_cast<DWORD>(std::ceil(remaining * 1000.0));
                 if (ms > 0) Sleep(ms);
-                return;
+                const double now = glfwGetTime();
+                result.latenessSeconds = std::max(0.0, now - deadline);
+                return result;
             }
-            const DWORD timeoutMs = static_cast<DWORD>(std::ceil(remaining * 1000.0)) + 20;
-            const DWORD result = WaitForSingleObject(timer, timeoutMs);
-            if (result != WAIT_OBJECT_0) {
-                const double left = deadline - glfwGetTime();
-                if (left > 0.00005) {
-                    const DWORD ms = static_cast<DWORD>(std::ceil(left * 1000.0));
-                    if (ms > 0) Sleep(ms);
+            const DWORD timeoutMs = static_cast<DWORD>(std::min(1000.0,
+                std::ceil(remaining * 1000.0) + 20.0));
+            DWORD waitResult = WAIT_FAILED;
+            if (wakeOnInput) {
+                // Sleep on the high-resolution timer but wake as soon as the
+                // thread receives user input or a posted/system message so
+                // low-FPS modes do not delay interaction by up to 250 ms.
+                // Only real input (mouse movement, wheel, clicks, keyboard)
+                // short-circuits the frame budget. Posted/paint messages stay
+                // queued until the scheduled frame so storms of Windows
+                // messages cannot drive the renderer above its target FPS.
+                HANDLE handles[2] = {timer, wakeEvent};
+                const DWORD handleCount = wakeEvent ? 2u : 1u;
+                waitResult = MsgWaitForMultipleObjectsEx(
+                    handleCount, handles, timeoutMs,
+                    QS_INPUT | QS_HOTKEY,
+                    MWMO_INPUTAVAILABLE);
+                if (waitResult == WAIT_OBJECT_0 + handleCount) {
+                    result.inputWake = true;
+                    const double now = glfwGetTime();
+                    result.latenessSeconds = std::max(0.0, now - deadline);
+                    return result;
                 }
-                return;
+                if (wakeEvent && waitResult == WAIT_OBJECT_0 + 1) {
+                    result.eventWake = true;
+                    const double now = glfwGetTime();
+                    result.latenessSeconds = std::max(0.0, now - deadline);
+                    return result;
+                }
+            } else {
+                waitResult = WaitForSingleObject(timer, timeoutMs);
+            }
+            if (waitResult == WAIT_OBJECT_0) {
+                result.latenessSeconds = std::max(0.0, glfwGetTime() - deadline);
+                return result;
+            }
+            if (waitResult == WAIT_FAILED) break;
+            if (waitResult == WAIT_TIMEOUT) {
+                const double now = glfwGetTime();
+                result.latenessSeconds = std::max(0.0, now - deadline);
+                return result;
+            }
+        }
+        const double left = deadline - glfwGetTime();
+        if (left > 0.00005) {
+            const DWORD ms = static_cast<DWORD>(std::ceil(left * 1000.0));
+            if (ms > 0) Sleep(ms);
+        }
+        const double now = glfwGetTime();
+        result.latenessSeconds = std::max(0.0, now - deadline);
+        return result;
+    }
+};
+
+static double g_monitorRefreshHz = 60.0;
+static double g_forcedMonitorRefreshHz = 0.0;
+static double g_forcedFramerateCap = 0.0;
+static double effectiveActiveFramerateCap() {
+    if (g_forcedFramerateCap > 0.0) return g_forcedFramerateCap;
+    return g_savedMaxFps > 0 ? static_cast<double>(g_savedMaxFps) : 0.0;
+}
+static FramePacing::MonitorRefreshTracker g_monitorRefreshTracker(60.0);
+static FramePacing::AdaptiveActiveCap g_adaptiveActiveCap;
+static bool g_monitorRefreshDirty = true;
+static double g_monitorRefreshNextSample = 0.0;
+static WNDPROC g_originalWndProc = nullptr;
+static HANDLE g_displayChangeWakeEvent = nullptr;
+
+static double parseEnvDouble(const wchar_t* name, double fallback) {
+    const std::wstring value = readEnvironmentVariableW(name);
+    if (value.empty()) return fallback;
+    wchar_t* end = nullptr;
+    const double parsed = std::wcstod(value.c_str(), &end);
+    if (end == value.c_str() || !std::isfinite(parsed)) return fallback;
+    return parsed;
+}
+
+static double queryMonitorRefreshHz(HWND hwnd, double fallback) {
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!monitor || !GetMonitorInfoW(monitor, &mi)) {
+        return fallback;
+    }
+    UINT32 pathCount = 0;
+    UINT32 modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS &&
+        pathCount > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+                               &modeCount, modes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < pathCount; ++i) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+                source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                source.header.size = sizeof(source);
+                source.header.adapterId = paths[i].sourceInfo.adapterId;
+                source.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+                if (std::wcscmp(source.viewGdiDeviceName, mi.szDevice) != 0) continue;
+                const auto& rate = paths[i].targetInfo.refreshRate;
+                if (rate.Denominator > 0 && rate.Numerator > 0) {
+                    const double hz = static_cast<double>(rate.Numerator) /
+                                      static_cast<double>(rate.Denominator);
+                    if (hz >= FramePacing::kMinRefreshHz && hz <= FramePacing::kMaxRefreshHz)
+                        return hz;
+                }
             }
         }
     }
-};
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0) &&
+        dm.dmDisplayFrequency > 1) {
+        return static_cast<double>(dm.dmDisplayFrequency);
+    }
+    return fallback;
+}
+
+static bool updateMonitorRefreshHz(HWND hwnd, double nowSeconds) {
+    if (g_forcedMonitorRefreshHz > 0.0) {
+        const double forced = FramePacing::normalizeRefreshHz(g_forcedMonitorRefreshHz,
+                                                              g_monitorRefreshTracker.current());
+        if (std::abs(forced - g_monitorRefreshHz) >= 0.05) {
+            g_monitorRefreshTracker.force(forced);
+            g_monitorRefreshHz = forced;
+            g_monitorRefreshRate = static_cast<int>(std::lround(forced));
+            g_screenBlur.reusable = false;
+            return true;
+        }
+        return false;
+    }
+    if (!g_monitorRefreshDirty || nowSeconds < g_monitorRefreshNextSample) return false;
+    g_monitorRefreshNextSample = nowSeconds + 0.12;
+    const double observed = queryMonitorRefreshHz(hwnd, g_monitorRefreshTracker.current());
+    const bool changed = g_monitorRefreshTracker.sample(observed, nowSeconds);
+    if (changed || std::abs(observed - g_monitorRefreshTracker.current()) < 0.05) {
+        g_monitorRefreshDirty = std::abs(observed - g_monitorRefreshTracker.current()) >= 0.05;
+    }
+    if (changed) {
+        g_monitorRefreshHz = g_monitorRefreshTracker.current();
+        g_monitorRefreshRate = static_cast<int>(std::lround(g_monitorRefreshHz));
+        g_screenBlur.reusable = false;
+        return true;
+    }
+    return false;
+}
+
+static LRESULT CALLBACK jfDisplayAwareWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE || msg == WM_DPICHANGED ||
+        msg == WM_WINDOWPOSCHANGED) {
+        g_monitorRefreshDirty = true;
+        if (msg == WM_DISPLAYCHANGE) g_monitorRefreshNextSample = 0.0;
+        if (g_displayChangeWakeEvent) SetEvent(g_displayChangeWakeEvent);
+    }
+    if (g_originalWndProc) return CallWindowProcW(g_originalWndProc, hwnd, msg, wparam, lparam);
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
 
 struct SingleInstanceMutexGuard {
     HANDLE handle = nullptr;
@@ -2082,6 +2290,10 @@ int runApplication() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     timeBeginPeriod(1);
     FrameWaitTimer frameTimer;
+    if (!g_displayChangeWakeEvent) {
+        g_displayChangeWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    frameTimer.setWakeEvent(g_displayChangeWakeEvent);
 
     if (StoragePaths::isDryRunRequested()) {
         StorageMigration::Options dryOptions;
@@ -2116,8 +2328,8 @@ int runApplication() {
         YandexMusicManager::instance().shutdown();
         timeEndPeriod(1);
         CoUninitialize();
-        // ??????????????? dry-run ??????????? ?????, ?? ???????? GUI ? ??
-        // ??????? ????? ??????????? ??????? runtime-????????.
+        // Завершаем dry-run миграции без запуска GUI и без поднятия
+        // остальных runtime-потоков приложения.
         ExitProcess(report.success ? 0 : 2);
     }
 
@@ -2265,6 +2477,17 @@ int runApplication() {
                 g_monitorRefreshRate = mode->refreshRate;
             }
         }
+    }
+    g_forcedMonitorRefreshHz = parseEnvDouble(L"JEWELFLOW_FORCE_REFRESH_HZ", 0.0);
+    g_forcedFramerateCap = parseEnvDouble(L"JEWELFLOW_FRAMERATE_CAP", 0.0);
+    {
+        double initialHz = queryMonitorRefreshHz(hwnd, static_cast<double>(g_monitorRefreshRate));
+        if (g_forcedMonitorRefreshHz > 0.0) initialHz = g_forcedMonitorRefreshHz;
+        g_monitorRefreshHz = FramePacing::normalizeRefreshHz(initialHz);
+        g_monitorRefreshTracker.force(g_monitorRefreshHz);
+        g_monitorRefreshRate = static_cast<int>(std::lround(g_monitorRefreshHz));
+        g_monitorRefreshDirty = true;
+        g_monitorRefreshNextSample = 0.0;
     }
 
     glfwMakeContextCurrent(window);
@@ -2474,6 +2697,10 @@ int runApplication() {
 
     const bool imguiGlfwReady = ImGui_ImplGlfw_InitForOpenGL(window, true);
     const bool imguiGlReady = imguiGlfwReady && ImGui_ImplOpenGL3_Init("#version 330");
+    if (imguiGlfwReady && !g_originalWndProc) {
+        g_originalWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(jfDisplayAwareWndProc)));
+    }
     if (!imguiGlfwReady || !imguiGlReady) {
         MessageBoxW(nullptr, L"Не удалось инициализировать интерфейс ImGui.",
                     L"JewelFlow Player", MB_OK | MB_ICONERROR);
@@ -2534,17 +2761,16 @@ int runApplication() {
     g_coverTextures.init();
     ShelfSystem::init();
     ShelfSystem::prewarmRuntime();
-    if (g_openVkOnStartup) ShelfSystem::setActiveShelf(ShelfKind::Vk);
+    if (g_openVkOnStartup) {
+        ShelfSystem::setStartupCacheOnly(true);
+        ShelfSystem::setActiveShelf(ShelfKind::Vk);
+    }
     renderer.setAAMode(g_savedAAMode);
     renderer.setReflectionsEnabled(g_savedReflections);
     renderer.setParallaxEnabled(g_savedParallax);
     float themeProgress = g_lightTheme ? 1.0f : 0.0f;
 
     // Инициализация аппаратных таймеров OpenGL для дебаг-монитора (0% CPU оверхед)
-    if (GLAD_GL_VERSION_3_3 && glGenQueries != nullptr) {
-        glGenQueries(kGpuQueryCount, g_gpuQueries);
-        g_gpuQueriesInitialized = true;
-    }
 
     // Инициализация счетчиков ЦПУ (под официальную формулу Windows Task Manager)
     SYSTEM_INFO sysInfo;
@@ -2576,6 +2802,23 @@ int runApplication() {
     FileDialog fileDialog = FileDialog::None;
     bool startupScrollPending = true;
     bool windowShown = false;
+    double lastPresentTime = 0.0;
+    double lastLoopFrameStart = 0.0;
+    double lastSwapEndTime = 0.0;
+    double previousPresentInterval = 0.0;
+    bool lastSwapFrameActive = false;
+    double nextPacedSwapPhase = 0.0;
+    double lastPacedPeriod = 0.0;
+    double frameWorkEstimateSec = 0.0012;
+    double frameWorkStartTime = 0.0;
+    FrameRate lastFrameRate = FrameRate::Paused;
+    double lastTargetFps = 60.0;
+    int lastAppliedSavedMaxFps = g_savedMaxFps;
+    bool lastFrameActive = false;
+    bool settingsWasOpen = false;
+    double lastTimerLatenessMs = 0.0;
+    double pendingInputWakeTime = -1.0;
+    bool diagnosticsPrevActive = false;
     const auto focusWindow = [&]() {
         if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0 || IsIconic(hwnd)) {
             glfwRestoreWindow(window);
@@ -2588,6 +2831,15 @@ int runApplication() {
         lastTime = glfwGetTime();
         lastActiveTime = lastTime;
         lastPresentedFrameStart = 0.0;
+        lastPresentTime = 0.0;
+        lastLoopFrameStart = 0.0;
+        lastSwapEndTime = 0.0;
+        previousPresentInterval = 0.0;
+        lastSwapFrameActive = false;
+        nextPacedSwapPhase = 0.0;
+        lastPacedPeriod = 0.0;
+        frameWorkEstimateSec = 0.0012;
+        frameWorkStartTime = 0.0;
         wasMeasuring = false;
         g_windowNeedsRedraw = true;
         g_windowOccluded = false;
@@ -2766,6 +3018,7 @@ const int slot = findVisibleSlot(index);
             // При клике в шторке Windows вызов PostMessage(hwnd, WM_NULL) мгновенно будит поток (0 мс задержки).
             glfwWaitEventsTimeout(0.08);
             double now = glfwGetTime();
+            const float backgroundDt = std::clamp(static_cast<float>(now - lastTime), 0.0001f, 0.05f);
             lastTime = now;
 
             // 1. Приём обложек из сети (ленивая загрузка в VRAM)
@@ -2791,14 +3044,18 @@ const int slot = findVisibleSlot(index);
 
             if (rebuildVisibleIndicesIfNeeded()) notifyPlaybackNavigationChanged();
 
+            if (g_playlistWriter.takeFailure()) showNotice("Не удалось сохранить плейлист");
+
             // 3. Обработка команд SMTC (Play, Pause, Next, Prev, Stop)
             processMediaActions(audio, now, lastActiveTime);
             if (applyPendingPlayback(audio, discFlightProgress)) lastActiveTime = now;
             audio.update();
+            ShelfSystem::update(now, backgroundDt);
 
             // 4. Автоматическое переключение на следующий трек при завершении
             updateCrossfadePreload(audio, now, lastActiveTime);
             checkTrackEndAndAdvance(audio, now, lastActiveTime, &discFlightProgress);
+            updateVkAutoPrefetch(audio, now);
 
             // 5. Синхронизация статуса воспроизведения с SMTC и миниатюрой
             SmtcManager::instance().poll();
@@ -2807,13 +3064,73 @@ const int slot = findVisibleSlot(index);
             continue;
         }
 
+        double frameInputTime = -1.0;
+        double currentSwapTarget = 0.0;
+        lastTimerLatenessMs = 0.0;
+        // Schedule the start of frame work so that GL submission and
+        // SwapBuffers land in the target vblank window. Waiting before work
+        // (rather than after rendering) keeps the previous frame's present
+        // complete before ImGui uploads its vertex buffer, avoiding a long
+        // driver spin/block inside RenderDrawData at high refresh rates.
+        {
+            const double pacingPeriod = 1.0 / std::max(1.0, lastTargetFps);
+            const double pacingLead = FramePacing::waitLeadSeconds(pacingPeriod);
+            const double workEstimate = std::clamp(frameWorkEstimateSec, 0.0004, pacingPeriod * 0.6);
+            const double currentPace = glfwGetTime();
+            if (nextPacedSwapPhase <= 0.0 || std::abs(pacingPeriod - lastPacedPeriod) > 1e-6 ||
+                nextPacedSwapPhase < currentPace - 0.5 * pacingPeriod) {
+                nextPacedSwapPhase = currentPace + pacingPeriod;
+                lastPacedPeriod = pacingPeriod;
+            }
+            const double desiredStart = nextPacedSwapPhase - pacingLead - workEstimate;
+            currentSwapTarget = nextPacedSwapPhase - pacingLead;
+            if (desiredStart > currentPace) {
+                // Low-power modes wake immediately on input to return to the
+                // active rate. In Active mode the remaining wait is short and
+                // must stay phase-locked to vblank; input is polled at the
+                // scheduled frame start instead of shifting the whole phase.
+                const FrameWaitResult waitResult = frameTimer.waitUntil(desiredStart, !lastFrameActive);
+                lastTimerLatenessMs = waitResult.latenessSeconds * 1000.0;
+                if (waitResult.inputWake) {
+                    pendingInputWakeTime = glfwGetTime();
+                    nextPacedSwapPhase += pacingPeriod;
+                } else if (waitResult.eventWake) {
+                    g_windowNeedsRedraw = true;
+                    updateMonitorRefreshHz(hwnd, glfwGetTime());
+                    nextPacedSwapPhase += pacingPeriod;
+                } else {
+                    nextPacedSwapPhase += pacingPeriod;
+                }
+            } else {
+                nextPacedSwapPhase = 0.0;
+            }
+        }
+        frameWorkStartTime = glfwGetTime();
         glfwPollEvents();
         g_windowNeedsRedraw = false;
 
         double now = glfwGetTime();
-        float dt = std::clamp(static_cast<float>(now - lastTime), 0.0001f, 0.05f);
+        updateMonitorRefreshHz(hwnd, now);
+        sharedUploadBudget().beginFrame(static_cast<int>(std::lround(lastTargetFps)));
+        const bool inputEvent = !ImGui::GetCurrentContext()->InputEventsQueue.empty();
+        if (inputEvent) {
+            frameInputTime = pendingInputWakeTime > 0.0 ? pendingInputWakeTime : now;
+            pendingInputWakeTime = -1.0;
+        } else {
+            pendingInputWakeTime = -1.0;
+        }
+        double rawDt = std::clamp(now - lastTime, 0.0001, 0.05);
+        if (lastFrameRate != FrameRate::Active &&
+            (inputEvent || now - g_lastScrollTime < 0.05)) {
+            const double activeDiv = std::max(
+                g_adaptiveActiveCap.divisor(),
+                FramePacing::activeDivisorForCap(g_monitorRefreshHz, effectiveActiveFramerateCap()));
+            const double activeFps = g_monitorRefreshHz / activeDiv;
+            rawDt = std::min(rawDt, 1.0 / std::max(60.0, activeFps));
+        }
+        const float dt = static_cast<float>(rawDt);
         lastTime = now;
-        if (!ImGui::GetCurrentContext()->InputEventsQueue.empty()) lastActiveTime = now;
+        if (inputEvent) lastActiveTime = now;
         g_controlAnimation = {
             dt,
             Animation::followWeight(20.0f, dt),
@@ -2923,6 +3240,8 @@ const int slot = findVisibleSlot(index);
             g_settingsButtonGlow = std::max(0.0f, g_settingsButtonGlow - dt / 0.95f);
             shortcutPromptAnimating = true;
         }
+
+        if (g_playlistWriter.takeFailure()) showNotice("Не удалось сохранить плейлист");
 
         // Мгновенная обработка команд SMTC и панели задач в активном режиме
         processMediaActions(audio, now, lastActiveTime);
@@ -3256,20 +3575,21 @@ const int slot = findVisibleSlot(index);
         }
         const auto updateEdgeArrowState = [&](EdgeArrowState& st, bool want, bool hover, bool pressed) {
             const float visTarget = want ? 1.0f : 0.0f;
+            const float hoverTarget = hover ? 1.0f : 0.0f;
+            const float pressTarget = pressed ? 1.0f : 0.0f;
             if (st.visibility != visTarget) {
                 st.visibility = Animation::follow(st.visibility, visTarget,
                     Animation::followWeight(want ? 18.0f : 22.0f, dt), 0.001f);
-                lastActiveTime = now;
             }
-            st.hover = Animation::follow(st.hover, hover ? 1.0f : 0.0f,
+            st.hover = Animation::follow(st.hover, hoverTarget,
                 g_controlAnimation.hoverWeight, 0.001f);
-            st.press = Animation::follow(st.press, pressed ? 1.0f : 0.0f,
+            st.press = Animation::follow(st.press, pressTarget,
                 g_controlAnimation.pressWeight, 0.001f);
             if (st.clickBounce > 0.0f) {
                 st.clickBounce = std::max(0.0f, st.clickBounce - dt * 4.8f);
-                lastActiveTime = now;
             }
-            if (st.hover > 0.001f || st.press > 0.001f || st.clickBounce > 0.0f) {
+            if (st.visibility != visTarget || st.hover != hoverTarget ||
+                st.press != pressTarget || st.clickBounce > 0.0f) {
                 lastActiveTime = now;
             }
         };
@@ -3326,6 +3646,7 @@ const int slot = findVisibleSlot(index);
                 activeTarget = progress * sliderMaxScroll;
                 g_edgeScrollJumpActive = false;
                 cancelFocusScroll();
+                ShelfSystem::notifyVkUserScroll();
                 lastActiveTime = now;
             }
         }
@@ -3342,14 +3663,17 @@ const int slot = findVisibleSlot(index);
             }
             lastActiveTime = now;
         }
+        const float sliderHoverTarget = (g_sliderHovered || g_sliderDragging) ? 1.0f : 0.0f;
+        const float sliderDragTarget = g_sliderDragging ? 1.0f : 0.0f;
         g_sliderHoverAnim = Animation::follow(g_sliderHoverAnim,
-            (g_sliderHovered || g_sliderDragging) ? 1.0f : 0.0f,
+            sliderHoverTarget,
             g_controlAnimation.hoverWeight, 0.001f);
         g_sliderDragAnim = Animation::follow(g_sliderDragAnim,
-            g_sliderDragging ? 1.0f : 0.0f,
+            sliderDragTarget,
             g_controlAnimation.pressWeight, 0.001f);
-        if (g_sliderVisibility > 0.001f || g_sliderVisibility != sliderVisTarget ||
-            g_sliderHoverAnim > 0.001f || g_sliderDragAnim > 0.001f) {
+        if (g_sliderVisibility != sliderVisTarget ||
+            g_sliderHoverAnim != sliderHoverTarget ||
+            g_sliderDragAnim != sliderDragTarget) {
             lastActiveTime = now;
         }
 
@@ -3361,6 +3685,7 @@ const int slot = findVisibleSlot(index);
                 g_edgeScrollJumpActive = false;
                 cancelFocusScroll();
                 activeTarget -= io.MouseDelta.x * 0.0045f;
+                ShelfSystem::notifyVkUserScroll();
                 lastActiveTime = now;
             } else if (pointerHovered && mouseY > 85 && mouseY < h - 115) {
                 float edgeZone = 85.0f;
@@ -3369,12 +3694,14 @@ const int slot = findVisibleSlot(index);
                     g_edgeScrollJumpActive = false;
                     cancelFocusScroll();
                     activeTarget -= factor * 1.35f * dt;
+                    ShelfSystem::notifyVkUserScroll();
                     lastActiveTime = now;
                 } else if (mouseX > w - edgeZone && mouseX <= w) {
                     float factor = (static_cast<float>(mouseX) - (w - edgeZone)) / edgeZone;
                     g_edgeScrollJumpActive = false;
                     cancelFocusScroll();
                     activeTarget += factor * 1.35f * dt;
+                    ShelfSystem::notifyVkUserScroll();
                     lastActiveTime = now;
                 }
             }
@@ -3390,6 +3717,12 @@ const int slot = findVisibleSlot(index);
             g_edgeScrollJumpActive = false;
             cancelFocusScroll();
             activeTarget = activeScroll;
+        } else if (g_sliderDragging) {
+            // Direct manipulation must track the cursor 1:1 instead of running
+            // through the wheel/scroll smoothing filter.
+            g_edgeScrollJumpActive = false;
+            cancelFocusScroll();
+            activeScroll = activeTarget;
         } else if (!activeVisible.empty()) {
             float maxScroll = (std::max)(0.0f, (static_cast<float>(activeVisible.size()) - 1.0f) * kSpacing);
             const float overscroll = kSpacing * 1.5f;
@@ -3441,16 +3774,22 @@ const int slot = findVisibleSlot(index);
                 // Мягкий возврат (rubber band / spring back) при выходе за пределы крайних обложек
                 const float scrollBoundary = std::clamp(activeTarget, 0.0f, maxScroll);
                 if (activeTarget != scrollBoundary) {
+                    const float previousTarget = activeTarget;
                     activeTarget = Animation::follow(activeTarget, scrollBoundary,
                                                        Animation::followWeight(10.0f, dt), 0.0005f);
+                    if (activeTarget != previousTarget) lastActiveTime = now;
                 }
 
                 float diffScroll = activeTarget - activeScroll;
                 if (std::abs(diffScroll) > 0.0001f) {
                     activeScroll = Animation::follow(activeScroll, activeTarget,
                                                       Animation::followWeight(13.5f, dt), 0.0001f);
-                    isScrolling = true;
-                    lastActiveTime = now;
+                    if (activeScroll != activeTarget) {
+                        isScrolling = true;
+                        lastActiveTime = now;
+                    } else {
+                        activeScroll = activeTarget;
+                    }
                 } else {
                     activeScroll = activeTarget;
                 }
@@ -3758,7 +4097,7 @@ const int slot = findVisibleSlot(index);
         glm::vec3 targetAccent = accentSourceValid
             ? g_playlist[accentSourceIdx].accentColor
             : glm::vec3(0.52f, 0.53f, 0.55f);
-        std::wstring accentTrackKey = accentSourceValid ? g_playlist[accentSourceIdx].widePath : std::wstring();
+        const std::wstring* accentTrackKey = accentSourceValid ? &g_playlist[accentSourceIdx].widePath : nullptr;
         currentThemeAccent = renderer.getCurrentAccent();
 
         float targetHud = (!g_playlist.empty()) ? 1.0f : 0.0f;
@@ -3774,37 +4113,12 @@ const int slot = findVisibleSlot(index);
                                          isScrolling ||
                                          g_roulette.active ||
                                          g_settingsAnimProgress != targetSettings ||
-                                         overviewPose.animating || overviewActive ||
-                                         ShelfSystem::vkLibraryLoading() || ShelfSystem::vkSyncing() ||
+                                         overviewPose.animating ||
                                          shortcutPromptAnimating ||
                                          (g_showTrackEditor && g_editorAnim != (g_editorClosing ? 0.0f : 1.0f)) ||
                                          (discFlightProgress < 1.0f && g_selectedTrack != -1);
 
         // ------------------ ЗАМЕР GPU И СБОР ТЕЛЕМЕТРИИ ------------------
-        if (g_gpuQueriesInitialized && g_showDebugOverlay) {
-            // Собираем завершённые замеры GPU из кольцевого буфера без ожидания процессора
-            for (int i = 0; i < kGpuQueryCount; ++i) {
-                if (g_gpuQueryInFlight[i]) {
-                    GLint available = 0;
-                    glGetQueryObjectiv(g_gpuQueries[i], GL_QUERY_RESULT_AVAILABLE, &available);
-                    if (available) {
-                        GLuint64 elapsedNs = 0;
-                        glGetQueryObjectui64v(g_gpuQueries[i], GL_QUERY_RESULT, &elapsedNs);
-                        g_accumGpuTimeNs += elapsedNs;
-                        g_gpuTimings.add(static_cast<float>(elapsedNs) / 1.0e6f);
-                        g_gpuQueryInFlight[i] = false;
-                    }
-                }
-            }
-        }
-
-        bool gpuQueryActive = false;
-        if (g_gpuQueriesInitialized && g_showDebugOverlay && !g_gpuQueryInFlight[g_gpuQueryWriteIdx]) {
-            glBeginQuery(GL_TIME_ELAPSED, g_gpuQueries[g_gpuQueryWriteIdx]);
-            g_gpuQueryInFlight[g_gpuQueryWriteIdx] = true;
-            gpuQueryActive = true;
-        }
-
         const bool telemetryProfilerActive = g_showDebugOverlay || AppTelemetry::instance().enabled();
         RenderProfiler* renderProfiler = telemetryProfilerActive ? &g_renderProfiler : nullptr;
         if (renderProfiler) {
@@ -3845,7 +4159,7 @@ const int slot = findVisibleSlot(index);
                                      -1, -1, -1, 0.0f, 0.0f, 0.0f,
                                      static_cast<float>(now), targetAccent, Renderer::ShelfRemoval{},
                                      dockCoverCenter, dockCoverSize, renderProfiler,
-                                     nullptr, nullptr, nullptr, nullptr, &overviewVkRow, &accentTrackKey);
+                                     nullptr, nullptr, nullptr, nullptr, &overviewVkRow, accentTrackKey);
             } else if (vkShelfActive) {
                 renderer.renderShelf(ShelfSystem::vkPlaylist(), ShelfSystem::vkCoverCache(),
                                      activeVisible, activeHoverWeights, activeScroll,
@@ -3854,13 +4168,13 @@ const int slot = findVisibleSlot(index);
                                      static_cast<float>(now), targetAccent, removal, dockCoverCenter, dockCoverSize,
                                      renderProfiler, &ShelfSystem::vkStatusKinds(), &ShelfSystem::vkStatusProgress(),
                                      &ShelfSystem::vkStatusPrevKinds(), &ShelfSystem::vkStatusBlend(),
-                                     nullptr, &accentTrackKey);
+                                     nullptr, accentTrackKey);
             } else {
                 renderer.renderShelf(g_playlist, g_coverTextures, activeVisible, activeHoverWeights, activeScroll,
                                      activeSelected, g_activePlayingTrack, rouletteHi,
                                      discFlightProgress, g_inspectProgress, g_inspectFrontFlip,
                                      static_cast<float>(now), targetAccent, removal, dockCoverCenter, dockCoverSize, renderProfiler,
-                                     nullptr, nullptr, nullptr, nullptr, nullptr, &accentTrackKey);
+                                     nullptr, nullptr, nullptr, nullptr, nullptr, accentTrackKey);
             }
         };
         // A modal editor keeps the settled backdrop while its controls are rendered live.
@@ -3873,7 +4187,7 @@ const int slot = findVisibleSlot(index);
                                     removalPhase == RemovalPhase::Idle &&
                                     g_showSettingsWindow && g_settingsAnimProgress >= 1.0f &&
                                     g_shortcutPromptPhase == ShortcutPromptPhase::Hidden &&
-                                    !g_showTrackEditor && !g_showDebugOverlay && !audio.isPlaying() &&
+                                    !g_showTrackEditor && !g_showDebugOverlay &&
                                     !renderer.hasVisiblePlayingCase() && !themeMoving && !libraryChanged &&
                                     !visibleTracksChanged && !visibleTexturesPending &&
                                     !renderer.isAccentTransitioning() && !isScrolling;
@@ -4733,18 +5047,18 @@ const int slot = findVisibleSlot(index);
                 ImGui::SetCursorPos(ImVec2(lyricsX, multilineY));
                 ImFont* lyricsFont = g_fontMainMed ? g_fontMainMed : g_fontMain;
                 if (lyricsFont) ImGui::PushFont(lyricsFont);
-                ImGui::InputTextMultiline("##EditorLyricsText", g_editorLyrics, sizeof(g_editorLyrics),
-                                          ImVec2(lyricsWidth, coverBottomY - multilineY),
-                                          ImGuiInputTextFlags_AllowTabInput);
+                InputEditorLyricsMultiline("##EditorLyricsText", g_editorLyrics,
+                                           ImVec2(lyricsWidth, coverBottomY - multilineY),
+                                           ImGuiInputTextFlags_AllowTabInput);
                 const ImVec2 textMin = ImGui::GetItemRectMin();
-                if (g_editorLyrics[0] == '\0' && !ImGui::IsItemActive()) {
+                if (g_editorLyrics.empty() && !ImGui::IsItemActive()) {
                     dl->AddText(ImVec2(textMin.x + 10.0f, textMin.y + 8.0f), ImColor(dialogMuted),
                                 "Вставьте текст песни или LRC");
                 }
                 if (lyricsFont) ImGui::PopFont();
 
                 ImGui::SetCursorPos(ImVec2(lyricsX, firstActionY));
-                const bool hasText = std::string_view(g_editorLyrics).find_first_not_of(" \t\r\n") != std::string_view::npos;
+                const bool hasText = g_editorLyrics.find_first_not_of(" \t\r\n") != std::string::npos;
                 ImGui::BeginDisabled(busy || !hasText);
                 if (dialogPrimary("Вшить текст", ImVec2(138, buttonHeight))) {
                     startEditorLyricsEmbed(g_trackEditorIndex, audio);
@@ -4754,7 +5068,7 @@ const int slot = findVisibleSlot(index);
                 ImGui::SameLine(right - 94.0f);
                 ImGui::BeginDisabled(busy || !hasText);
                 if (ImGui::Button("Очистить", ImVec2(94, buttonHeight))) {
-                    g_editorLyrics[0] = '\0';
+                    g_editorLyrics.clear();
                     g_editorFetchedDisplay.clear();
                     g_editorFetchedResult = LyricsResult{};
                     setEditorStatusLocked("Поле текста очищено", true);
@@ -4795,22 +5109,53 @@ const int slot = findVisibleSlot(index);
         SmtcManager::instance().poll();
         syncSmtcPlaybackState(audio);
 
-        FrameRate frameRate = FrameRate::Paused;
+        double activePacingDivisor = 1.0;
         const bool caseBobbing = !g_showTrackEditor && renderer.hasVisiblePlayingCase();
+        FramePacing::Mode pacingMode = FramePacing::Mode::Paused;
         if (isActivelyAnimating || now - lastActiveTime < 0.75 ||
             fileDialog != FileDialog::None) {
-            frameRate = FrameRate::Active;
+            pacingMode = FramePacing::Mode::Active;
         } else if (miniLyricsAnimating || caseBobbing || g_lyricsInspectMode || g_showSettingsWindow ||
                    g_showTrackEditor || g_shortcutPromptPhase != ShortcutPromptPhase::Hidden ||
-                   io.WantTextInput || now < g_noticeUntil) {
-            frameRate = FrameRate::Panel;
+                   io.WantTextInput || now < g_noticeUntil || overviewActive) {
+            pacingMode = FramePacing::Mode::Panel;
         } else if (audio.isPlaying() || !g_pendingPlayback.path.empty() || !g_pendingLoadQueue.empty() ||
-                   visibleTexturesPending || yandexSearchPending || g_yandexThumbnails.hasPendingWork() ||
-                   ShelfSystem::vkLibraryLoading() || ShelfSystem::vkSyncing()) {
-            frameRate = FrameRate::Standard;
+                   visibleTexturesPending || yandexSearchPending || g_yandexThumbnails.hasPendingWork()) {
+            pacingMode = FramePacing::Mode::Standard;
         }
-        if (renderProfiler) g_renderProfiler.setFrameContext(now, static_cast<int>(frameRate));
-        renderDebugOverlay(frameRate, currentThemeAccent, w, h);
+        if (g_savedMaxFps != lastAppliedSavedMaxFps) {
+            lastAppliedSavedMaxFps = g_savedMaxFps;
+            g_adaptiveActiveCap.reset();
+            nextPacedSwapPhase = 0.0;
+        }
+        if (pacingMode == FramePacing::Mode::Active) {
+            if (lastFrameActive && previousPresentInterval > 0.0)
+                g_adaptiveActiveCap.update(previousPresentInterval, g_monitorRefreshHz, true);
+            else if (!lastFrameActive)
+                g_adaptiveActiveCap.update(0.0, g_monitorRefreshHz, false);
+        } else {
+            g_adaptiveActiveCap.update(0.0, g_monitorRefreshHz, false);
+        }
+        activePacingDivisor = std::max(
+            FramePacing::activeDivisorForCap(g_monitorRefreshHz, effectiveActiveFramerateCap()),
+            g_adaptiveActiveCap.divisor());
+        const double targetFps = pacingMode == FramePacing::Mode::Active
+            ? g_monitorRefreshHz / activePacingDivisor
+            : FramePacing::targetFps(pacingMode, g_monitorRefreshHz, 0.0, miniLyricsAnimating);
+        FrameRate frameRate = FrameRate::Paused;
+        switch (pacingMode) {
+            case FramePacing::Mode::Active: frameRate = FrameRate::Active; break;
+            case FramePacing::Mode::Panel: frameRate = FrameRate::Panel; break;
+            case FramePacing::Mode::Standard: frameRate = FrameRate::Standard; break;
+            case FramePacing::Mode::Paused: frameRate = FrameRate::Paused; break;
+        }
+        lastFrameRate = frameRate;
+        lastFrameActive = pacingMode == FramePacing::Mode::Active;
+        lastTargetFps = targetFps;
+        if (g_showSettingsWindow && !settingsWasOpen) refreshJewelFlowShortcutPresenceCache();
+        settingsWasOpen = g_showSettingsWindow;
+        if (renderProfiler) g_renderProfiler.setFrameContext(now, static_cast<int>(std::lround(targetFps)));
+        renderDebugOverlay(frameRate, targetFps, currentThemeAccent, w, h);
         g_settingsForegroundDrawLists.clear();
         drawSettingsScreen(SettingsUIContext{w, h, io, now, lastActiveTime, themeEase, topBarY, topBarH, leftCtrlW, setPillX, setPillY, renderer, audio, settingsAAExpanded, fileDialog, settingsStable});
         if (settingsOverScene)
@@ -5334,9 +5679,17 @@ const int slot = findVisibleSlot(index);
             g_graphicsCacheMiB = static_cast<float>(graphicsBytes) / (1024.0f * 1024.0f);
         }
         g_activeRenderProfiler = nullptr;
-        if (gpuQueryActive) {
-            glEndQuery(GL_TIME_ELAPSED);
-            g_gpuQueryWriteIdx = (g_gpuQueryWriteIdx + 1) % kGpuQueryCount;
+        if (g_showDebugOverlay && g_renderProfiler.hasGpuSample()) {
+            const uint64_t serial = g_renderProfiler.sampleSerial();
+            if (serial != g_lastGpuSampleSerial) {
+                g_lastGpuSampleSerial = serial;
+                float sum = 0.0f;
+                for (float v : g_renderProfiler.gpuMs()) sum += v;
+                if (sum > 0.0f) {
+                    g_gpuTimings.add(sum);
+                    g_gpuSampleAvgMs = g_gpuSampleAvgMs <= 0.0f ? sum : (g_gpuSampleAvgMs * 0.8f + sum * 0.2f);
+                }
+            }
         }
 
         if (g_showDebugOverlay) {
@@ -5347,10 +5700,11 @@ const int slot = findVisibleSlot(index);
                 lastPresentedFrameStart = 0.0;
                 g_lastTelemetrySampleTime = now;
                 g_telemetryFrameCounter = 0;
-                g_accumGpuTimeNs = 0;
+                g_lastGpuSampleSerial = 0;
+                g_gpuSampleAvgMs = 0.0f;
                 g_prevWallTime = 0;
             }
-            if (frameRate != previousFrameRate || lastPresentedFrameStart == 0.0) {
+            if (lastPresentedFrameStart == 0.0) {
                 g_frameIntervals.reset();
                 g_cpuTimings.reset();
                 g_gpuTimings.reset();
@@ -5371,12 +5725,116 @@ const int slot = findVisibleSlot(index);
             AppTelemetry::instance().event("window_shown");
             if (!startupNotice.empty()) showNotice(startupNotice);
         }
+        const double frameWorkEnd = glfwGetTime();
+        const double workDuration = std::max(0.0, frameWorkEnd - frameWorkStartTime);
+        frameWorkEstimateSec = frameWorkEstimateSec * 0.9 + workDuration * 0.1;
+        frameWorkEstimateSec = std::clamp(frameWorkEstimateSec, 0.0005, 0.05);
+        if (currentSwapTarget > 0.0) {
+            const double preSwapNow = glfwGetTime();
+            if (currentSwapTarget - preSwapNow > 0.00015) {
+                const FrameWaitResult swapWait = frameTimer.waitUntil(currentSwapTarget, false);
+                lastTimerLatenessMs = std::max(lastTimerLatenessMs, swapWait.latenessSeconds * 1000.0);
+            }
+        }
+        const double swapStart = glfwGetTime();
+        lastPresentTime = swapStart;
         glfwSwapBuffers(window);
+        const double swapEnd = glfwGetTime();
+        if (nextPacedSwapPhase <= 0.0) {
+            nextPacedSwapPhase = swapStart + 1.0 / std::max(1.0, lastTargetFps);
+            lastPacedPeriod = 1.0 / std::max(1.0, lastTargetFps);
+        }
+        if (lastSwapEndTime > 0.0 && lastSwapFrameActive && pacingMode == FramePacing::Mode::Active)
+            previousPresentInterval = swapEnd - lastSwapEndTime;
+        else
+            previousPresentInterval = 0.0;
+        lastSwapEndTime = swapEnd;
+        lastSwapFrameActive = pacingMode == FramePacing::Mode::Active;
+        lastLoopFrameStart = frameStart;
+
+        // Independent diagnostics: retained across FPS-mode changes, gated by
+        // F3 or the telemetry CSV sink, and kept out of the normal frame path.
+        const bool diagActive = g_showDebugOverlay || AppTelemetry::instance().enabled();
+        const double frameIntervalMs = previousPresentInterval * 1000.0;
+        const double frameCpuMs = std::max(0.0, frameWorkEnd - frameWorkStartTime) * 1000.0;
+        double frameGpuMs = -1.0;
+        if (telemetryProfilerActive && g_renderProfiler.hasGpuSample()) {
+            frameGpuMs = 0.0;
+            for (float v : g_renderProfiler.gpuMs()) frameGpuMs += static_cast<double>(v);
+        }
+        const double frameSwapMs = (swapEnd - swapStart) * 1000.0;
+        const double frameInputMs = frameInputTime > 0.0 ? (swapEnd - frameInputTime) * 1000.0 : -1.0;
+        const double framePeriodMs = 1000.0 / std::max(1.0, targetFps);
+        const bool frameIsDrop = previousPresentInterval > 0.0 &&
+                                 frameIntervalMs > framePeriodMs * 1.5 + 0.25;
+        if (diagActive) {
+            if (!diagnosticsPrevActive) {
+                g_frameDiagnostics.reset();
+                g_lastDiagSummaryTime = swapEnd - 0.5;
+            }
+            FrameDiagnosticSample sample;
+            sample.intervalMs = frameIntervalMs;
+            sample.cpuMs = frameCpuMs;
+            sample.gpuMs = frameGpuMs;
+            sample.swapMs = frameSwapMs;
+            sample.timerLateMs = lastTimerLatenessMs;
+            sample.inputLatencyMs = frameInputMs;
+            sample.targetFps = targetFps;
+            sample.activeMode = pacingMode == FramePacing::Mode::Active;
+            sample.modeId = static_cast<int>(pacingMode);
+            g_frameDiagnostics.record(sample);
+            if (swapEnd - g_lastDiagSummaryTime >= (g_showDebugOverlay ? 0.45 : 1.0)) {
+                const auto& sum = g_frameDiagnostics.summarize();
+                if (AppTelemetry::instance().enabled()) {
+                    char summary[1024];
+                    std::snprintf(
+                        summary, sizeof(summary),
+                        "frames=%llu;active=%llu;economy=%llu;modes=%llu/%llu/%llu/%llu;"
+                        "p50=%.3f;p95=%.3f;p99=%.3f;p999=%.3f;low1_fps=%.2f;low01_fps=%.2f;"
+                        "avg_cpu=%.3f;avg_gpu=%.3f;avg_swap=%.3f;avg_timer_late=%.3f;avg_input=%.3f;"
+                        "drops=%llu;intentional_economy=%llu;missed=%llu;transitions=%llu;"
+                        "gt8_33=%llu;gt12=%llu;gt16_67=%llu;gt25=%llu;gt33_33=%llu;gt50=%llu",
+                        static_cast<unsigned long long>(sum.frames),
+                        static_cast<unsigned long long>(sum.activeFrames),
+                        static_cast<unsigned long long>(sum.economyFrames),
+                        static_cast<unsigned long long>(sum.modeFrames[0]),
+                        static_cast<unsigned long long>(sum.modeFrames[1]),
+                        static_cast<unsigned long long>(sum.modeFrames[2]),
+                        static_cast<unsigned long long>(sum.modeFrames[3]),
+                        sum.p50, sum.p95, sum.p99, sum.p999, sum.low1Fps, sum.low01Fps,
+                        sum.avgCpuMs, sum.avgGpuMs, sum.avgSwapMs, sum.avgTimerLateMs, sum.avgInputLatencyMs,
+                        static_cast<unsigned long long>(sum.realDropFrames),
+                        static_cast<unsigned long long>(sum.economyFrames),
+                        static_cast<unsigned long long>(sum.missedTargetFrames),
+                        static_cast<unsigned long long>(sum.transitions),
+                        static_cast<unsigned long long>(sum.over8_33),
+                        static_cast<unsigned long long>(sum.over12),
+                        static_cast<unsigned long long>(sum.over16_67),
+                        static_cast<unsigned long long>(sum.over25),
+                        static_cast<unsigned long long>(sum.over33_33),
+                        static_cast<unsigned long long>(sum.over50));
+                    AppTelemetry::instance().diag(summary);
+                }
+                g_lastDiagSummaryTime = swapEnd;
+            }
+        }
+        diagnosticsPrevActive = diagActive;
+
+        char frameExtra[640];
+        std::snprintf(frameExtra, sizeof(frameExtra),
+                      "target_fps=%.2f;mode=%d;cpu_frame_ms=%.3f;gpu_frame_ms=%.3f;"
+                      "swap_ms=%.3f;timer_late_ms=%.3f;input_ms=%.3f;residual_ms=%.3f;drop=%d;"
+                      "backdrop_cached=%d",
+                      targetFps, static_cast<int>(pacingMode), frameCpuMs, frameGpuMs,
+                      frameSwapMs, lastTimerLatenessMs, frameInputMs,
+                      frameCpuMs + frameSwapMs, frameIsDrop ? 1 : 0,
+                      g_renderProfiler.lastCounters().backdropCached ? 1 : 0);
         AppTelemetry::instance().frame(
-            static_cast<int>(frameRate), vkShelfActive, overviewActive, shelfScrollVelocity, audio.isPlaying(), static_cast<double>(audio.getPlaybackPosition()),
+            static_cast<int>(std::lround(targetFps)), vkShelfActive, overviewActive, shelfScrollVelocity, audio.isPlaying(), static_cast<double>(audio.getPlaybackPosition()),
             &g_renderProfiler, telemetryProfilerActive,
             g_coverTextures.textureBytesInUse() + g_yandexThumbnails.textureBytesInUse() +
-                ShelfSystem::vkCoverBytesInUse());
+                ShelfSystem::vkCoverBytesInUse(),
+            frameExtra);
 
         // Периодический расчет метрик для дебаг-монитора (каждые ~0.45 сек, точно как частота обновления Диспетчера задач)
         double telemetryDt = now - g_lastTelemetrySampleTime;
@@ -5390,12 +5848,10 @@ const int slot = findVisibleSlot(index);
             g_telemetryFrameCounter = 0;
 
             // 2. Нагрузка ГПУ (процент времени, когда 3D кремний GPU выполнял команды процесса)
-            double intervalNs = telemetryDt * 1.0e9;
-            if (intervalNs > 0.0) {
-                double gpuPct = (static_cast<double>(g_accumGpuTimeNs) / intervalNs) * 100.0;
+            if (g_telemetryFrameMs > 0.001f) {
+                double gpuPct = (static_cast<double>(g_gpuSampleAvgMs) / g_telemetryFrameMs) * 100.0;
                 g_telemetryGpuPercent = static_cast<float>(std::clamp(gpuPct, 0.0, 100.0));
             }
-            g_accumGpuTimeNs = 0;
 
             // 3. Нагрузка ЦПУ (официальная формула Windows Диспетчера задач: deltaProc / (deltaWall * cores))
             FILETIME ftCreation, ftExit, ftKernel, ftUser, ftNow;
@@ -5425,21 +5881,6 @@ const int slot = findVisibleSlot(index);
             g_lastTelemetrySampleTime = now;
         }
 
-        const double nextFrameTime = frameStart + 1.0 / static_cast<int>(frameRate);
-        if (frameRate == FrameRate::Paused) {
-            // Windows can wake GLFW for unrelated messages. Keep waiting until a redraw is needed.
-            while (!g_windowNeedsRedraw && ImGui::GetCurrentContext()->InputEventsQueue.empty() &&
-                   !glfwWindowShouldClose(window) && !IsIconic(hwnd) &&
-                   !SmtcManager::instance().hasPendingAction()) {
-                const double remaining = nextFrameTime - glfwGetTime();
-                if (remaining < 0.001) break;
-                glfwWaitEventsTimeout(remaining);
-            }
-            // Resume animation with a normal frame step after a long wait.
-            lastTime = std::max(lastTime, glfwGetTime() - 1.0 / 60.0);
-        } else {
-            frameTimer.waitUntil(nextFrameTime);
-        }
     }
 
     AppTelemetry::instance().event("exit");
@@ -5447,10 +5888,6 @@ const int slot = findVisibleSlot(index);
     removeTrayIcon();
     destroyTrayIconHandle();
     glfwHideWindow(window);
-    if (g_gpuQueriesInitialized && glDeleteQueries != nullptr) {
-        glDeleteQueries(kGpuQueryCount, g_gpuQueries);
-        g_gpuQueriesInitialized = false;
-    }
 
     if (g_playlistSaveAt > 0.0) savePlaylistToDisk();
     g_playlistWriter.finish();
@@ -5460,11 +5897,24 @@ const int slot = findVisibleSlot(index);
         stopPlayback(audio);
         while (!audio.fileLoaderIdle()) Sleep(5);
         std::exchange(g_editorWriteJob, std::function<void()>{})();
+        bool editorBusy = false;
+        {
+            std::lock_guard<std::mutex> lock(g_editorMutex);
+            editorBusy = g_editorBusy;
+        }
+        if (editorBusy) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                {
+                    std::lock_guard<std::mutex> lock(g_editorMutex);
+                    if (!g_editorBusy) break;
+                }
+                Sleep(10);
+            }
+        }
     }
 
-    if (g_editorFetchThread.joinable()) {
-        g_editorFetchThread.join();
-    }
+    cleanupEditorThreads();
     clearEditorCoverPreview();
     g_renderProfiler.shutdown();
     ShelfSystem::shutdown();
