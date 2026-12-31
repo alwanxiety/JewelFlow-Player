@@ -2414,6 +2414,7 @@ void LyricsFetcher::workerFunc(const Request& req) {
         LyricsRefreshOutcome outcome = classifyRefreshResult(baseline, selected, t_lyricsHttpError);
         auto snapshot = std::make_shared<const LyricsResult>(selected);
         bool saveDisk = false;
+        bool publishOutcome = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_requestId.load() != reqId) return;
@@ -2423,7 +2424,12 @@ void LyricsFetcher::workerFunc(const Request& req) {
             if (outcome == LyricsRefreshOutcome::Updated && currentManual) {
                 outcome = LyricsRefreshOutcome::NoChange;
             }
-            if (m_refresh.path == widePath && m_refresh.requestId == reqId) {
+            const bool refreshMatches = m_refresh.path == widePath && m_refresh.requestId == reqId;
+            if (refreshMatches && outcome == LyricsRefreshOutcome::Updated) {
+                // Публикуем Updated только после записи кэша на диск, чтобы
+                // наблюдатель статуса не прочитал ещё не сохранённый файл.
+                publishOutcome = true;
+            } else if (refreshMatches) {
                 m_refresh.outcome = outcome;
             }
             const bool hadFound = currentIt != m_cache.end() && currentIt->second.result &&
@@ -2443,10 +2449,24 @@ void LyricsFetcher::workerFunc(const Request& req) {
             std::lock_guard diskLock(m_diskMutex);
             {
                 std::lock_guard lock(m_mutex);
+                if (m_requestId.load() != reqId) return;
                 const auto current = m_cache.find(widePath);
                 if (current == m_cache.end() || current->second.result != snapshot) return;
             }
             saveToDiskCache(widePath, *snapshot);
+            if (publishOutcome) {
+                std::lock_guard lock(m_mutex);
+                if (m_requestId.load() == reqId &&
+                    m_refresh.path == widePath && m_refresh.requestId == reqId) {
+                    m_refresh.outcome = outcome;
+                }
+            }
+        } else if (publishOutcome) {
+            std::lock_guard lock(m_mutex);
+            if (m_requestId.load() == reqId &&
+                m_refresh.path == widePath && m_refresh.requestId == reqId) {
+                m_refresh.outcome = outcome;
+            }
         }
         return;
     }
