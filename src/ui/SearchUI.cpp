@@ -858,7 +858,7 @@ void drawSearchUI(const SearchUIContext& ctx) {
                                 } else {
                                     g_downloadOrigins[track.id] = ImVec2((artMin.x + artMax.x) * 0.5f,
                                                                            (artMin.y + artMax.y) * 0.5f);
-                                    yandex.downloadTrackAsync(track);
+                                    yandex.downloadTrackAsync(track, ShelfSystem::nextInteractionSeq());
                                 }
                             }
                             ImGui::PopID();

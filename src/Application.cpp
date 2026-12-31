@@ -184,6 +184,7 @@ static float g_sliderVisibility = 0.0f;
 static float g_sliderHoverAnim = 0.0f;
 static float g_sliderDragAnim = 0.0f;
 static float g_sliderGrabOffset = 0.0f;
+static float g_shelfPullbackProgress = 0.0f;
 
 bool g_isShuffle = false;
 char g_searchQuery[256] = {0};
@@ -395,7 +396,7 @@ static WNDPROC g_origWndProc = nullptr;
 enum class PromptKind { Shortcut, FirstDownload };
 static PromptKind g_promptKind = PromptKind::Shortcut;
 static bool g_firstDownloadPromptChecked = false;
-static int g_firstDownloadPendingVk = -1;
+static std::string g_firstDownloadPendingVkId;
 static VkPlayReason g_firstDownloadPendingReason = VkPlayReason::UserClick;
 static bool g_firstDownloadModalRequested = false;
 static AudioEngine* g_shelfAudio = nullptr;
@@ -988,7 +989,7 @@ static void startVkPlayByIndex(int vkIndex, VkPlayReason reason) {
     track.album = tracks[vkIndex].album;
     track.duration = tracks[vkIndex].duration;
     ShelfSystem::noteAudioDownloadRequest();
-    YandexMusicManager::instance().downloadTrackAsync(track);
+    YandexMusicManager::instance().downloadTrackAsync(track, seq);
 }
 
 namespace ShelfSystem {
@@ -1004,7 +1005,7 @@ void requestVkPlayback(int vkIndex, VkPlayReason reason) {
     }
     const bool manual = reason != VkPlayReason::AutoNext;
     if (manual && !g_dontShowFirstDownloadHint) {
-        g_firstDownloadPendingVk = vkIndex;
+        g_firstDownloadPendingVkId = id;
         g_firstDownloadPendingReason = reason;
         g_firstDownloadPromptChecked = false;
         g_promptKind = PromptKind::FirstDownload;
@@ -1030,9 +1031,8 @@ void focusPlayingTrackOnCorrespondingShelf() {
             if (std::find(vis.begin(), vis.end(), vkIndex) == vis.end()) {
                 if (g_searchQuery[0] != '\0') {
                     g_searchQuery[0] = '\0';
-                    g_searchDirty = true;
-                    ShelfSystem::rebuildVkVisible("");
                 }
+                ShelfSystem::rebuildVkVisible("");
             }
             ShelfSystem::vkSelectedTrack() = vkIndex;
             focusVkTrackOnShelf(vkIndex);
@@ -1066,7 +1066,6 @@ static void drawShelfOverviewOverlay(int w, int h, double now, double& lastActiv
     if (!ShelfSystem::overviewOpen() && pose.labelAlpha <= 0.001f) return;
     const float uiScale = std::clamp(std::min(static_cast<float>(w) / 1380.0f,
                                                static_cast<float>(h) / 800.0f), 1.0f, 1.12f);
-    const float padLeft = 34.0f * uiScale;
     ImFont* titleFont = nullptr;
     if (uiScale >= 1.12f && g_fontTitleMed) titleFont = g_fontTitleMed;
     else if (g_fontTitleBold) titleFont = g_fontTitleBold;
@@ -1086,6 +1085,7 @@ static void drawShelfOverviewOverlay(int w, int h, double now, double& lastActiv
         std::string counts;
         float titleW = 0.0f;
         float subW = 0.0f;
+        float labelX = 0.0f;
         float titleY = 0.0f;
         float subY = 0.0f;
         float blockBottom = 0.0f;
@@ -1125,8 +1125,9 @@ static void drawShelfOverviewOverlay(int w, int h, double now, double& lastActiv
         lab.titleY = std::round(titleY);
         lab.subY = std::round(lab.titleY + titleFont->Ascent - bodyFont->Ascent);
         const float totalW = lab.titleW + 14.0f * uiScale + lab.subW;
-        lab.labelRect = ImVec4(padLeft - 10.0f * uiScale, lab.titleY - 4.0f * uiScale,
-                               padLeft + totalW + 10.0f * uiScale,
+        lab.labelX = std::round((static_cast<float>(w) - totalW) * 0.5f);
+        lab.labelRect = ImVec4(lab.labelX - 10.0f * uiScale, lab.titleY - 4.0f * uiScale,
+                               lab.labelX + totalW + 10.0f * uiScale,
                                lab.titleY + titleSize + 6.0f * uiScale);
         lab.rowRect = ImVec4(rowRect.x - 4.0f, rowRect.y - 4.0f, rowRect.z + 4.0f, rowRect.w + 8.0f);
         const float boxH = std::max(1.0f, rowRect.w - rowRect.y);
@@ -1186,7 +1187,7 @@ static void drawShelfOverviewOverlay(int w, int h, double now, double& lastActiv
         const RowLabel& lab = labels[i];
         const ImVec4 titleCol = ImLerp(ink, accent4, std::clamp(lab.highlight, 0.0f, 1.0f) * 0.92f);
         const float slide = (1.0f - alpha) * -12.0f * uiScale;
-        const float textX = std::round(padLeft + slide);
+        const float textX = std::round(lab.labelX + slide);
         if (themeEase < 0.5f) {
             dl->AddText(titleFont, titleSize, ImVec2(textX + 1.0f, lab.titleY + 1.0f),
                         ImGui::ColorConvertFloat4ToU32(ImVec4(0.0f, 0.0f, 0.0f, 0.32f * alpha)), lab.title);
@@ -1208,29 +1209,11 @@ static void drawShelfOverviewOverlay(int w, int h, double now, double& lastActiv
     }
 }
 
-static bool drawGlassSmallButton(ImDrawList* dl, const char* id, const char* label, ImVec2 pos,
-                                 float height, const ImVec4& ink, float alpha, float scale, float light) {
-    ImFont* font = g_fontUiSmallBold ? g_fontUiSmallBold : ImGui::GetFont();
-    const float fontSize = font->FontSize;
-    const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
-    const float width = std::max(34.0f * scale, ts.x + 22.0f * scale);
+static bool drawGlassIconSmallButton(const char* id, IconType icon, ImVec2 pos,
+                                     float height, float alpha, float light, const ImVec4& accent) {
     ImGui::SetCursorScreenPos(pos);
-    const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool held = ImGui::IsItemActive();
-    const float rounding = height * 0.5f;
-    const ImVec4 fill = CalmGlassField(light, (hovered || held) ? 1.8f : 1.0f);
-    dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height),
-                      ImGui::ColorConvertFloat4ToU32(ImVec4(fill.x, fill.y, fill.z, fill.w * alpha)), rounding);
-    const ImVec4 border = CalmGlassBorder(light, hovered ? 1.5f : 1.0f);
-    dl->AddRect(pos, ImVec2(pos.x + width, pos.y + height),
-                ImGui::ColorConvertFloat4ToU32(ImVec4(border.x, border.y, border.z, border.w * alpha)),
-                rounding, 0, 1.0f);
-    dl->AddText(font, fontSize,
-                ImVec2(std::round(pos.x + (width - ts.x) * 0.5f),
-                       std::round(pos.y + (height - ts.y) * 0.5f)),
-                ImGui::ColorConvertFloat4ToU32(ImVec4(ink.x, ink.y, ink.z, alpha)), label);
-    return pressed;
+    return IconButton(id, icon, ImVec2(height, height), false, accent, alpha,
+                      false, 0.0f, light, false, true);
 }
 
 static float vkSurfaceLightAt(float themeEase, int w, int h, float x, float y) {
@@ -1240,11 +1223,22 @@ static float vkSurfaceLightAt(float themeEase, int w, int h, float x, float y) {
     return 1.0f - Animation::smoothStep(std::clamp((distance - radius + 0.14f) / 0.28f, 0.0f, 1.0f));
 }
 
-static void drawVkShelfStatusBar(int w, int h, double now, double& lastActiveTime, float themeEase,
-                                 float topBarY, float topBarH, float mainUiScale) {
+static void drawVkShelfStatusBar(int w, int h, double now, float dt, double& lastActiveTime,
+                                 float themeEase, float topBarY, float topBarH, float mainUiScale,
+                                 float dockTopY, Renderer& renderer) {
     (void)h;
-    if (!ShelfSystem::vkActive() || ShelfSystem::overviewOpen() || g_showSettingsWindow ||
-        g_settingsAnimProgress > 0.001f || g_showTrackEditor) return;
+    static float s_visibility = 0.0f;
+    const bool wantVisible = ShelfSystem::vkActive() && !ShelfSystem::overviewOpen() && !g_showTrackEditor;
+    const float targetVisibility = wantVisible ? 1.0f : 0.0f;
+    if (s_visibility != targetVisibility) {
+        const float fadeDuration = wantVisible ? 0.20f : 0.16f;
+        const float step = std::max(0.0f, dt) / fadeDuration;
+        s_visibility = Animation::advance(s_visibility, targetVisibility, step);
+        if (std::abs(s_visibility - targetVisibility) <= 0.001f) s_visibility = targetVisibility;
+        lastActiveTime = now;
+    }
+    if (s_visibility <= 0.001f) return;
+    const float visibility = Animation::smoothStep(s_visibility);
     auto& ym = YandexMusicManager::instance();
     const bool authOk = ym.isVkAuthenticated() && !ym.isVkSessionExpired() &&
                         !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkAuthRequired();
@@ -1253,6 +1247,7 @@ static void drawVkShelfStatusBar(int w, int h, double now, double& lastActiveTim
     const float fontSize = font->FontSize;
     std::string text;
     bool wantSyncButton = false;
+    bool wantFullButton = false;
     bool wantStopButton = false;
     bool wantRetryButton = false;
     bool wantSettingsButton = false;
@@ -1282,8 +1277,12 @@ static void drawVkShelfStatusBar(int w, int h, double now, double& lastActiveTim
         if (ShelfSystem::vkSyncing()) {
             text += " · синхронизация…";
             wantStopButton = true;
+        } else if (ShelfSystem::vkNeedsFullSync()) {
+            text += " · требуется полная сверка";
+            wantFullButton = true;
         } else {
             wantSyncButton = true;
+            wantFullButton = true;
         }
         if (g_searchSource == SearchSource::Local && g_searchQuery[0] != '\0' &&
             (ShelfSystem::vkHasMore() || !ShelfSystem::vkLibraryComplete())) {
@@ -1297,82 +1296,99 @@ static void drawVkShelfStatusBar(int w, int h, double now, double& lastActiveTim
         std::string err = truncateUtf8(ShelfSystem::vkErrorMessage(), 48);
         text += " · " + err;
         if (!ShelfSystem::vkStopped() && !ShelfSystem::vkAuthRequired() &&
-            !ShelfSystem::vkSessionExpired()) wantRetryButton = true;
+            !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkNeedsFullSync()) wantRetryButton = true;
     }
-    if (!authOk) wantSyncButton = wantStopButton = wantRetryButton = false;
+    if (!authOk) wantSyncButton = wantFullButton = wantStopButton = wantRetryButton = false;
 
     const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text.c_str());
     const float padX = 15.0f * scale;
-    const float btnH = 24.0f * scale;
-    const float gap = 7.0f * scale;
-    float buttonsW = 0.0f;
-    auto buttonWidth = [&](const char* label) {
-        const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label);
-        return std::max(34.0f * scale, ts.x + 22.0f * scale);
-    };
-    if (wantSyncButton) buttonsW += buttonWidth("Синхронизировать");
-    if (wantStopButton) buttonsW += buttonWidth("Остановить");
-    if (wantRetryButton) {
-        if (buttonsW > 0.0f) buttonsW += gap;
-        buttonsW += buttonWidth("Повторить");
-    }
-    if (wantSettingsButton) buttonsW += buttonWidth("Настройки");
+    const float btnH = 30.0f * scale;
+    const float gap = 6.0f * scale;
+    const int buttonCount = (wantSyncButton ? 1 : 0) + (wantFullButton ? 1 : 0) +
+        (wantStopButton ? 1 : 0) + (wantRetryButton ? 1 : 0) + (wantSettingsButton ? 1 : 0);
+    const float buttonsW = buttonCount > 0
+        ? static_cast<float>(buttonCount) * btnH + static_cast<float>(buttonCount - 1) * gap
+        : 0.0f;
     const float contentW = textSize.x + (buttonsW > 0.0f ? buttonsW + gap * 2.0f : 0.0f);
     const float barW = contentW + padX * 2.0f;
-    const float barH = 34.0f * scale;
+    const float barH = 42.0f * scale;
     const float barX = std::clamp((w - barW) * 0.5f, 12.0f, std::max(12.0f, static_cast<float>(w) - barW - 12.0f));
-    const float barY = topBarY + topBarH + 8.0f * mainUiScale;
+    const float barGapAboveDock = 12.0f * scale;
+    const float minBarY = topBarY + topBarH + 8.0f * mainUiScale;
+    const float barY = std::max(minBarY, dockTopY - barH - barGapAboveDock) + (1.0f - visibility) * 8.0f * scale;
+    const bool interactive = wantVisible && s_visibility >= 0.999f;
     ImGui::SetNextWindowPos(ImVec2(barX, barY), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(barW, barH), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, barH * 0.5f);
     const float statusLight = vkSurfaceLightAt(themeEase, w, static_cast<int>(h), barX + barW * 0.5f, barY + barH * 0.5f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, CalmGlassSurface(statusLight));
-    ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(statusLight));
-    ImGui::Begin("##VkShelfStatusBar", nullptr,
-                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
-                 ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing |
-                 ImGuiWindowFlags_NoNav);
-    DrawWindowMaterial(statusLight);
+    ImVec4 barBg = CalmGlassSurface(statusLight);
+    barBg.w *= visibility;
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, barBg);
+    ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(statusLight, visibility));
+    ImGuiWindowFlags barFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (!interactive) barFlags |= ImGuiWindowFlags_NoInputs;
+    ImGui::Begin("##VkShelfStatusBar", nullptr, barFlags);
+    DrawWindowMaterial(statusLight, visibility);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec4 ink = ImLerp(ImVec4(0.94f, 0.96f, 0.99f, 1.0f), ImVec4(0.16f, 0.19f, 0.25f, 1.0f), themeEase);
     dl->AddText(font, fontSize,
                 ImVec2(std::round(barX + padX), std::round(barY + (barH - textSize.y) * 0.5f)),
-                ImGui::ColorConvertFloat4ToU32(ink), text.c_str());
+                ImGui::ColorConvertFloat4ToU32(ImVec4(ink.x, ink.y, ink.z, visibility)), text.c_str());
+    const glm::vec3 accentAtBar = renderer.getAccentAtScreenPos(
+        glm::vec2(barX + barW * 0.5f, barY + barH * 0.5f));
+    const ImVec4 accentCol(accentAtBar.r, accentAtBar.g, accentAtBar.b, 1.0f);
     float bx = barX + padX + textSize.x + gap * 2.0f;
     const float by = barY + (barH - btnH) * 0.5f;
     if (wantSyncButton) {
-        if (drawGlassSmallButton(dl, "##VkSyncStart", "Синхронизировать", ImVec2(bx, by), btnH, ink, 1.0f, scale, statusLight)) {
+        if (drawGlassIconSmallButton("##VkSyncStart", IconType::Refresh, ImVec2(bx, by), btnH,
+                                     visibility, statusLight, accentCol)) {
             ShelfSystem::startVkSync();
             lastActiveTime = now;
         }
-        bx += buttonWidth("Синхронизировать") + gap;
+        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Синхронизировать библиотеку VK");
+        bx += btnH + gap;
+    }
+    if (wantFullButton) {
+        if (drawGlassIconSmallButton("##VkFullSync", IconType::Reconcile, ImVec2(bx, by), btnH,
+                                     visibility, statusLight, accentCol)) {
+            ShelfSystem::startVkSync(true);
+            lastActiveTime = now;
+        }
+        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Полная сверка библиотеки VK");
+        bx += btnH + gap;
     }
     if (wantStopButton) {
-        if (drawGlassSmallButton(dl, "##VkSyncStop", "Остановить", ImVec2(bx, by), btnH, ink, 1.0f, scale, statusLight)) {
+        if (drawGlassIconSmallButton("##VkSyncStop", IconType::Stop, ImVec2(bx, by), btnH,
+                                     visibility, statusLight, accentCol)) {
             ShelfSystem::cancelVkSync();
             lastActiveTime = now;
         }
-        bx += buttonWidth("Остановить") + gap;
+        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Остановить синхронизацию");
+        bx += btnH + gap;
     }
     if (wantRetryButton) {
-        if (drawGlassSmallButton(dl, "##VkRetry", "Повторить", ImVec2(bx, by), btnH, ink, 1.0f, scale, statusLight)) {
+        if (drawGlassIconSmallButton("##VkRetry", IconType::Refresh, ImVec2(bx, by), btnH,
+                                     visibility, statusLight, accentCol)) {
             ShelfSystem::retryVkLibrary();
             lastActiveTime = now;
         }
-        bx += buttonWidth("Повторить") + gap;
+        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Повторить синхронизацию");
+        bx += btnH + gap;
     }
     if (wantSettingsButton) {
-        if (drawGlassSmallButton(dl, "##VkSettings", "Настройки", ImVec2(bx, by), btnH, ink, 1.0f, scale, statusLight)) {
+        if (drawGlassIconSmallButton("##VkSettings", IconType::Settings, ImVec2(bx, by), btnH,
+                                     visibility, statusLight, accentCol)) {
             g_showSettingsWindow = true;
             lastActiveTime = now;
         }
-        bx += buttonWidth("Настройки") + gap;
+        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Настройки");
+        bx += btnH + gap;
     }
     ImGui::End();
     ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(1);
 }
 
 static void drawVkEmptyHint(int w, int h, float themeEase) {
@@ -1440,8 +1456,8 @@ static void drawVkHoverTooltip(int w, int h, double now, float themeEase, int ho
         g_shortcutPromptPhase != ShortcutPromptPhase::Hidden) return;
     auto& visible = ShelfSystem::vkVisibleIndices();
     int slot = -1;
-    auto itVis = std::lower_bound(visible.begin(), visible.end(), hoverIndex);
-    if (itVis != visible.end() && *itVis == hoverIndex) {
+    auto itVis = std::find(visible.begin(), visible.end(), hoverIndex);
+    if (itVis != visible.end()) {
         slot = static_cast<int>(std::distance(visible.begin(), itVis));
     }
     if (slot < 0) return;
@@ -2749,6 +2765,10 @@ const int slot = findVisibleSlot(index);
 
             // 1. Приём обложек из сети (ленивая загрузка в VRAM)
             for (const auto& item : g_coverFetcher.pollCompleted()) {
+                if (!item.ok) {
+                    ShelfSystem::onVkCoverFallbackFailed(item.widePath);
+                    continue;
+                }
                 if (!applyFetchedCover(item, now, lastActiveTime)) {
                     ShelfSystem::applyFetchedVkCover(item.widePath, item.cachePath,
                                                      item.forceRefresh, item.fileUpdated);
@@ -2928,6 +2948,10 @@ const int slot = findVisibleSlot(index);
 
         // Приём завершённых фоновых загрузок обложек из сети (ленивая загрузка в VRAM)
         for (const auto& item : g_coverFetcher.pollCompleted()) {
+            if (!item.ok) {
+                ShelfSystem::onVkCoverFallbackFailed(item.widePath);
+                continue;
+            }
             if (!applyFetchedCover(item, now, lastActiveTime)) {
                 ShelfSystem::applyFetchedVkCover(item.widePath, item.cachePath,
                                                  item.forceRefresh, item.fileUpdated);
@@ -3064,6 +3088,17 @@ const int slot = findVisibleSlot(index);
             renderer.setPrimaryRowPresentation(0.0f, 0.0f, 1.0f, 0.0f, overviewAccent);
             renderer.setOverviewCamera(0.0f, 0.0f);
         }
+        const bool fullscreenWindow = IsZoomed(hwnd) != FALSE ||
+            glfwGetWindowMonitor(window) != nullptr;
+        const float pullbackTarget = fullscreenWindow ? 1.0f : 0.0f;
+        if (g_shelfPullbackProgress != pullbackTarget) {
+            g_shelfPullbackProgress = Animation::advance(g_shelfPullbackProgress, pullbackTarget, dt / 0.28f);
+            if (std::abs(g_shelfPullbackProgress - pullbackTarget) <= 0.001f) {
+                g_shelfPullbackProgress = pullbackTarget;
+            }
+            lastActiveTime = now;
+        }
+        renderer.setShelfPullback(g_shelfPullbackProgress);
 
         // Кинематографичный 3D-параллакс камеры вслед за курсором мыши:
         // Динамически оживляет акриловые грани и отражения в полу
@@ -3239,13 +3274,16 @@ const int slot = findVisibleSlot(index);
             edgeRightHover && ImGui::IsMouseDown(ImGuiMouseButton_Left));
 
         const float sliderDockRestY = static_cast<float>(h) - (92.0f + 18.0f) * edgeDockScale;
+        const float sliderDpiScale = std::clamp(
+            std::min(static_cast<float>(w) / 1380.0f, static_cast<float>(h) / 800.0f),
+            1.0f, 1.75f);
         const float sliderMargin = 38.0f * edgeUiScale;
         const float sliderLeft = sliderMargin;
         const float sliderSpanW = std::max(1.0f, static_cast<float>(w) - 2.0f * sliderMargin);
-        const float shelfLineY = std::round(static_cast<float>(h) * 0.765f);
-        const float sliderY = shelfLineY;
-        const float sliderThumbBaseW = 46.0f * edgeUiScale;
-        const float sliderThumbBaseH = 7.0f * edgeUiScale;
+        const float sliderThumbBaseW = 58.0f * sliderDpiScale;
+        const float sliderThumbBaseH = 8.5f * sliderDpiScale;
+        // Ползунок центрируется на спроецированной линии полки.
+        const float sliderY = std::round(renderer.getShelfLineScreenY());
         const float sliderMaxScroll = (std::max)(0.0f,
             (static_cast<float>(activeVisible.size()) - 1.0f) * kSpacing);
         const bool sliderAllowed = sceneControlsAllowed && sliderMaxScroll > 0.001f;
@@ -3780,13 +3818,18 @@ const int slot = findVisibleSlot(index);
         bool localTexturesPending = false;
         bool vkTexturesPending = false;
         if (overviewActive) {
-            localTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
-            ShelfSystem::updateVkShelf(now, dt, shelfScrollVelocity, w, h, &vkTexturesPending);
+            const float overviewViewScale = renderer.getViewScale();
+            localTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi,
+                                                         overviewViewScale, 1.5f);
+            ShelfSystem::updateVkShelf(now, dt, shelfScrollVelocity, w, h, &vkTexturesPending,
+                                       overviewViewScale, 1.5f);
         } else if (vkShelfActive) {
-            ShelfSystem::updateVkShelf(now, dt, shelfScrollVelocity, w, h, &vkTexturesPending);
+            ShelfSystem::updateVkShelf(now, dt, shelfScrollVelocity, w, h, &vkTexturesPending,
+                                       renderer.getViewScale(), 0.0f);
             localTexturesPending = ensureDockActiveTexture(g_activePlayingTrack);
         } else {
-            localTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi);
+            localTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack,
+                                                         rouletteHi, renderer.getViewScale(), 0.0f);
         }
         const bool visibleTexturesPending = localTexturesPending || vkTexturesPending;
         const float dockY = dockRestY + (1.0f - hudAlpha) * 45.0f * dockScale;
@@ -3986,7 +4029,11 @@ const int slot = findVisibleSlot(index);
                     g_lyricsInspectMode = false;
                 } else if (g_searchQuery[0] != '\0') {
                     g_searchQuery[0] = '\0';
-                    g_searchDirty = true;
+                    if (ShelfSystem::vkActive()) {
+                        ShelfSystem::rebuildVkVisible("");
+                    } else {
+                        g_searchDirty = true;
+                    }
                     resetYandexSearch();
                 }
                 lastActiveTime = now;
@@ -4010,7 +4057,8 @@ const int slot = findVisibleSlot(index);
         const float setPillX = 18.0f * mainUiScale + leftCtrlW + 6.0f * mainUiScale;
         const float setPillY = topBarY;
         drawTopLeftPills(TopPillsContext{w, h, themeEase, topBarY, topBarH, leftCtrlW, setPillX, setPillY, now, lastActiveTime, renderer, audio});
-        drawVkShelfStatusBar(w, h, now, lastActiveTime, themeEase, topBarY, topBarH, mainUiScale);
+        drawVkShelfStatusBar(w, h, now, static_cast<float>(dt), lastActiveTime, themeEase,
+                             topBarY, topBarH, mainUiScale, dockRestY, renderer);
 
 
 
@@ -4896,7 +4944,7 @@ const int slot = findVisibleSlot(index);
                                   centeredTextPos(titleFont, titleSize, titleText, titleLocalY),
                                   promptColor(ink), titleText);
                 ImFont* bodyFont = g_fontMainMed ? g_fontMainMed : (g_fontMain ? g_fontMain : ImGui::GetFont());
-                const float bodySize = bodyFont->FontSize * promptScale * (downloadHint ? 0.88f : 1.0f);
+                const float bodySize = bodyFont->FontSize * promptScale;
                 if (downloadHint) {
                     const char* bodyLines[4] = {
                         "При первом воспроизведении трек автоматически",
@@ -4904,8 +4952,8 @@ const int slot = findVisibleSlot(index);
                         "В дальнейшем его можно будет слушать даже",
                         "без подключения к интернету."
                     };
-                    const float bodyStart = 86.0f;
-                    const float lineGap = 18.0f;
+                    const float bodyStart = 84.0f;
+                    const float lineGap = 22.0f;
                     for (int line = 0; line < 4; ++line) {
                         promptDl->AddText(bodyFont, bodySize,
                             centeredTextPos(bodyFont, bodySize, bodyLines[line], bodyStart + line * lineGap),
@@ -5057,18 +5105,15 @@ const int slot = findVisibleSlot(index);
                 };
                 bool checkboxToggled = false;
                 if (downloadHint) {
-                    ImFont* cbFont = g_fontMain ? g_fontMain : bodyFont;
-                    const float cbLocalX = 14.0f;
+                    ImFont* cbFont = g_fontLibraryToggle ? g_fontLibraryToggle
+                        : (g_fontMain ? g_fontMain : bodyFont);
+                    const float cbLocalX = 12.0f;
                     const float cbBox = 18.0f;
                     const float cbGap = 6.0f;
-                    const float cbTextMax = 132.0f;
-                    float cbFontSize = cbFont->FontSize * promptScale * 0.88f;
+                    const float cbTextMax = 134.0f;
+                    const float cbFontSize = cbFont->FontSize * promptScale;
                     const char* cbLabel = "Больше не показывать";
                     ImVec2 cbTextSize = cbFont->CalcTextSizeA(cbFontSize, FLT_MAX, 0.0f, cbLabel);
-                    if (cbTextSize.x > cbTextMax * promptScale) {
-                        cbFontSize *= (cbTextMax * promptScale) / cbTextSize.x;
-                        cbTextSize = cbFont->CalcTextSizeA(cbFontSize, FLT_MAX, 0.0f, cbLabel);
-                    }
                     const float cbLocalY = kPromptButtonY + (kPromptButtonH - cbBox) * 0.5f;
                     const ImVec2 cbMin = P(cbLocalX, cbLocalY);
                     const ImVec2 cbMax = P(cbLocalX + cbBox, cbLocalY + cbBox);
@@ -5121,7 +5166,7 @@ const int slot = findVisibleSlot(index);
                 if (downloadHint) {
                     if (checkboxToggled) g_firstDownloadPromptChecked = !g_firstDownloadPromptChecked;
                     if (promptInteractive && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-                        g_firstDownloadPendingVk = -1;
+                        g_firstDownloadPendingVkId.clear();
                         g_firstDownloadModalRequested = false;
                         g_shortcutPromptPhase = ShortcutPromptPhase::ClosingAccept;
                         g_shortcutPromptCloseT = 0.0f;
@@ -5135,13 +5180,16 @@ const int slot = findVisibleSlot(index);
                             g_dontShowFirstDownloadHint = true;
                             saveSettingsToDisk(audio);
                         }
-                        const int pendingVk = g_firstDownloadPendingVk;
+                        const std::string pendingVkId = g_firstDownloadPendingVkId;
                         const VkPlayReason pendingReason = g_firstDownloadPendingReason;
-                        g_firstDownloadPendingVk = -1;
+                        g_firstDownloadPendingVkId.clear();
                         g_shortcutPromptPhase = ShortcutPromptPhase::Confirmed;
                         g_shortcutPromptConfirmT = 0.0f;
                         g_shortcutPromptCloseT = 0.0f;
-                        if (pendingVk >= 0) startVkPlayByIndex(pendingVk, pendingReason);
+                        if (!pendingVkId.empty()) {
+                            const int pendingVk = ShelfSystem::vkIndexForId(pendingVkId);
+                            if (pendingVk >= 0) startVkPlayByIndex(pendingVk, pendingReason);
+                        }
                         lastActiveTime = now;
                     } else if (createJewelFlowDesktopShortcut()) {
                         g_desktopShortcutPromptNextAt = 0;

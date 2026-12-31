@@ -337,7 +337,7 @@ bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, float alph
     return pressed;
 }
 
-bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary, float extraVal, float lightSurface, bool dockStyle) {
+bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary, float extraVal, float lightSurface, bool dockStyle, bool accentHover) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -435,7 +435,7 @@ bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState,
     }
 
     // Мягкий аккуратный ореол за кнопкой
-    if (!dockStyle && !isCloseBtn && (st.hover > 0.01f || activeState)) {
+    if (!dockStyle && !isCloseBtn && !accentHover && (st.hover > 0.01f || activeState)) {
         float glowR = (size.y * 0.5f) * (1.0f + st.hover * 0.20f);
         ImVec4 gCol = activeState
             ? ImVec4(accent.x, accent.y, accent.z, 0.22f * alpha)
@@ -469,6 +469,12 @@ bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState,
         const ImVec2 min(c.x - size.x * 0.5f + 2.0f, c.y - size.y * 0.5f + 2.0f);
         const ImVec2 max(c.x + size.x * 0.5f - 2.0f, c.y + size.y * 0.5f - 2.0f);
         dl->AddRectFilled(min, max, ImColor(bg), (size.y - 4.0f) * 0.5f);
+    } else if (accentHover) {
+        const float bgAlpha = (0.14f * st.hover + 0.08f * st.press) * alpha;
+        if (bgAlpha > 0.005f) {
+            dl->AddRectFilled(curMin, curMax, ImColor(ImVec4(accent.x, accent.y, accent.z, bgAlpha)),
+                              size.y * 0.42f * scale);
+        }
     } else {
         const float bgAlpha = held ? 0.32f : (hovered ? 0.22f : (activeState ? 0.16f : 0.08f * st.hover));
         const ImVec4 bg = activeState ? ImVec4(accent.x, accent.y, accent.z, bgAlpha * alpha * 1.55f)
@@ -751,6 +757,20 @@ bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState,
             dl->PathLineTo(xform(ImVec2(c.x + 5.2f, c.y)));
             dl->PathLineTo(xform(ImVec2(c.x + 0.8f, c.y)));
             dl->PathStroke(fg, 0, 1.6f * scale);
+            break;
+        }
+        case IconType::Reconcile: {
+            // Полная сверка: галочка в окружности.
+            dl->AddCircle(c, 5.8f * scale, fg, 20, 1.5f * scale);
+            dl->AddLine(xform(ImVec2(c.x - 2.7f, c.y + 0.1f)),
+                        xform(ImVec2(c.x - 0.6f, c.y + 2.2f)), fg, 1.7f * scale);
+            dl->AddLine(xform(ImVec2(c.x - 0.6f, c.y + 2.2f)),
+                        xform(ImVec2(c.x + 3.3f, c.y - 2.0f)), fg, 1.7f * scale);
+            break;
+        }
+        case IconType::Stop: {
+            drawTransformedRect(ImVec2(c.x - 3.8f, c.y - 3.8f),
+                                ImVec2(c.x + 3.8f, c.y + 3.8f), fg, 1.6f * scale);
             break;
         }
         case IconType::CloseWin: {

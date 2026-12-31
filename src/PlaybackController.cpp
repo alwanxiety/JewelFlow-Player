@@ -16,6 +16,7 @@
 #include "ApplicationState.hpp"
 #include "PlaybackController.hpp"
 #include "PlaybackLogic.hpp"
+#include "ShelfLogic.hpp"
 #include "ShelfSystem.hpp"
 #include "YandexMusicManager.hpp"
 
@@ -51,6 +52,7 @@ struct PreloadState {
     int trackIdx = -1;
     LoopMode loopMode = LoopMode::All;
     bool shuffle = false;
+    uint64_t orderVersion = 0;
 };
 PreloadState g_preload;
 bool g_preloadCancelNeeded = false;
@@ -67,6 +69,7 @@ struct VkPrefetchState {
     LoopMode cachedLoop = LoopMode::All;
     bool cachedShuffle = false;
     size_t cachedLibrarySize = 0;
+    uint64_t cachedOrderVersion = 0;
 };
 VkPrefetchState g_vkPrefetch;
 
@@ -78,7 +81,10 @@ std::vector<std::wstring> vkFullPool() {
     std::vector<std::wstring> pool;
     const auto& tracks = ShelfSystem::vkTracks();
     pool.reserve(tracks.size());
-    for (const auto& tr : tracks) pool.push_back(vkWideId(tr.id));
+    // Порядок отображения: старые слева, новые справа (API-индексы по убыванию).
+    for (int i : ShelfLogic::displayOrderFromApi(static_cast<int>(tracks.size()))) {
+        pool.push_back(vkWideId(tracks[i].id));
+    }
     return pool;
 }
 
@@ -194,6 +200,12 @@ int previewNextTrackIndex(const std::vector<int>& activeList, bool allowWrap);
 
 void validatePreloadForNavigation() {
     if (g_preload.path.empty()) return;
+    const uint64_t orderVersion = ShelfSystem::navigationOrderVersion();
+    if (ShelfLogic::preloadOrderStale(g_preload.orderVersion, orderVersion,
+                                      g_preload.loopMode == LoopMode::Track)) {
+        invalidatePreloadState();
+        return;
+    }
     int candidateIdx = -1;
     if (g_preload.loopMode == LoopMode::Track) {
         candidateIdx = g_activePlayingTrack;
@@ -208,6 +220,9 @@ void validatePreloadForNavigation() {
     if (candidateIdx < 0 || candidateIdx >= static_cast<int>(g_playlist.size()) ||
         g_playlist[candidateIdx].widePath != g_preload.path) {
         invalidatePreloadState();
+    } else {
+        g_preload.trackIdx = candidateIdx;
+        g_preload.orderVersion = orderVersion;
     }
 }
 
@@ -279,6 +294,7 @@ bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused,
         g_shuffleNavigator.cancelPending();
         return false;
     }
+    ShelfSystem::nextInteractionSeq();
     const auto& path = g_playlist[trackIdx].widePath;
     if (path == g_editorWritePath) {
         g_shuffleNavigator.onTrackFailed(path);
@@ -300,6 +316,7 @@ bool requestTrackPlayback(int trackIdx, AudioEngine& audio, bool startPaused,
 }
 
 void stopPlayback(AudioEngine& audio, bool keepDuration) {
+    ShelfSystem::nextInteractionSeq();
     g_shuffleNavigator.cancelPending();
     resetPreloadStateNoCancel();
     g_pendingPlayback = {};
@@ -307,6 +324,7 @@ void stopPlayback(AudioEngine& audio, bool keepDuration) {
 }
 
 void togglePlayback(AudioEngine& audio, int fallbackTrack) {
+    ShelfSystem::nextInteractionSeq();
     if (!g_pendingPlayback.path.empty()) {
         g_pendingPlayback.paused = !g_pendingPlayback.paused;
         if (g_pendingPlayback.paused) audio.pause();
@@ -426,9 +444,15 @@ const std::vector<int>* getNavigationList() {
     }
     if (!g_visibleIndices.empty()) return &g_visibleIndices;
     if (g_playlist.empty()) return &g_visibleIndices;
-    if (g_fullLibraryNavList.size() != g_playlist.size()) {
+    static size_t lastNavSize = 0;
+    static uint64_t lastNavVersion = 0;
+    const uint64_t version = ShelfSystem::navigationOrderVersion();
+    if (g_fullLibraryNavList.size() != g_playlist.size() ||
+        lastNavSize != g_playlist.size() || lastNavVersion != version) {
         g_fullLibraryNavList.resize(g_playlist.size());
         std::iota(g_fullLibraryNavList.begin(), g_fullLibraryNavList.end(), 0);
+        lastNavSize = g_playlist.size();
+        lastNavVersion = version;
     }
     return &g_fullLibraryNavList;
 }
@@ -511,6 +535,7 @@ bool navigatePrevTrack(AudioEngine& audio) {
 }
 
 void notifyPlaybackLibraryChanged() {
+    ShelfSystem::bumpNavigationOrderVersion();
     static size_t lastLibrarySize = 0;
     if (g_playlist.size() < lastLibrarySize) {
         std::vector<std::wstring> fullPool;
@@ -525,6 +550,7 @@ void notifyPlaybackLibraryChanged() {
 }
 
 void notifyPlaybackNavigationChanged() {
+    ShelfSystem::bumpNavigationOrderVersion();
     validatePreloadForNavigation();
 }
 
@@ -564,6 +590,13 @@ void updateCrossfadePreload(AudioEngine& audio, double, double&) {
     }
 
     const LoopMode lm = audio.getLoopMode();
+    const uint64_t orderVersion = ShelfSystem::navigationOrderVersion();
+    if (!g_preload.path.empty() &&
+        ShelfLogic::preloadOrderStale(g_preload.orderVersion, orderVersion,
+                                      g_preload.loopMode == LoopMode::Track)) {
+        audio.cancelPreloadedFile();
+        g_preload = {};
+    }
     if (!g_preload.path.empty() && PlaybackLogic::PreloadRules::shouldCancel(
             true, false, g_preload.loopMode == lm, g_preload.shuffle == g_isShuffle)) {
         audio.cancelPreloadedFile();
@@ -594,6 +627,7 @@ void updateCrossfadePreload(AudioEngine& audio, double, double&) {
     g_preload.trackIdx = candidateIdx;
     g_preload.loopMode = lm;
     g_preload.shuffle = g_isShuffle;
+    g_preload.orderVersion = orderVersion;
     g_preloadCancelNeeded = false;
 }
 
@@ -786,11 +820,13 @@ void updateVkAutoPrefetch(AudioEngine& audio, double now) {
     }
     const bool allowWrap = (lm == LoopMode::All);
     const size_t libSize = ShelfSystem::vkTracks().size();
+    const uint64_t orderVersion = ShelfSystem::vkOrderVersion();
     if (g_vkPrefetch.cacheValid &&
         (g_vkPrefetch.cachedForCurrent != currentId ||
          g_vkPrefetch.cachedLoop != lm ||
          g_vkPrefetch.cachedShuffle != g_isShuffle ||
-         g_vkPrefetch.cachedLibrarySize != libSize)) {
+         g_vkPrefetch.cachedLibrarySize != libSize ||
+         g_vkPrefetch.cachedOrderVersion != orderVersion)) {
         g_vkPrefetch.cacheValid = false;
     }
     int nextVk = -1;
@@ -810,6 +846,7 @@ void updateVkAutoPrefetch(AudioEngine& audio, double now) {
         g_vkPrefetch.cachedLoop = lm;
         g_vkPrefetch.cachedShuffle = g_isShuffle;
         g_vkPrefetch.cachedLibrarySize = libSize;
+        g_vkPrefetch.cachedOrderVersion = orderVersion;
     }
     if (nextVk < 0 || nextVk == currentVk) {
         cancelActiveAuto();
@@ -850,7 +887,7 @@ void updateVkAutoPrefetch(AudioEngine& audio, double now) {
     track.album = nextTrack.album;
     track.duration = nextTrack.duration;
     ShelfSystem::noteAudioDownloadRequest();
-    YandexMusicManager::instance().downloadTrackAsync(track);
+    YandexMusicManager::instance().downloadTrackAsync(track, seq);
 }
 
 void syncSmtcPlaybackState(AudioEngine& audio) {

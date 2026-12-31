@@ -173,14 +173,19 @@ void main() {
     col = mix(col, mix(baseCol, clamp(localAccent, 0.0, 1.0), 0.22 + glow * glow * 0.20), themeFill);
 
     if (uTwoShelves < 0.5) {
-        float shelfLine = smoothstep(0.004, 0.0, abs(vUV.y - horizon));
-        col += (shelfBase + localAccent * 0.25) * shelfLine * 0.42;
-        if (vUV.y < horizon) {
-            float t = (horizon - vUV.y) / horizon;
+        // Единый горизонт, спроецированный из камеры (не фиксированная доля экрана):
+        // линия полки совпадает с полом боксов и не прыгает при смене масштаба/переходах.
+        float hSingle = uHorizonTop;
+        float visSingle = clamp(uRowVisibility.x, 0.0, 1.0);
+        float shelfLine = smoothstep(0.004, 0.0, abs(vUV.y - hSingle));
+        col += (shelfBase + localAccent * 0.25) * shelfLine * 0.42 * visSingle;
+        if (vUV.y < hSingle) {
+            float denom = max(0.001, hSingle);
+            float t = clamp((hSingle - vUV.y) / denom, 0.0, 1.0);
             float tFade = clamp(1.0 - t * 1.5, 0.0, 1.0);
             vec3 reflCol = floorBase + localAccent * (tFade * tFade * 0.05);
             reflCol = mix(reflCol, mix(floorBase, clamp(localAccent, 0.0, 1.0), 0.20 * tFade * tFade), themeFill);
-            col = mix(col, reflCol, smoothstep(0.0, 1.0, t) * 0.78);
+            col = mix(col, reflCol, smoothstep(0.0, 1.0, t) * 0.78 * visSingle);
         }
     } else {
         float hTop = uHorizonTop;
@@ -1228,10 +1233,13 @@ void Renderer::applyCameraView() {
     const float b = std::clamp(m_overviewB, 0.0f, 1.0f);
     const float baseW = 1.0f - v;
     const float legacy = m_overviewZoom * (1.0f - v);
+    // Небольшое отдаление обычной полки в полноэкранном/максимизированном окне.
+    // На обзор полок (v -> 1) и обычное окно не влияет.
+    const float shelfPullback = m_shelfPullback * 1.568f * baseW;
     m_camPos = glm::vec3(
         shiftX * baseW - 0.72f * v,
         0.12f + shiftY * baseW - kShelfRowGap * b + 0.038f * v,
-        5.6f + 7.0f * v + 2.2f * legacy);
+        5.6f + 7.0f * v + 2.2f * legacy + shelfPullback);
     const glm::vec3 lookTarget(
         shiftX * 0.35f * baseW - 0.20f * v,
         -0.08f + shiftY * 0.35f * baseW - kShelfRowGap * b + 0.02f * v + 0.12f * legacy,
@@ -1242,6 +1250,15 @@ void Renderer::applyCameraView() {
 void Renderer::setOverviewCamera(float departureV, float betweenB) {
     m_overviewV = std::clamp(departureV, 0.0f, 1.0f);
     m_overviewB = std::clamp(betweenB, 0.0f, 1.0f);
+    applyCameraView();
+}
+
+float Renderer::getViewScale() const {
+    return std::max(1.0f, m_camPos.z / 5.6f);
+}
+
+void Renderer::setShelfPullback(float amount) {
+    m_shelfPullback = std::clamp(amount, 0.0f, 1.0f);
     applyCameraView();
 }
 
@@ -1646,7 +1663,8 @@ bool Renderer::isInspectTrackOffscreen(int trackIdx, const std::vector<int>& vis
     const int inspectSlot = it == visibleIndices.end()
         ? -1 : static_cast<int>(it - visibleIndices.begin());
     const float aspect = static_cast<float>(m_width) / static_cast<float>(m_height);
-    const float halfW = 1.40f * aspect;
+    const float inspectViewScale = std::max(1.0f, m_camPos.z / 5.6f);
+    const float halfW = 1.40f * aspect * inspectViewScale;
     const float minCullX = -halfW - 1.45f;
     const float maxCullX = halfW + 0.40f;
     const int slotCount = static_cast<int>(visibleIndices.size());
@@ -1733,7 +1751,8 @@ int Renderer::pickTrack(double mouseX,
     float bestT = 1e9f;
 
     float aspect = (m_height > 0) ? (static_cast<float>(m_width) / static_cast<float>(m_height)) : 1.777f;
-    float halfW = 1.40f * aspect;
+    const float pickViewScale = std::max(1.0f, m_camPos.z / 5.6f);
+    float halfW = 1.40f * aspect * pickViewScale;
     float minCullX = -halfW - 1.45f;
     float maxCullX =  halfW + 0.40f;
 
@@ -1830,6 +1849,13 @@ float Renderer::getRowTopScreenY(float rowY, float pushZ) const {
     if (m_width <= 0 || m_height <= 0) return 0.0f;
     const glm::vec4 clip = m_proj * m_view * glm::vec4(0.25f, rowY + kBoxH * 0.5f, pushZ, 1.0f);
     if (std::abs(clip.w) <= 1.0e-5f) return 0.0f;
+    return (1.0f - (clip.y / clip.w * 0.5f + 0.5f)) * static_cast<float>(m_height);
+}
+
+float Renderer::getShelfLineScreenY() const {
+    if (m_width <= 0 || m_height <= 0) return 0.0f;
+    const glm::vec4 clip = m_proj * m_view * glm::vec4(0.25f, m_primaryRowY - 0.8245f, m_primaryPushZ, 1.0f);
+    if (std::abs(clip.w) <= 1.0e-5f) return static_cast<float>(m_height) * 0.765f;
     return (1.0f - (clip.y / clip.w * 0.5f + 0.5f)) * static_cast<float>(m_height);
 }
 
@@ -1997,7 +2023,12 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
     }
 
     const float aspect = static_cast<float>(m_width) / m_height;
-    float horizonTop = 0.235f;
+    auto projectHorizon = [&](float rowY, float pushZ) {
+        const glm::vec4 clip = m_proj * m_view * glm::vec4(0.25f, rowY - 0.8245f, pushZ, 1.0f);
+        if (std::abs(clip.w) <= 1.0e-5f) return -10.0f;
+        return (clip.y / clip.w) * 0.5f + 0.5f;
+    };
+    float horizonTop = projectHorizon(m_primaryRowY, m_primaryPushZ);
     float horizonBottom = -10.0f;
     float highlightTop = 0.0f;
     float highlightBottom = 0.0f;
@@ -2014,13 +2045,10 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             const float fadeOut = 1.0f - Animation::smoothStep(std::clamp((p.y - 0.90f) / 0.40f, 0.0f, 1.0f));
             return fadeIn * fadeOut;
         };
-        auto projectHorizon = [&](float rowY, float pushZ) {
-            const glm::vec4 clip = m_proj * m_view * glm::vec4(0.25f, rowY - 0.8245f, pushZ, 1.0f);
-            if (std::abs(clip.w) <= 1.0e-5f) return -10.0f;
-            return (clip.y / clip.w) * 0.5f + 0.5f;
-        };
-        const float visPrimary = rowVisibility(projectRowCenter(m_primaryRowY, m_primaryPushZ));
-        const float visSecondary = rowVisibility(projectRowCenter(secondaryRow->rowY, secondaryRow->pushZ));
+        const float visPrimary = rowVisibility(projectRowCenter(m_primaryRowY, m_primaryPushZ)) *
+            std::clamp(m_primaryOpacity, 0.0f, 1.0f);
+        const float visSecondary = rowVisibility(projectRowCenter(secondaryRow->rowY, secondaryRow->pushZ)) *
+            std::clamp(secondaryRow->opacity, 0.0f, 1.0f);
         const float hPrimary = projectHorizon(m_primaryRowY, m_primaryPushZ);
         const float hSecondary = projectHorizon(secondaryRow->rowY, secondaryRow->pushZ);
         if (hPrimary >= hSecondary) {
@@ -2092,7 +2120,8 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
     const bool overviewMultiRow = secondaryRow != nullptr;
 
     const int slotCount = static_cast<int>(visibleIndices.size());
-    const float primaryHalfW = 1.40f * aspect;
+    const float shelfCameraScale = std::max(1.0f, m_camPos.z / 5.6f);
+    const float primaryHalfW = 1.40f * aspect * shelfCameraScale;
     const float primaryMinCullX = -primaryHalfW - 1.45f;
     const float primaryMaxCullX = primaryHalfW + 0.40f;
     int firstSlot = static_cast<int>(std::floor((primaryMinCullX + shelfScroll - kStartX) / kSpacing)) - 1;
@@ -2114,9 +2143,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
         const float shelfDimOpacity = 1.0f;
         const float shelfPushBackZ = 0.0f;
 
-        const float overviewViewScale = overviewMultiRow
-            ? std::max(1.0f, m_camPos.z / 5.6f)
-            : 1.0f;
+        const float overviewViewScale = std::max(1.0f, m_camPos.z / 5.6f);
         const float halfW = 1.40f * aspect * overviewViewScale;
         const float overviewCullBleed = overviewMultiRow ? 1.5f : 0.0f;
         const float minCullX = -halfW - 1.45f - overviewCullBleed;
@@ -2274,6 +2301,8 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             const float rowY = row ? row->rowY : 0.0f;
             const float rowPush = row ? row->pushZ : 0.0f;
             const float rowHighlight = row ? row->rowHighlight : 0.0f;
+            const float shadowRowOpacity = row ? std::clamp(row->opacity, 0.0f, 1.0f) : 1.0f;
+            if (shadowRowOpacity <= 0.001f) continue;
             glm::vec3 shadowCol(0.008f, 0.010f, 0.016f);
             if (row && rowHighlight > 0.001f) {
                 shadowCol = glm::mix(shadowCol, row->highlightColor,
@@ -2285,8 +2314,8 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
             sm = glm::scale(sm, glm::vec3(0.95f, 1.0f, 0.78f));
             if (!shadowVisible(sm)) continue;
             models[count] = sm;
-            styles[count] = glm::vec4(shadowCol, hW + (overviewMultiRow ? 0.0f : inspectProgress * 0.5f) +
-                rowHighlight * (overviewMultiRow ? 0.14f : 0.35f));
+            styles[count] = glm::vec4(shadowCol, (hW + (overviewMultiRow ? 0.0f : inspectProgress * 0.5f) +
+                rowHighlight * (overviewMultiRow ? 0.14f : 0.35f)) * shadowRowOpacity);
             if (++count == kShadowBatchSize) flushShadows();
         }
         flushShadows();
@@ -2403,7 +2432,6 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
                 if (track < 0 || track >= static_cast<int>(row->playlist->size())) continue;
                 const auto& data = (*row->playlist)[track];
                 float rowOpacity = std::clamp(row->opacity, 0.0f, 1.0f);
-                if (pass == 6 && overviewMultiRow) rowOpacity = 1.0f;
                 if (rowOpacity <= 0.001f) continue;
                 if (pass != 6 && track == detachedTrack) continue;
                 int statusKind = 0;

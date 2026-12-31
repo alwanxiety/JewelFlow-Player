@@ -1434,6 +1434,178 @@ class VKLibraryIncrementalSyncTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
 
+class VKLibrarySafeIncrementalTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.data_dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _scenarios():
+        old = cached_library_tracks(250, "Track")
+        return old, {
+            "move_first_to_end": old[1:] + old[:1],
+            "delete_200th": old[:199] + old[200:],
+            "swap_100_101": old[:99] + [old[100], old[99]] + old[101:],
+            "move_last_100_to_front": old[150:] + old[:150],
+        }
+
+    def _cache_ids(self, cache, total):
+        entries, covered = cache.slice(0, total + 10)
+        self.assertTrue(covered)
+        return [entry["id"] for entry in entries]
+
+    def _read_all_ids(self, service, total, page_size=100):
+        ids = []
+        for offset in range(0, total, page_size):
+            result = service.library_page(offset, page_size)
+            self.assertEqual(result["source"], "cache")
+            ids.extend(item["id"] for item in result["items"])
+        return ids
+
+    def test_ambiguous_head_prefix_keeps_cache_and_requires_full_sync(self):
+        from vk_music.library import LibraryCache
+
+        old, scenarios = self._scenarios()
+        for name in ("move_first_to_end", "swap_100_101", "move_last_100_to_front"):
+            with self.subTest(scenario=name):
+                dir_for_case = self.data_dir / name
+                write_library_cache(dir_for_case, 42, total=250, prefix="Track")
+                cache = LibraryCache(dir_for_case, 42)
+                current = scenarios[name]
+                summary = cache.apply_incremental(current[:100], terminal=False)
+                self.assertTrue(summary["needs_full_sync"])
+                self.assertFalse(summary["complete"])
+                self.assertFalse(summary["changed"])
+                self.assertEqual(summary["loaded_count"], 250)
+                self.assertEqual(summary["total"], 250)
+                self.assertEqual(self._cache_ids(cache, 250), [track.id for track in old])
+                self.assertEqual(len(set(self._cache_ids(cache, 250))), 250)
+                snap = cache.snapshot()
+                self.assertTrue(snap["needs_full_sync"])
+                self.assertFalse(snap["complete"])
+                reloaded = LibraryCache(dir_for_case, 42)
+                self.assertTrue(reloaded.snapshot()["needs_full_sync"])
+                self.assertEqual(self._cache_ids(reloaded, 250), [track.id for track in old])
+
+    def test_incremental_sync_reports_full_sync_required_and_manual_full_sync_reconciles(self):
+        old, scenarios = self._scenarios()
+        for name in ("move_first_to_end", "swap_100_101", "move_last_100_to_front", "delete_200th"):
+            with self.subTest(scenario=name):
+                dir_for_case = self.data_dir / name
+                current = scenarios[name]
+                write_library_cache(dir_for_case, 42, total=250, prefix="Track")
+                client = MutableLibraryVKClient(current, account_id=42)
+                service, _ = make_service(dir_for_case, 42, client)
+                if name == "delete_200th":
+                    # Голова кэша совпадает: инкрементальный скан не может увидеть удаление в хвосте.
+                    service.start_library_sync()
+                    state = wait_sync_finished(service)
+                    self.assertEqual(state["status"], "done")
+                    self.assertEqual(client.metadata_calls, [(0, 100)])
+                    self.assertEqual(self._read_all_ids(service, 250),
+                                     [f"vk_{track.id}" for track in old])
+                else:
+                    service.start_library_sync()
+                    state = wait_sync_finished(service)
+                    self.assertEqual(state["status"], "error")
+                    self.assertEqual(state["code"], "FULL_SYNC_REQUIRED")
+                    self.assertFalse(state["complete"])
+                    self.assertTrue(state["needs_full_sync"])
+                    self.assertEqual(client.metadata_calls, [(0, 100)])
+                    self.assertEqual(self._read_all_ids(service, 250),
+                                     [f"vk_{track.id}" for track in old])
+
+                client.metadata_calls.clear()
+                service.start_library_sync(full=True)
+                done = wait_sync_finished(service)
+                self.assertEqual(done["status"], "done")
+                self.assertTrue(done["complete"])
+                self.assertFalse(done["needs_full_sync"])
+                self.assertEqual(done["total"], len(current))
+                self.assertEqual(done["loaded_count"], len(current))
+                self.assertEqual(client.metadata_calls,
+                                 [(0, 100), (100, 100), (200, 100)])
+                expected = [f"vk_{track.id}" for track in current]
+                ids = self._read_all_ids(service, len(current))
+                self.assertEqual(ids, expected)
+                self.assertEqual(len(set(ids)), len(current))
+                snap = service._library_store(42).snapshot()
+                self.assertTrue(snap["complete"])
+                self.assertFalse(snap["needs_full_sync"])
+
+    def test_full_sync_cancel_preserves_existing_cache_and_can_restart(self):
+        old = cached_library_tracks(250, "Track")
+        current = old[150:] + old[:150]
+        write_library_cache(self.data_dir, 42, total=250, prefix="Track")
+        client = MutableLibraryVKClient(current, account_id=42)
+        service, _ = make_service(self.data_dir, 42, client)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hook(offset, limit, cancel_event):
+            if offset == 100:
+                entered.set()
+                release.wait(5)
+
+        client.hook = hook
+        service.start_library_sync(full=True)
+        self.assertTrue(entered.wait(2))
+        service.cancel_library_sync()
+        release.set()
+        cancelled = wait_sync_finished(service)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertFalse(cancelled["complete"])
+        cache = service._library_store(42)
+        snap = cache.snapshot()
+        self.assertTrue(snap["complete"])
+        self.assertEqual(snap["loaded_count"], 250)
+        self.assertEqual(self._read_all_ids(service, 250),
+                         [f"vk_{track.id}" for track in old])
+
+        client.hook = None
+        client.metadata_calls.clear()
+        service.start_library_sync(full=True)
+        done = wait_sync_finished(service)
+        self.assertEqual(done["status"], "done")
+        self.assertTrue(done["complete"])
+        self.assertEqual(done["loaded_count"], 250)
+        self.assertEqual(client.metadata_calls, [(0, 100), (100, 100), (200, 100)])
+        self.assertEqual(self._read_all_ids(service, 250),
+                         [f"vk_{track.id}" for track in current])
+
+    def test_full_sync_and_reload_for_5000_and_10000_tracks(self):
+        from vk_music.library import LibraryCache
+
+        for total in (5000, 10000):
+            with self.subTest(total=total):
+                dir_for_case = self.data_dir / f"big_{total}"
+                client = RecordingVKClient(total=total, title_prefix="Big")
+                service, _ = make_service(dir_for_case, 42, client)
+                service.start_library_sync(full=True)
+                state = wait_sync_finished(service)
+                self.assertEqual(state["status"], "done")
+                self.assertTrue(state["complete"])
+                self.assertEqual(state["total"], total)
+                self.assertEqual(state["loaded_count"], total)
+                self.assertEqual(len(client.metadata_calls), (total // 100) + 1)
+                self.assertEqual(client.metadata_calls[0], (0, 100))
+                self.assertEqual(client.metadata_calls[-1], (total, 100))
+
+                cache = LibraryCache(dir_for_case, 42)
+                snap = cache.snapshot()
+                self.assertTrue(snap["complete"])
+                self.assertEqual(snap["loaded_count"], total)
+                first, covered_first = cache.slice(0, 1)
+                last, covered_last = cache.slice(total - 1, 1)
+                self.assertTrue(covered_first and covered_last)
+                self.assertEqual(first[0]["title"], "Big 0")
+                self.assertEqual(last[0]["title"], f"Big {total - 1}")
+                self.assertEqual(cache.cover_url("1_1"), "")
+
+
 class VKClientLibrarySafetyTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

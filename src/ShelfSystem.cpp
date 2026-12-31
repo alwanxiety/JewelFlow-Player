@@ -105,18 +105,105 @@ struct VkState {
     bool authRequired = false;
     bool stopped = false;
     bool autoBlocked = false;
+    bool authBlocked = false;
+    bool antiAbuseBlocked = false;
+    bool needsFullSync = false;
+    bool cachePreviewAttempted = false;
     bool bridgeRetry = false;
     int bridgeRetryCount = 0;
     double bridgeRetryAt = 0.0;
     double cooldownUntil = 0.0;
 
     std::string savedQuery;
+    SearchSource savedSource = SearchSource::Local;
     uint64_t generation = 0;
+    uint64_t orderVersion = 1;
 };
 
 VkState g_vk;
 ShelfKind g_activeShelf = ShelfKind::Local;
 PlaybackQueueSource g_queueSource = PlaybackQueueSource::Local;
+
+struct VkScrollAnchor {
+    bool valid = false;
+    std::string id;
+    float residual = 0.0f;
+};
+
+bool vkLocallyFiltered() {
+    return g_activeShelf == ShelfKind::Vk && g_searchSource == SearchSource::Local &&
+           g_searchQuery[0] != '\0';
+}
+
+VkScrollAnchor captureVkScrollAnchor() {
+    VkScrollAnchor anchor;
+    const int count = static_cast<int>(g_vk.visible.size());
+    if (count <= 0) return anchor;
+    int slot = static_cast<int>(std::floor(g_vk.scroll / kVkSpacing));
+    slot = std::clamp(slot, 0, count - 1);
+    const int idx = g_vk.visible[slot];
+    if (idx < 0 || idx >= static_cast<int>(g_vk.tracks.size())) return anchor;
+    const std::string& id = g_vk.tracks[idx].id;
+    if (id.empty()) return anchor;
+    anchor.valid = true;
+    anchor.id = id;
+    anchor.residual = g_vk.scroll - static_cast<float>(slot) * kVkSpacing;
+    return anchor;
+}
+
+void restoreVkScrollAnchor(const VkScrollAnchor& anchor, bool wasEmpty) {
+    const int count = static_cast<int>(g_vk.visible.size());
+    if (count <= 0) {
+        g_vk.scroll = 0.0f;
+        g_vk.targetScroll = 0.0f;
+        return;
+    }
+    const float maxScroll = (static_cast<float>(count) - 1.0f) * kVkSpacing;
+    if (wasEmpty) {
+        // Первое заполнение полки: показываем правый край (новые треки).
+        g_vk.scroll = maxScroll;
+        g_vk.targetScroll = maxScroll;
+        return;
+    }
+    if (anchor.valid) {
+        for (int slot = 0; slot < count; ++slot) {
+            const int idx = g_vk.visible[slot];
+            if (idx >= 0 && idx < static_cast<int>(g_vk.tracks.size()) &&
+                g_vk.tracks[idx].id == anchor.id) {
+                const float restored = ShelfLogic::anchorScrollWithResidual(
+                    slot, anchor.residual, kVkSpacing, maxScroll);
+                g_vk.scroll = restored;
+                g_vk.targetScroll = restored;
+                return;
+            }
+        }
+    }
+    g_vk.scroll = std::clamp(g_vk.scroll, 0.0f, maxScroll);
+    g_vk.targetScroll = std::clamp(g_vk.targetScroll, 0.0f, maxScroll);
+}
+
+void rebuildVkVisibleCore(std::string_view query, const VkScrollAnchor& anchor, bool wasEmpty) {
+    g_vk.savedQuery = std::string(query);
+    const std::string effective = (g_activeShelf == ShelfKind::Vk && g_searchSource == SearchSource::Local)
+        ? std::string(query) : std::string();
+    const std::vector<int> oldVisible = g_vk.visible;
+    std::vector<int> nextVisible = ShelfSystem::vkVisibleForQuery(effective);
+    const bool orderChanged = nextVisible != oldVisible;
+    g_vk.visible = std::move(nextVisible);
+    if (orderChanged) {
+        g_vk.orderVersion++;
+        ShelfSystem::bumpNavigationOrderVersion();
+    }
+    if (g_vk.selected >= 0 &&
+        std::find(g_vk.visible.begin(), g_vk.visible.end(), g_vk.selected) == g_vk.visible.end()) {
+        g_vk.selected = -1;
+    }
+    if (!g_vk.hoverWeights.empty()) std::fill(g_vk.hoverWeights.begin(), g_vk.hoverWeights.end(), 0.0f);
+    g_vk.activeHover.clear();
+    g_vk.lastHoverIndex = -1;
+    restoreVkScrollAnchor(anchor, wasEmpty);
+}
+
 struct ShelfAnimFloat {
     float value = 0.0f;
     float from = 0.0f;
@@ -207,6 +294,15 @@ inline void applyOverviewHoverTargets(int row, float pushDur = 0.2f, float dimDu
     }
 }
 
+inline void applyOverviewTransitionFocus(int targetRow, float fadeDur) {
+    g_localPush.setTarget(0.0f, 0.29f);
+    g_vkPush.setTarget(0.0f, 0.29f);
+    g_localOpacity.setTarget(targetRow == 0 ? 1.0f : 0.0f, fadeDur);
+    g_vkOpacity.setTarget(targetRow == 1 ? 1.0f : 0.0f, fadeDur);
+    g_localHighlight.setTarget(0.0f, 0.29f);
+    g_vkHighlight.setTarget(0.0f, 0.29f);
+}
+
 inline void snapOverviewPresentation() {
     g_localPush.snap(0.0f);
     g_vkPush.snap(0.0f);
@@ -217,7 +313,7 @@ inline void snapOverviewPresentation() {
 }
 
 std::string g_localSavedQuery;
-std::string g_vkSavedQuery;
+SearchSource g_localSavedSource = SearchSource::Local;
 
 struct VkPageOutcome {
     YmVkLibraryPage page;
@@ -261,6 +357,7 @@ std::atomic<uint64_t> g_maxCoverConcurrentAtomic{0};
 ShelfDiagnostics g_diag;
 
 std::atomic<uint64_t> g_interactionSeq{1};
+std::atomic<uint64_t> g_navigationOrderVersion{1};
 std::unordered_map<std::string, ShelfSystem::VkDownloadIntent> g_intents;
 std::unordered_set<std::string> g_failedDownloads;
 std::unordered_set<std::string> g_suppressedErrorIds;
@@ -624,9 +721,11 @@ std::wstring cachedVkCoverFile(const std::string& id) {
     return path.wstring();
 }
 
-void resolveVkCachedCover(VkShelfTrack& tr) {
+void resolveVkCachedCover(VkShelfTrack& tr, double now) {
     if (tr.render.hasRealCover || !tr.render.coverImagePath.empty()) return;
-    std::wstring cachedCover = tr.hasThumbnail ? cachedVkCoverFile(tr.id) : std::wstring{};
+    if (!ShelfLogic::vkCoverResolveDue(tr.coverResolveCheckedAt, now, 20.0)) return;
+    tr.coverResolveCheckedAt = now;
+    std::wstring cachedCover = cachedVkCoverFile(tr.id);
     if (cachedCover.empty() && !tr.render.title.empty()) {
         std::error_code ec;
         const fs::path cachedOnline = CoverFetcher::getCachedCoverPath(tr.render.artist, tr.render.title);
@@ -638,6 +737,11 @@ void resolveVkCachedCover(VkShelfTrack& tr) {
     if (!cachedCover.empty()) {
         tr.render.coverImagePath = cachedCover;
         tr.render.hasRealCover = true;
+        tr.coverResolveCheckedAt = -1.0;
+        tr.coverAttempts = 0;
+        tr.coverFailed = false;
+        tr.coverNextRetryAt = 0.0;
+        tr.coverFailedAt = 0.0;
     }
 }
 
@@ -651,7 +755,12 @@ void appendVkTrack(const YmTrack& item) {
         if (tr.artist.empty()) tr.artist = item.artist;
         if (tr.album.empty()) tr.album = item.album;
         if (item.duration > 0) tr.duration = item.duration;
+        const bool hadThumb = tr.hasThumbnail;
         tr.hasThumbnail = tr.hasThumbnail || !item.thumbnailKey.empty();
+        if (!hadThumb && tr.hasThumbnail) {
+            tr.coverResolveCheckedAt = -1.0;
+            tr.coverNextRetryAt = 0.0;
+        }
         tr.render.title = tr.title;
         tr.render.artist = tr.artist;
         tr.render.album = tr.album;
@@ -774,6 +883,39 @@ void requestSyncPollAsync() {
     });
 }
 
+void clearVkAuthFailureFlags() {
+    const bool hadAuth = g_vk.sessionExpired || g_vk.authRequired || g_vk.authBlocked;
+    g_vk.sessionExpired = false;
+    g_vk.authRequired = false;
+    g_vk.authBlocked = false;
+    g_vk.autoBlocked = g_vk.antiAbuseBlocked;
+    if (g_vk.errorCode == "AUTH_REQUIRED" || g_vk.errorCode == "SESSION_EXPIRED" ||
+        (hadAuth && g_vk.errorCode.empty())) {
+        g_vk.errorCode.clear();
+        g_vk.errorMessage.clear();
+    }
+    g_vk.bridgeRetry = false;
+    g_vk.bridgeRetryCount = 0;
+}
+
+void syncVkAuthState() {
+    const auto& ym = YandexMusicManager::instance();
+    if (!ym.isVkAuthenticated() || ym.isVkSessionExpired()) return;
+    if (g_vk.sessionExpired || g_vk.authRequired || g_vk.authBlocked) {
+        clearVkAuthFailureFlags();
+    }
+    const int account = ym.getVkAccountId();
+    if (account > 0) {
+        if (g_vk.accountId != 0 && g_vk.accountId != account) {
+            ShelfSystem::resetVkLibrary();
+            g_vk.accountId = account;
+            if (g_activeShelf == ShelfKind::Vk) ShelfSystem::ensureVkLibraryLoaded();
+        } else if (g_vk.accountId == 0) {
+            g_vk.accountId = account;
+        }
+    }
+}
+
 void applyPageError(const YmVkLibraryPage& page) {
     const std::string err = !page.error.empty() ? page.error : page.message;
     g_vk.errorCode = page.errorCode;
@@ -784,13 +926,15 @@ void applyPageError(const YmVkLibraryPage& page) {
     g_vk.authRequired = g_vk.authRequired || page.authRequired;
     g_vk.stopped = g_vk.stopped || page.vkStopped;
     if (page.retryAfter > 0.0) g_vk.cooldownUntil = steadyNowSec() + page.retryAfter;
-    if (g_vk.errorCode == "RATE_LIMITED" || g_vk.errorCode == "ACCESS_DENIED" ||
-        g_vk.errorCode == "CAPTCHA" || g_vk.errorCode == "ACCOUNT_BLOCKED" ||
-        g_vk.errorCode == "VK_STOPPED" || page.vkStopped ||
-        page.httpStatus == 403 || page.httpStatus == 401 ||
-        page.sessionExpired || page.authRequired) {
-        g_vk.autoBlocked = true;
-    }
+    const bool authFailure = page.sessionExpired || page.authRequired ||
+        page.httpStatus == 401 || g_vk.errorCode == "AUTH_REQUIRED";
+    const bool antiAbuseFailure = g_vk.errorCode == "RATE_LIMITED" ||
+        g_vk.errorCode == "ACCESS_DENIED" || g_vk.errorCode == "CAPTCHA" ||
+        g_vk.errorCode == "ACCOUNT_BLOCKED" || g_vk.errorCode == "VK_STOPPED" ||
+        page.vkStopped || page.httpStatus == 403;
+    if (authFailure) g_vk.authBlocked = true;
+    if (antiAbuseFailure) g_vk.antiAbuseBlocked = true;
+    if (authFailure || antiAbuseFailure) g_vk.autoBlocked = true;
     if (g_vk.errorMessage.find("Мост") != std::string::npos ||
         g_vk.errorMessage.find("мост") != std::string::npos) {
         g_vk.bridgeRetry = true;
@@ -841,6 +985,8 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     if (!outcome.valid) return;
     if (outcome.accountId != 0 && g_vk.accountId != 0 && outcome.accountId != g_vk.accountId) return;
 
+    const VkScrollAnchor scrollAnchor = captureVkScrollAnchor();
+    const bool visibleWasEmpty = g_vk.visible.empty();
     std::string selectedId;
     if (g_vk.selected >= 0 && g_vk.selected < static_cast<int>(g_vk.tracks.size())) {
         selectedId = g_vk.tracks[g_vk.selected].id;
@@ -888,9 +1034,14 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
         nt.hasThumbnail = nt.hasThumbnail || ot.hasThumbnail;
         nt.coverRequested = ot.coverRequested;
         nt.coverFallbackRequested = ot.coverFallbackRequested;
+        nt.coverFallbackRetryAt = ot.coverFallbackRetryAt;
+        nt.coverFallbackAttempts = ot.coverFallbackAttempts;
+        nt.coverResolveCheckedAt = ot.coverResolveCheckedAt;
+        nt.accentFromCover = ot.accentFromCover;
         nt.coverAttempts = ot.coverAttempts;
         nt.coverFailed = ot.coverFailed;
         nt.coverFailedAt = ot.coverFailedAt;
+        nt.coverNextRetryAt = ot.coverNextRetryAt;
         pushRenderToPlaylist(static_cast<int>(g_vk.tracks.size()) - 1);
         old.erase(it);
     }
@@ -909,6 +1060,7 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     g_vk.initialInFlight = false;
     g_vk.pageInFlight = false;
     g_vk.cacheFillBlocked = false;
+    clearVkAuthFailureFlags();
     const int itemCount = static_cast<int>(g_vk.tracks.size());
     g_vk.cachedCount = outcome.loadedCount > 0 ? outcome.loadedCount : itemCount;
     if (outcome.complete) {
@@ -936,7 +1088,8 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     }
     g_vkPoolDirty = true;
     g_summaryDirty = true;
-    ShelfSystem::rebuildVkVisible(g_activeShelf == ShelfKind::Vk ? g_searchQuery : g_vk.savedQuery);
+    rebuildVkVisibleCore(g_activeShelf == ShelfKind::Vk ? g_searchQuery : g_vk.savedQuery,
+                         scrollAnchor, visibleWasEmpty);
     runCacheFillIfNeeded();
 }
 
@@ -951,6 +1104,7 @@ void applyPageOutcome(VkPageOutcome& outcome) {
         g_vk.initialRequested = false;
         g_vk.initialInFlight = false;
         g_vk.loaded = false;
+        g_vk.cachePreviewAttempted = true;
         return;
     }
     const bool hasError = !page.error.empty() || !page.errorCode.empty() ||
@@ -960,6 +1114,12 @@ void applyPageOutcome(VkPageOutcome& outcome) {
             g_vk.cacheFillBlocked = true;
             g_vk.cacheFillBlockedAtCount = g_vk.cachedCount;
             return;
+        }
+        const bool authFailure = page.authRequired || page.sessionExpired ||
+            page.httpStatus == 401 || page.errorCode == "AUTH_REQUIRED";
+        if ((outcome.initial && !outcome.allowNetwork) || authFailure) {
+            g_vk.initialRequested = false;
+            g_vk.initialInFlight = false;
         }
         applyPageError(page);
         return;
@@ -990,8 +1150,7 @@ void applyPageOutcome(VkPageOutcome& outcome) {
     g_vk.stopped = false;
     g_vk.errorCode.clear();
     g_vk.errorMessage.clear();
-    g_vk.bridgeRetry = false;
-    g_vk.bridgeRetryCount = 0;
+    clearVkAuthFailureFlags();
     g_vk.cacheFillBlocked = false;
     g_vkPoolDirty = true;
     g_summaryDirty = true;
@@ -1022,14 +1181,21 @@ void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
             g_vk.cachedCount = std::max(g_vk.cachedCount, info.loadedCount);
         }
     }
+    if (info.status == "done" && info.complete) {
+        g_vk.needsFullSync = false;
+    } else if (info.needsFullSync || info.code == "FULL_SYNC_REQUIRED") {
+        g_vk.needsFullSync = true;
+    }
     if (info.code == "AUTH_REQUIRED" || info.authRequired || info.sessionExpired) {
         g_vk.authRequired = g_vk.authRequired || info.authRequired || info.sessionExpired;
         g_vk.sessionExpired = g_vk.sessionExpired || info.sessionExpired || info.authRequired;
+        g_vk.authBlocked = true;
         g_vk.autoBlocked = true;
         if (!info.code.empty()) g_vk.errorCode = info.code;
         if (!info.message.empty()) g_vk.errorMessage = info.message;
     } else if (info.stopped || info.code == "VK_STOPPED") {
         g_vk.stopped = true;
+        g_vk.antiAbuseBlocked = true;
         g_vk.autoBlocked = true;
         if (!info.code.empty()) g_vk.errorCode = info.code;
         if (!info.message.empty()) g_vk.errorMessage = info.message;
@@ -1040,12 +1206,14 @@ void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
         if (info.retryAfter > 0.0) g_vk.cooldownUntil = steadyNowSec() + info.retryAfter;
         if (info.code == "RATE_LIMITED" || info.code == "ACCESS_DENIED" ||
             info.code == "CAPTCHA" || info.code == "ACCOUNT_BLOCKED") {
+            g_vk.antiAbuseBlocked = true;
             g_vk.autoBlocked = true;
         }
     } else if (fromStart || info.status == "running" || info.status == "done") {
         if (info.status != "running") {
             g_vk.errorCode.clear();
             g_vk.errorMessage.clear();
+            if (info.status == "done" && info.complete) clearVkAuthFailureFlags();
         }
     }
     if (g_vk.syncing) g_vk.nextSyncPollAt = steadyNowSec() + 0.45;
@@ -1068,7 +1236,8 @@ void rebuildVkPoolIfNeeded() {
     if (!g_vkPoolDirty) return;
     g_vkDownloadedPool.clear();
     const double now = steadyNowSec();
-    for (int i = 0; i < static_cast<int>(g_vk.tracks.size()); ++i) {
+    // Порядок очереди совпадает с полкой: старые слева, новые справа.
+    for (int i : ShelfLogic::displayOrderFromApi(static_cast<int>(g_vk.tracks.size()))) {
         int localIndex = -1;
         if (ShelfSystem::vkTrackDownloaded(g_vk.tracks[i].id, &localIndex, now)) {
             g_vkDownloadedPool.push_back(localIndex);
@@ -1107,6 +1276,8 @@ void shutdown() {
 void requestVkCoverFallback(VkShelfTrack& tr) {
     if (tr.coverFallbackRequested || tr.render.hasRealCover || !tr.render.coverImagePath.empty()) return;
     if (tr.title.empty()) return;
+    const double now = steadyNowSec();
+    if (tr.coverFallbackRetryAt > now) return;
     tr.coverFallbackRequested = true;
     g_coverFetcher.requestCover(MetadataParser::utf8ToWide(tr.id), tr.artist, tr.title, tr.album);
 }
@@ -1154,10 +1325,18 @@ void pumpVkResults(double now) {
             }
             tr.coverAttempts = 0;
             tr.coverFailed = false;
+            tr.coverFailedAt = 0.0;
+            tr.coverNextRetryAt = 0.0;
+            tr.coverFallbackRequested = false;
+            tr.coverFallbackRetryAt = 0.0;
+            tr.coverFallbackAttempts = 0;
+            tr.coverResolveCheckedAt = -1.0;
         } else {
             tr.coverAttempts++;
             tr.coverFailedAt = now;
-            if (tr.coverAttempts >= 2) tr.coverFailed = true;
+            const double delay = ShelfLogic::vkCoverBackoffSeconds(tr.coverAttempts, 15.0, 300.0);
+            tr.coverNextRetryAt = now + delay;
+            if (tr.coverAttempts >= 3) tr.coverFailed = true;
             requestVkCoverFallback(tr);
         }
     }
@@ -1166,7 +1345,7 @@ void pumpVkResults(double now) {
     if (g_vk.bridgeRetry && g_vk.bridgeRetryCount < 8 &&
         steadyNowSec() >= g_vk.bridgeRetryAt && !g_vk.initialInFlight && !g_vk.pageInFlight) {
         g_vk.bridgeRetry = false;
-        if (!g_vk.loaded) scheduleInitialLoad();
+        if (!g_vk.loaded && g_activeShelf == ShelfKind::Vk) scheduleInitialLoad();
     }
 }
 
@@ -1220,9 +1399,11 @@ void update(double now, double dt) {
         requestSyncPollAsync();
     }
     pumpVkResults(now);
+    syncVkAuthState();
     if ((g_overviewPhase == OverviewPhase::Opening || g_overviewPhase == OverviewPhase::Overview) &&
-        !g_vk.loaded && !g_vk.initialRequested && !g_vk.initialInFlight && !g_vk.pageInFlight &&
-        !g_vk.autoBlocked) {
+        !g_vk.autoBlocked &&
+        ShelfLogic::canAttemptVkCachePreview(g_vk.loaded, g_vk.initialRequested,
+            g_vk.initialInFlight, g_vk.pageInFlight, g_vk.cachePreviewAttempted)) {
         const auto& ym = YandexMusicManager::instance();
         if (ym.isBridgeRunning() && ym.isVkAuthenticated() && !ym.isVkSessionExpired()) {
             ensureVkLibraryCachePreview();
@@ -1251,17 +1432,23 @@ void setActiveShelf(ShelfKind shelf) {
         if (shelf == ShelfKind::Vk) ensureVkLibraryLoaded();
         return;
     }
-    if (g_activeShelf == ShelfKind::Local) g_localSavedQuery = g_searchQuery;
-    else g_vk.savedQuery = g_searchQuery;
+    if (g_activeShelf == ShelfKind::Local) {
+        g_localSavedQuery = g_searchQuery;
+        g_localSavedSource = g_searchSource;
+    } else {
+        g_vk.savedQuery = g_searchQuery;
+        g_vk.savedSource = g_searchSource;
+    }
     g_activeShelf = shelf;
     if (shelf == ShelfKind::Vk) {
+        g_searchSource = g_vk.savedSource;
         std::snprintf(g_searchQuery, sizeof(g_searchQuery), "%s", g_vk.savedQuery.c_str());
         g_vk.activeHover.clear();
         g_vk.lastHoverIndex = -1;
         rebuildVkVisible(g_searchQuery);
-        g_searchDirty = true;
         ensureVkLibraryLoaded();
     } else {
+        g_searchSource = g_localSavedSource;
         std::snprintf(g_searchQuery, sizeof(g_searchQuery), "%s", g_localSavedQuery.c_str());
         g_searchDirty = true;
         g_lastSearchQuery.clear();
@@ -1342,7 +1529,7 @@ void setOverviewOpen(bool open) {
         if (g_overviewPhase == OverviewPhase::Closed) return;
         g_overviewHoverRow = -1;
         g_overviewTargetRow = -1;
-        applyOverviewHoverTargets(-1, 0.29f, 0.29f);
+        applyOverviewTransitionFocus(g_overviewReturnB, 0.62f);
         startOverviewTransition(OverviewPhase::Return, 0.0f,
                                 static_cast<float>(g_overviewReturnB), 0.62);
     }
@@ -1353,7 +1540,7 @@ void selectOverviewRow(int row) {
     if (row != 0 && row != 1) return;
     g_overviewTargetRow = row;
     g_overviewHoverRow = -1;
-    applyOverviewHoverTargets(-1, 0.29f, 0.29f);
+    applyOverviewTransitionFocus(row, 0.56f);
     startOverviewTransition(OverviewPhase::Approach, 0.0f, row == 1 ? 1.0f : 0.0f, 0.56);
 }
 
@@ -1448,12 +1635,15 @@ double vkCooldownRemaining(double now) {
 }
 const std::string& vkErrorCode() { return g_vk.errorCode; }
 const std::string& vkErrorMessage() { return g_vk.errorMessage; }
+bool vkNeedsFullSync() { return g_vk.needsFullSync || g_vk.errorCode == "FULL_SYNC_REQUIRED"; }
 
 void ensureVkLibraryCachePreview() {
     ensureVkRuntimeStarted();
-    if (g_vk.loaded || g_vk.initialRequested || g_vk.initialInFlight || g_vk.pageInFlight) return;
+    if (!ShelfLogic::canAttemptVkCachePreview(g_vk.loaded, g_vk.initialRequested,
+            g_vk.initialInFlight, g_vk.pageInFlight, g_vk.cachePreviewAttempted)) return;
     const auto& ym = YandexMusicManager::instance();
     if (!ym.isBridgeRunning() || !ym.isVkAuthenticated() || ym.isVkSessionExpired()) return;
+    g_vk.cachePreviewAttempted = true;
     g_vk.initialInFlight = true;
     g_vk.initialRequested = true;
     const uint64_t gen = g_vk.generation;
@@ -1480,6 +1670,10 @@ void ensureVkLibraryLoaded() {
 void retryVkLibrary() {
     if (vkCooldownRemaining(0.0) > 0.0) return;
     if (g_vk.sessionExpired || g_vk.authRequired || g_vk.stopped) return;
+    if (g_vk.needsFullSync || g_vk.errorCode == "FULL_SYNC_REQUIRED") {
+        startVkSync(true);
+        return;
+    }
     g_vk.errorCode.clear();
     g_vk.errorMessage.clear();
     g_vk.autoBlocked = false;
@@ -1501,6 +1695,7 @@ void requestNextVkPage() {
     if (!g_vk.loaded || g_vk.pageInFlight || g_vk.initialInFlight || g_vk.syncing || g_vk.reloadAfterSync || g_vk.reloadInFlight ||
         g_vk.autoBlocked || vkCooldownRemaining(now) > 0.0 || g_vk.stopped ||
         g_vk.sessionExpired || g_vk.authRequired) return;
+    if (vkLocallyFiltered()) return;
     if (g_vk.tracks.size() < static_cast<size_t>(std::max(0, g_vk.cachedCount))) {
         g_vk.cacheFillBlocked = false;
         runCacheFillIfNeeded();
@@ -1512,7 +1707,7 @@ void requestNextVkPage() {
     requestPageAsync(static_cast<int>(g_vk.tracks.size()), true, false, false);
 }
 
-void startVkSync() {
+void startVkSync(bool full) {
     const double now = steadyNowSec();
     if (g_vk.syncing || g_vk.syncStartInFlight || g_vk.reloadInFlight) return;
     if (vkCooldownRemaining(now) > 0.0) return;
@@ -1521,14 +1716,15 @@ void startVkSync() {
     if (!ym.isBridgeRunning() || !ym.isVkAuthenticated() || ym.isVkSessionExpired()) return;
     g_vk.syncStartInFlight = true;
     g_vk.reloadAfterSync = (g_vk.cachedCount > 0 || !g_vk.tracks.empty());
+    if (full) g_vk.needsFullSync = true;
     g_vk.errorCode.clear();
     g_vk.errorMessage.clear();
     const uint64_t gen = g_vk.generation;
-    runTrackedAsync([gen]() {
+    runTrackedAsync([gen, full]() {
         VkSyncOutcome outcome;
         outcome.kind = VkSyncOutcome::Kind::Start;
         outcome.generation = gen;
-        outcome.info = YandexMusicManager::instance().startVkLibrarySync(12000);
+        outcome.info = YandexMusicManager::instance().startVkLibrarySync(12000, full);
         std::lock_guard lock(g_resultMutex);
         g_syncResults.push_back(std::move(outcome));
     });
@@ -1551,8 +1747,11 @@ void cancelVkSync() {
 void resetVkLibrary() {
     deleteAllVkBadges();
     const uint64_t nextGen = g_vk.generation + 1;
+    const uint64_t nextOrderVersion = g_vk.orderVersion + 1;
     g_vk = VkState{};
     g_vk.generation = nextGen;
+    g_vk.orderVersion = nextOrderVersion;
+    bumpNavigationOrderVersion();
     g_intents.clear();
     g_failedDownloads.clear();
     g_suppressedErrorIds.clear();
@@ -1563,28 +1762,19 @@ void resetVkLibrary() {
 }
 
 void rebuildVkVisible(std::string_view query) {
-    g_vk.savedQuery = std::string(query);
-    const std::string effective = (g_activeShelf == ShelfKind::Vk && g_searchSource == SearchSource::Local)
-        ? std::string(query) : std::string();
-    g_vk.visible = vkVisibleForQuery(effective);
-    if (g_vk.selected >= 0 &&
-        std::find(g_vk.visible.begin(), g_vk.visible.end(), g_vk.selected) == g_vk.visible.end()) {
-        g_vk.selected = -1;
-    }
-    if (!g_vk.hoverWeights.empty()) std::fill(g_vk.hoverWeights.begin(), g_vk.hoverWeights.end(), 0.0f);
-    g_vk.activeHover.clear();
-    g_vk.lastHoverIndex = -1;
+    const VkScrollAnchor anchor = captureVkScrollAnchor();
+    const bool wasEmpty = g_vk.visible.empty();
+    rebuildVkVisibleCore(query, anchor, wasEmpty);
 }
 
 std::vector<int> vkVisibleForQuery(std::string_view query) {
     const std::wstring key = MetadataParser::toLowerWide(MetadataParser::utf8ToWide(std::string(query)));
     std::vector<int> out;
     if (key.empty()) {
-        out.reserve(g_vk.tracks.size());
-        for (int i = 0; i < static_cast<int>(g_vk.tracks.size()); ++i) out.push_back(i);
-        return out;
+        // API/кэш хранят новые треки первыми; на полке старые слева, новые справа.
+        return ShelfLogic::displayOrderFromApi(static_cast<int>(g_vk.tracks.size()));
     }
-    for (int i = 0; i < static_cast<int>(g_vk.tracks.size()); ++i) {
+    for (int i = static_cast<int>(g_vk.tracks.size()) - 1; i >= 0; --i) {
         if (g_vk.tracks[i].render.searchKeyLower.find(key) != std::wstring::npos) out.push_back(i);
     }
     return out;
@@ -1672,7 +1862,7 @@ const std::vector<int>& vkStatusPrevKinds() { return g_vk.statusPrevKinds; }
 const std::vector<float>& vkStatusBlend() { return g_vk.statusBlend; }
 
 bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
-                   bool* outVisibleTexturesPending) {
+                   bool* outVisibleTexturesPending, float viewScale, float cullBleed) {
     ensureVkRuntimeStarted();
     (void)dt;
     (void)now;
@@ -1688,9 +1878,9 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
     int first = 0, last = -1;
     if (visibleCount > 0 && w > 0 && h > 0) {
         const float aspect = static_cast<float>(w) / static_cast<float>(h);
-        const float halfW = 1.40f * aspect;
-        const float minCullX = -halfW - 1.45f;
-        const float maxCullX = halfW + 0.40f;
+        const float halfW = 1.40f * aspect * std::max(1.0f, viewScale);
+        const float minCullX = -halfW - 1.45f - std::max(0.0f, cullBleed);
+        const float maxCullX = halfW + 0.40f + std::max(0.0f, cullBleed);
         first = static_cast<int>(std::floor((minCullX + g_vk.scroll - kVkShelfStartX) / kVkSpacing)) - 2;
         last = static_cast<int>(std::ceil((maxCullX + g_vk.scroll - kVkShelfStartX) / kVkSpacing)) + 2;
         first = std::max(0, first);
@@ -1705,11 +1895,12 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
     const int selected = g_vk.selected;
 
     std::vector<std::pair<int, std::string>> wantedOrder;
+    const size_t wantedCap = viewScale > 1.05f ? 160u : 48u;
     auto addWanted = [&](int idx) {
         if (idx < 0 || idx >= static_cast<int>(g_vk.tracks.size())) return;
         if (std::find_if(wantedOrder.begin(), wantedOrder.end(),
                          [&](const auto& p) { return p.first == idx; }) != wantedOrder.end()) return;
-        if (wantedOrder.size() >= 48) return;
+        if (wantedOrder.size() >= wantedCap) return;
         wantedOrder.push_back({idx, g_vk.tracks[idx].id});
     };
     addWanted(selected);
@@ -1727,7 +1918,7 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
         const int idx = entry.first;
         auto& tr = g_vk.tracks[idx];
         const bool hadCover = tr.render.hasRealCover || !tr.render.coverImagePath.empty();
-        resolveVkCachedCover(tr);
+        resolveVkCachedCover(tr, steadyNow);
         if (!tr.render.hasRealCover && tr.render.coverImagePath.empty()) {
             int local = -1;
             if (vkTrackDownloaded(tr.id, &local, steadyNow) && local >= 0 &&
@@ -1736,6 +1927,10 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
                 if (localTrack.hasRealCover && !localTrack.coverImagePath.empty()) {
                     tr.render.coverImagePath = localTrack.coverImagePath;
                     tr.render.hasRealCover = true;
+                    tr.coverResolveCheckedAt = -1.0;
+                    tr.coverAttempts = 0;
+                    tr.coverFailed = false;
+                    tr.coverNextRetryAt = 0.0;
                 }
             }
         }
@@ -1756,11 +1951,7 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
                 requestVkCoverFallback(tr);
                 continue;
             }
-            if (tr.coverFailed || tr.coverAttempts >= 2) {
-                requestVkCoverFallback(tr);
-                continue;
-            }
-            if (tr.coverAttempts > 0 && now - tr.coverFailedAt < 20.0) {
+            if (tr.coverAttempts > 0 && now < tr.coverNextRetryAt) {
                 requestVkCoverFallback(tr);
                 continue;
             }
@@ -1792,6 +1983,7 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
             auto& tr = g_vk.tracks[idx];
             if (tr.render.coverImagePath.empty()) continue;
             if (auto accent = g_vkCovers->accentFor(tr.render.coverImagePath)) {
+                tr.accentFromCover = true;
                 if (*accent != tr.render.accentColor) {
                     tr.render.accentColor = *accent;
                     pushRenderToPlaylist(idx);
@@ -1852,9 +2044,11 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
                     tr.render.hasRealCover = true;
                     pushRenderToPlaylist(idx);
                 }
-                if (tr.render.accentColor == MetadataParser::fallbackAccent(idx) &&
+                if (!tr.accentFromCover && localTrack.hasRealCover &&
+                    localTrack.accentColor != MetadataParser::fallbackAccent(local) &&
                     localTrack.accentColor != tr.render.accentColor) {
                     tr.render.accentColor = localTrack.accentColor;
+                    tr.accentFromCover = true;
                     pushRenderToPlaylist(idx);
                 }
             }
@@ -1886,13 +2080,13 @@ bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
     }
     trimVkBadgesInternal();
 
-    // On-demand pagination near right end only after scroll settles.
-    if (g_activeShelf == ShelfKind::Vk && !ShelfSystem::overviewOpen() && g_vk.loaded && !g_vk.syncing &&
-        !g_vk.pageInFlight && !g_vk.initialInFlight && g_vk.hasMore &&
-        !g_vk.autoBlocked && vkCooldownRemaining(steadyNow) <= 0.0 &&
-        g_vk.tracks.size() >= static_cast<size_t>(std::max(0, g_vk.cachedCount)) &&
-        visibleCount > 0 && last >= visibleCount - 6 &&
-        !fastScroll && steadyNow >= g_vk.nextPageAllowedAt) {
+    // On-demand pagination at the left (oldest) edge only after scroll settles.
+    if (visibleCount > 0 && ShelfLogic::shouldAutoPaginateVk(
+            g_activeShelf == ShelfKind::Vk, ShelfSystem::overviewOpen(),
+            g_vk.loaded, g_vk.syncing, g_vk.pageInFlight, g_vk.initialInFlight, g_vk.hasMore,
+            g_vk.autoBlocked, vkLocallyFiltered(), vkCooldownRemaining(steadyNow) <= 0.0,
+            g_vk.tracks.size() >= static_cast<size_t>(std::max(0, g_vk.cachedCount)),
+            first, fastScroll, steadyNow >= g_vk.nextPageAllowedAt)) {
         requestNextVkPage();
     }
 
@@ -1916,14 +2110,36 @@ bool applyFetchedVkCover(const std::wstring& keyWide, const std::wstring& cacheP
     if (idx < 0 || idx >= static_cast<int>(g_vk.tracks.size())) return true;
     if (cachePath.empty()) return true;
     auto& tr = g_vk.tracks[idx];
-    if (!forceRefresh && tr.render.hasRealCover && !tr.render.coverImagePath.empty()) return true;
+    if ((forceRefresh || fileUpdated) && g_vkCovers) g_vkCovers->invalidate(cachePath);
+    if (!forceRefresh && !fileUpdated && tr.render.hasRealCover && !tr.render.coverImagePath.empty()) return true;
     tr.render.coverImagePath = cachePath;
     tr.render.hasRealCover = true;
-    tr.coverFallbackRequested = true;
-    if (fileUpdated && g_vkCovers) g_vkCovers->invalidate(cachePath);
+    tr.coverFallbackRequested = false;
+    tr.coverFallbackRetryAt = 0.0;
+    tr.coverFallbackAttempts = 0;
+    tr.coverAttempts = 0;
+    tr.coverFailed = false;
+    tr.coverFailedAt = 0.0;
+    tr.coverNextRetryAt = 0.0;
+    tr.coverResolveCheckedAt = -1.0;
+    tr.accentFromCover = false;
     pushRenderToPlaylist(idx);
     g_vkPoolDirty = true;
     return true;
+}
+
+void onVkCoverFallbackFailed(const std::wstring& keyWide) {
+    const std::string id = MetadataParser::wideToUtf8(keyWide);
+    auto it = g_vk.idToIndex.find(id);
+    if (it == g_vk.idToIndex.end()) return;
+    const int idx = it->second;
+    if (idx < 0 || idx >= static_cast<int>(g_vk.tracks.size())) return;
+    auto& tr = g_vk.tracks[idx];
+    if (tr.render.hasRealCover && !tr.render.coverImagePath.empty()) return;
+    tr.coverFallbackRequested = false;
+    tr.coverFallbackAttempts++;
+    const double delay = ShelfLogic::vkCoverBackoffSeconds(tr.coverFallbackAttempts, 10.0, 300.0);
+    tr.coverFallbackRetryAt = steadyNowSec() + delay;
 }
 
 void syncVkCoverFromLocalTrack(int localIndex, const std::wstring& coverPath) {
@@ -1931,11 +2147,20 @@ void syncVkCoverFromLocalTrack(int localIndex, const std::wstring& coverPath) {
     const int vkIdx = vkIndexForLocalTrack(localIndex);
     if (vkIdx < 0 || vkIdx >= static_cast<int>(g_vk.tracks.size())) return;
     auto& tr = g_vk.tracks[vkIdx];
-    if (tr.render.coverImagePath == coverPath && tr.render.hasRealCover) return;
+    const bool same = tr.render.coverImagePath == coverPath && tr.render.hasRealCover;
+    if (g_vkCovers) g_vkCovers->invalidate(coverPath);
+    if (same) return;
     tr.render.coverImagePath = coverPath;
     tr.render.hasRealCover = true;
-    tr.coverFallbackRequested = true;
-    if (g_vkCovers) g_vkCovers->invalidate(coverPath);
+    tr.coverFallbackRequested = false;
+    tr.coverFallbackRetryAt = 0.0;
+    tr.coverFallbackAttempts = 0;
+    tr.coverAttempts = 0;
+    tr.coverFailed = false;
+    tr.coverFailedAt = 0.0;
+    tr.coverNextRetryAt = 0.0;
+    tr.coverResolveCheckedAt = -1.0;
+    tr.accentFromCover = false;
     pushRenderToPlaylist(vkIdx);
     g_vkPoolDirty = true;
 }
@@ -1947,6 +2172,7 @@ void setQueueSource(PlaybackQueueSource source) {
     if (g_queueSource != source) {
         g_queueSource = source;
         g_vkPoolDirty = true;
+        bumpNavigationOrderVersion();
     }
 }
 bool vkQueue() { return g_queueSource == PlaybackQueueSource::Vk; }
@@ -1955,7 +2181,16 @@ const std::vector<int>& vkDownloadedLocalPool() {
     rebuildVkPoolIfNeeded();
     return g_vkDownloadedPool;
 }
-void invalidateVkDownloadedPool() { g_vkPoolDirty = true; g_summaryDirty = true; }
+
+uint64_t vkOrderVersion() { return g_vk.orderVersion; }
+void invalidateVkDownloadedPool() {
+    g_vkPoolDirty = true;
+    g_summaryDirty = true;
+    bumpNavigationOrderVersion();
+}
+
+void bumpNavigationOrderVersion() { g_navigationOrderVersion.fetch_add(1); }
+uint64_t navigationOrderVersion() { return g_navigationOrderVersion.load(); }
 
 int vkCurrentPlayingIndex() {
     int localIdx = -1;
@@ -1977,7 +2212,8 @@ int vkManualNextIndex(int currentVkIndex, bool forward, bool shuffle) {
         const int pick = ShelfLogic::pickShuffleIndex(all, currentVkIndex, rng);
         return pick >= 0 ? pick : currentVkIndex;
     }
-    return ShelfLogic::linearNext(currentVkIndex, count, true, forward ? 1 : -1);
+    // На полке старые слева, новые справа: вперёд = вправо = к новым.
+    return ShelfLogic::shelfManualNextIndex(currentVkIndex, count, forward, true);
 }
 
 int vkAutoNextIndex(int currentVkIndex, bool shuffle, bool allowWrap, bool downloadedOnly) {
@@ -1988,8 +2224,8 @@ int vkAutoNextIndex(int currentVkIndex, bool shuffle, bool allowWrap, bool downl
         return vkTrackDownloaded(g_vk.tracks[idx].id, nullptr, steadyNowSec());
     };
     if (shuffle) {
-        std::vector<int> candidates;
-        for (int i = 0; i < count; ++i) if (isCandidate(i)) candidates.push_back(i);
+        std::vector<int> candidates = ShelfLogic::displayOrderFromApi(count);
+        std::erase_if(candidates, [&](int i) { return !isCandidate(i); });
         if (candidates.empty()) return -1;
         if (candidates.size() == 1) {
             if (candidates[0] == currentVkIndex && !allowWrap) return -1;
@@ -2002,17 +2238,22 @@ int vkAutoNextIndex(int currentVkIndex, bool shuffle, bool allowWrap, bool downl
         static std::mt19937 rng{std::random_device{}()};
         return ShelfLogic::pickShuffleIndex(candidates, currentVkIndex, rng);
     }
-    if (currentVkIndex < 0 || currentVkIndex >= count) {
-        for (int i = 0; i < count; ++i) if (isCandidate(i)) return i;
+    const int currentSlot = ShelfLogic::displaySlotForApiIndex(currentVkIndex, count);
+    if (currentSlot < 0) {
+        for (int slot = 0; slot < count; ++slot) {
+            const int pos = ShelfLogic::apiIndexForDisplaySlot(slot, count);
+            if (isCandidate(pos)) return pos;
+        }
         return -1;
     }
     for (int step = 1; step <= count; ++step) {
-        int pos = currentVkIndex + step;
-        if (pos >= count) {
+        int slot = currentSlot + step;
+        if (slot >= count) {
             if (!allowWrap) break;
-            pos %= count;
+            slot %= count;
         }
-        if (pos == currentVkIndex && step < count) continue;
+        if (slot == currentSlot && step < count) continue;
+        const int pos = ShelfLogic::apiIndexForDisplaySlot(slot, count);
         if (isCandidate(pos)) return pos;
     }
     return -1;
@@ -2021,7 +2262,8 @@ int vkAutoNextIndex(int currentVkIndex, bool shuffle, bool allowWrap, bool downl
 int vkFirstIndex(bool downloadedOnly) {
     const int count = static_cast<int>(g_vk.tracks.size());
     const double now = steadyNowSec();
-    for (int i = 0; i < count; ++i) {
+    for (int slot = 0; slot < count; ++slot) {
+        const int i = ShelfLogic::apiIndexForDisplaySlot(slot, count);
         if (!downloadedOnly || vkTrackDownloaded(g_vk.tracks[i].id, nullptr, now)) return i;
     }
     return -1;
@@ -2030,8 +2272,10 @@ int vkFirstIndex(bool downloadedOnly) {
 std::string activeUserPlayDownload() {
     std::string found;
     uint64_t best = 0;
+    const uint64_t current = currentInteractionSeq();
     for (const auto& [id, intent] : g_intents) {
         if (!intent.userSelected || !intent.playAfter || intent.cancelled) continue;
+        if (!ShelfLogic::isCurrentInteraction(intent.seq, current)) continue;
         if (best == 0 || intent.seq > best) { best = intent.seq; found = id; }
     }
     return found;
@@ -2051,7 +2295,7 @@ void cancelAllAutoPrefetchIntents() {
     }
 }
 
-uint64_t nextInteractionSeq() { return g_interactionSeq.fetch_add(1); }
+uint64_t nextInteractionSeq() { return g_interactionSeq.fetch_add(1) + 1; }
 uint64_t currentInteractionSeq() { return g_interactionSeq.load(); }
 
 void beginVkDownloadIntent(const std::string& trackId, int vkIndex, bool playAfter,
@@ -2083,21 +2327,24 @@ ShelfSystem::VkDownloadIntent findVkDownloadIntent(const std::string& trackId) {
     return it == g_intents.end() ? VkDownloadIntent{} : it->second;
 }
 
-bool shouldAutoplayDownload(const std::string& trackId, bool hasOrigin, bool& outVkQueue) {
+bool shouldAutoplayDownload(const std::string& trackId, bool hasOrigin, bool& outVkQueue,
+                            uint64_t requestSeq) {
     outVkQueue = false;
+    const uint64_t current = currentInteractionSeq();
     auto it = g_intents.find(trackId);
     if (it != g_intents.end()) {
         const auto intent = it->second;
         g_intents.erase(it);
         if (intent.cancelled) return false;
-        outVkQueue = intent.playAfter &&
-            (intent.userSelected || g_queueSource == PlaybackQueueSource::Vk);
         g_vkPoolDirty = true;
         g_summaryDirty = true;
         if (intent.autoPrefetch && !intent.playAfter) return false;
+        if (intent.playAfter && !ShelfLogic::isCurrentInteraction(intent.seq, current)) return false;
+        outVkQueue = intent.playAfter &&
+            (intent.userSelected || g_queueSource == PlaybackQueueSource::Vk);
         return intent.playAfter;
     }
-    outVkQueue = false;
+    if (requestSeq != 0 && requestSeq != current) return false;
     const bool isVkTrack = trackId.rfind("vk_", 0) == 0;
     if (isVkTrack) return hasOrigin;
     return true; // preserve existing global-search download autoplay for Yandex/SoundCloud

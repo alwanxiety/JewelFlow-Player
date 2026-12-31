@@ -509,6 +509,80 @@ class VKServiceNetworkSafetyTests(unittest.TestCase):
                 time.sleep(0.01)
         self.assertTrue(self.service.status()["session_expired"])
 
+    def test_successful_reauth_clears_stale_flags_and_switches_account(self):
+        from vk_music import service as service_mod
+        self.service._account_id = 42
+        self.service._last_account_id = 42
+        self.service._authenticated = True
+        self.service._mark_expired()
+        self.service._record_vk_error(VKError("CAPTCHA", "captcha", stage="auth"))
+        with self.service._library_sync_lock:
+            self.service._library_sync_generation += 1
+            gen = self.service._library_sync_generation
+        self.service._finish_sync(
+            gen, "error", code="AUTH_REQUIRED", message="expired",
+            auth_required=True, session_expired=True)
+        self.assertEqual(self.service.library_sync_status()["code"], "AUTH_REQUIRED")
+        self.assertTrue(self.service.library_sync_status()["session_expired"])
+
+        class NewClient:
+            account_id = None
+
+            def authenticate(self):
+                return 43
+
+            def close(self):
+                pass
+
+        new_client = NewClient()
+        with patch.object(service_mod, "VKClient", lambda auth, diag: new_client), \
+             patch.object(self.service.auth, "import_session", lambda path: None), \
+             patch.object(self.service.auth, "cookies", lambda: []), \
+             patch.object(self.service.auth, "save_session", lambda cookies, account=None: None):
+            state = self.service.import_session(self.data_dir / "fake_session.dat")
+
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 43)
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["stopped"])
+        self.assertEqual(state["last_code"], "")
+        self.assertEqual(state["stopped_message"], "")
+        self.assertIs(self.service.client, new_client)
+        status = self.service.library_status()
+        self.assertEqual(status["account_id"], 43)
+        sync = status["sync"]
+        self.assertEqual(sync["status"], "idle")
+        self.assertFalse(sync.get("running"))
+        self.assertFalse(sync.get("auth_required", False))
+        self.assertFalse(sync.get("session_expired", False))
+        active = self.service._library_active_account_path().read_text(encoding="utf-8").strip()
+        self.assertEqual(active, "43")
+
+    def test_ensure_authenticated_success_persists_account_and_clears_stale_auth_flags(self):
+        self.result = 42
+        self.service._authenticated = False
+        self.service._account_id = None
+        self.service._session_expired = False
+        self.service._auth_stopped = False
+        self.service._auth_stop_message = "old stop"
+        self.service._auth_last_code = "OLD"
+        saved = {}
+        self.service.auth.cookies = lambda: [{
+            "name": "remixsid", "value": "v", "domain": ".vk.ru", "path": "/",
+            "expires": time.time() + 3600,
+        }]
+        self.service.auth.save_session = lambda cookies, account=None: saved.update(account=account)
+        self.service._ensure_authenticated()
+        state = self.service.status()
+        self.assertTrue(state["authenticated"])
+        self.assertEqual(state["account_id"], 42)
+        self.assertFalse(state["session_expired"])
+        self.assertFalse(state["stopped"])
+        self.assertEqual(state["last_code"], "")
+        self.assertEqual(state["stopped_message"], "")
+        self.assertEqual(saved.get("account"), 42)
+        self.assertIsNotNone(self.service.client.account_id)
+
 
 class VKSearchAndRateLimitTests(unittest.TestCase):
     def setUp(self):

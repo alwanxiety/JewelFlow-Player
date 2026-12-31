@@ -282,6 +282,48 @@ class VKService:
         """Read-only auth state. Never performs network requests."""
         return self._auth_state()
 
+    def _complete_auth_success(self, epoch: int, account: int, *,
+                               save_session: bool = False,
+                               probe_client: Optional[VKClient] = None) -> bool:
+        """Единая фиксация успешной авторизации и смена аккаунта."""
+        account = int(account)
+        previous: Optional[int] = None
+        with self._lock:
+            if epoch != self._auth_epoch:
+                return False
+            previous = (self._account_id or self._last_account_id)
+            self._auth_checked = True
+            self._auth_checking = False
+            self._authenticated = True
+            self._account_id = account
+            self._last_account_id = account
+            self._user_name = f"VK ID {account}"
+            self._auth_message = "Аккаунт VK подключён"
+            self._session_expired = False
+            self._auth_stopped = False
+            self._auth_stop_message = ""
+            self._auth_retry_until = 0.0
+            self._auth_last_code = ""
+            if probe_client is not None:
+                self.client = probe_client
+        if save_session:
+            try:
+                self.auth.save_session(self.auth.cookies(), account)
+            except Exception:
+                pass
+        try:
+            self._remember_library_account(account)
+        except Exception:
+            pass
+        if previous and int(previous) != account:
+            with self._library_sync_lock:
+                self._library_sync_generation += 1
+                if self._library_sync_cancel is not None:
+                    self._library_sync_cancel.set()
+                self._library_sync_resume_tail = None
+                self._library_sync_state = self._idle_sync_state()
+        return True
+
     def start_browser_login(self) -> dict[str, Any]:
         with self._lock:
             if self._login_running:
@@ -352,23 +394,8 @@ class VKService:
                 raise VKError("AUTH_FAILED", "Не удалось подтвердить вход VK", stage="auth")
             probe = VKClient(self.auth, self.diag)
             probe.account_id = account
-            stale = False
-            with self._lock:
-                if self._auth_epoch != epoch or cancel_event.is_set():
-                    stale = True
-                else:
-                    self.client = probe
-                    self._auth_checked = True
-                    self._auth_checking = False
-                    self._authenticated = True
-                    self._account_id = account
-                    self._last_account_id = account
-                    self._user_name = f"VK ID {account}"
-                    self._auth_message = "Аккаунт VK подключён"
-                    self._session_expired = False
-                    self._auth_stopped = False
-                    self._auth_retry_until = 0.0
-                    self._auth_last_code = ""
+            stale = cancel_event.is_set() or not self._complete_auth_success(
+                epoch, account, probe_client=probe)
             if stale:
                 try:
                     probe.close()
@@ -418,7 +445,6 @@ class VKService:
                     raise VKError("AUTH_CANCELLED", "Импорт сессии VK отменён", stage="auth")
                 self.auth.import_session(source_path)
                 client = VKClient(self.auth, self.diag)
-                self.client = client
             account = client.authenticate()
             if not account:
                 raise VKError(
@@ -426,22 +452,8 @@ class VKService:
                     "Не удалось войти в VK с этим файлом сессии. Проверьте файл и подключение к интернету.",
                     stage="auth",
                 )
-            with self._lock:
-                if self._auth_epoch != epoch:
-                    raise VKError("AUTH_CANCELLED", "Импорт сессии VK отменён", stage="auth")
-                self.auth.save_session(self.auth.cookies(), account)
-                self.client = client
-                self._auth_checked = True
-                self._auth_checking = False
-                self._authenticated = True
-                self._account_id = account
-                self._last_account_id = account
-                self._user_name = f"VK ID {account}"
-                self._auth_message = "Аккаунт VK подключён"
-                self._session_expired = False
-                self._auth_stopped = False
-                self._auth_retry_until = 0.0
-                self._auth_last_code = ""
+            if not self._complete_auth_success(epoch, account, save_session=True, probe_client=client):
+                raise VKError("AUTH_CANCELLED", "Импорт сессии VK отменён", stage="auth")
             return self._auth_state()
         except VKError as exc:
             self._record_vk_error(exc, epoch=epoch)
@@ -641,25 +653,17 @@ class VKService:
                 self._record_vk_error(err, epoch=epoch)
                 raise err from exc
             stale = False
-            with self._lock:
-                if epoch != self._auth_epoch:
+            if account:
+                client.account_id = account
+                if not self._complete_auth_success(
+                        epoch, account, save_session=True, probe_client=client):
                     stale = True
-                else:
-                    self._auth_checking = False
-                    if account:
-                        client.account_id = account
-                        self.client = client
-                        self._auth_checked = True
-                        self._authenticated = True
-                        self._account_id = account
-                        self._last_account_id = account
-                        self._user_name = f"VK ID {account}"
-                        self._auth_message = "Аккаунт VK подключён"
-                        self._session_expired = False
-                        self._auth_stopped = False
-                        self._auth_retry_until = 0.0
-                        self._auth_last_code = ""
+            else:
+                with self._lock:
+                    if epoch != self._auth_epoch:
+                        stale = True
                     else:
+                        self._auth_checking = False
                         self._auth_checked = True
                         self._authenticated = False
                         self._account_id = None
@@ -694,6 +698,8 @@ class VKService:
             "auth_required": False,
             "session_expired": False,
             "stopped": False,
+            "needs_full_sync": False,
+            "full": False,
         }
 
     def _library_active_account_path(self) -> Path:
@@ -1064,8 +1070,12 @@ class VKService:
             self._library_sync_state["updated_at"] = time.time()
             return True
 
-    def start_library_sync(self) -> dict[str, Any]:
-        """Запускает фоновую ручную синхронизацию библиотеки (single-flight)."""
+    def start_library_sync(self, full: bool = False) -> dict[str, Any]:
+        """Запускает фоновую ручную синхронизацию библиотеки VK (single-flight).
+
+        full=True — безопасная полная сверка: старый кэш не меняется до успешного
+        чтения всех страниц, после чего атомарно заменяется новым порядком.
+        """
         account_id = self._library_account_id()
         with self._lock:
             epoch = self._auth_epoch
@@ -1095,13 +1105,15 @@ class VKService:
                 "next_offset": int(snap["next_offset"]) if snap else 0,
                 "loaded_count": int(snap["loaded_count"]) if snap else 0,
                 "total": snap.get("total") if snap else None,
-                "complete": bool(snap.get("complete")) if snap else False,
+                "complete": (bool(snap.get("complete")) and not full) if snap else False,
+                "needs_full_sync": bool(snap.get("needs_full_sync")) if snap else False,
+                "full": bool(full),
                 "started_at": time.time(),
                 "updated_at": time.time(),
             })
             self._library_sync_state = state
             thread = threading.Thread(
-                target=self._library_sync_worker, args=(cancel, gen, epoch), daemon=True)
+                target=self._library_sync_worker, args=(cancel, gen, epoch, bool(full)), daemon=True)
             self._library_sync_thread = thread
             snapshot = dict(state)
         thread.start()
@@ -1121,6 +1133,7 @@ class VKService:
                         loaded_count=int(snap.get("loaded_count") or 0),
                         total=snap.get("total"),
                         complete=bool(snap.get("complete")),
+                        needs_full_sync=bool(snap.get("needs_full_sync")),
                     )
                 except Exception:
                     pass
@@ -1245,7 +1258,113 @@ class VKService:
             retry_after=0.0, next_offset=cursor, **counts)
         return False, retries
 
-    def _library_sync_worker(self, cancel_event: threading.Event, gen: int, epoch: int) -> None:
+    def _run_full_library_reconcile(
+        self,
+        cancel_event: threading.Event,
+        gen: int,
+        epoch: int,
+        account_id: Optional[int],
+        old_snap: Optional[dict[str, Any]],
+    ) -> None:
+        old = old_snap or {}
+        old_next = int(old.get("next_offset") or 0)
+        old_loaded = int(old.get("loaded_count") or 0)
+        old_total = old.get("total")
+        old_needs = bool(old.get("needs_full_sync"))
+        pages_fetched = 0
+        retries = 0
+        entries: list[Any] = []
+        cursor = 0
+
+        def _cancelled(code: str = "CANCELLED", message: str = "Синхронизация остановлена") -> None:
+            self._finish_sync(
+                gen, "cancelled", code=code, message=message,
+                account_id=account_id, next_offset=old_next,
+                loaded_count=old_loaded, total=old_total, complete=False,
+                needs_full_sync=old_needs, pages_fetched=pages_fetched,
+                pages_skipped=0)
+
+        while True:
+            if cancel_event.is_set():
+                _cancelled()
+                return
+            with self._lock:
+                if epoch != self._auth_epoch:
+                    _cancelled("AUTH_CANCELLED", "Авторизация VK была изменена")
+                    return
+                fetch_epoch = self._auth_epoch
+            try:
+                resolved, page_tracks, page_terminal = (
+                    self._fetch_library_page_network_data(
+                        account_id, cursor, LIBRARY_PAGE_SIZE,
+                        cancel_event, fetch_epoch))
+            except AuthRequired as exc:
+                self._handle_library_sync_fetch_error(
+                    gen, exc, cursor=old_next, pages_fetched=pages_fetched,
+                    pages_skipped=0, retries=retries, cancel_event=cancel_event)
+                return
+            except VKError as exc:
+                retry, retries = self._handle_library_sync_fetch_error(
+                    gen, exc, cursor=old_next, pages_fetched=pages_fetched,
+                    pages_skipped=0, retries=retries, cancel_event=cancel_event)
+                if not retry:
+                    return
+                continue
+            except Exception as exc:
+                self._handle_library_sync_fetch_error(
+                    gen, exc, cursor=old_next, pages_fetched=pages_fetched,
+                    pages_skipped=0, retries=retries, cancel_event=cancel_event)
+                return
+            retries = 0
+            account_id = resolved
+            self._remember_library_account(account_id)
+            pages_fetched += 1
+            entries.extend(page_tracks)
+            if cancel_event.is_set():
+                _cancelled()
+                return
+            with self._lock:
+                if epoch != self._auth_epoch:
+                    _cancelled("AUTH_CANCELLED", "Авторизация VK была изменена")
+                    return
+            if page_terminal or len(page_tracks) < LIBRARY_PAGE_SIZE:
+                break
+            if pages_fetched >= LIBRARY_SYNC_HEAD_MAX_PAGES:
+                self._finish_sync(
+                    gen, "error", code="VK_ERROR",
+                    message="Слишком большая библиотека VK для полной сверки",
+                    account_id=account_id, next_offset=old_next,
+                    loaded_count=old_loaded, total=old_total, complete=False,
+                    needs_full_sync=old_needs, retry_after=0.0,
+                    pages_fetched=pages_fetched, pages_skipped=0)
+                return
+            cursor += len(page_tracks)
+
+        store = self._library_store(account_id)
+        try:
+            store.apply_incremental(entries, terminal=True)
+        except Exception as exc:
+            self._finish_sync(
+                gen, "error", code="VK_ERROR",
+                message=sanitize(str(exc)) or "Не удалось обновить кэш библиотеки VK",
+                account_id=account_id, next_offset=old_next,
+                loaded_count=old_loaded, total=old_total, complete=False,
+                needs_full_sync=old_needs, retry_after=0.0,
+                pages_fetched=pages_fetched, pages_skipped=0)
+            return
+        snap2 = store.snapshot()
+        self._finish_sync(
+            gen, "done", account_id=account_id,
+            next_offset=int(snap2["next_offset"]),
+            loaded_count=int(snap2["loaded_count"]),
+            total=snap2.get("total"), complete=bool(snap2.get("complete")),
+            needs_full_sync=False, full=True,
+            pages_fetched=pages_fetched, pages_skipped=0,
+            message="", code="", retry_after=0.0,
+            auth_required=False, session_expired=False, stopped=False)
+
+    def _library_sync_worker(self, cancel_event: threading.Event, gen: int, epoch: int,
+                             full: bool = False) -> None:
         account_id = self._library_account_id()
         pages_fetched = 0
         pages_skipped = 0
@@ -1258,6 +1377,24 @@ class VKService:
                     snap = self._library_store(account_id).snapshot()
                 except Exception:
                     snap = None
+            if full:
+                self._run_full_library_reconcile(
+                    cancel_event, gen, epoch, account_id, snap)
+                return
+            if snap is not None and snap.get("needs_full_sync"):
+                self._finish_sync(
+                    gen, "error", code="FULL_SYNC_REQUIRED",
+                    message="Изменения библиотеки VK нельзя подтвердить по первой странице — запустите полную сверку",
+                    account_id=account_id,
+                    next_offset=int(snap["next_offset"]),
+                    loaded_count=int(snap["loaded_count"]),
+                    total=snap.get("total"),
+                    complete=False,
+                    needs_full_sync=True,
+                    auth_required=False, session_expired=False, stopped=False,
+                    retry_after=0.0,
+                    pages_fetched=0, pages_skipped=0)
+                return
             with self._library_sync_lock:
                 resume_marker = self._library_sync_resume_tail
             marker = (account_id, epoch)
@@ -1369,13 +1506,28 @@ class VKService:
                         return
                     if overlap or page_terminal:
                         try:
-                            store.apply_incremental(
+                            summary = store.apply_incremental(
                                 head_entries, terminal=bool(page_terminal))
                         except Exception as exc:
                             self._finish_sync(
                                 gen, "error", code="VK_ERROR",
                                 message=sanitize(str(exc)) or "Не удалось обновить кэш библиотеки VK",
                                 retry_after=0.0, next_offset=int(snap["next_offset"]),
+                                pages_fetched=pages_fetched,
+                                pages_skipped=pages_skipped)
+                            return
+                        if summary.get("needs_full_sync"):
+                            self._finish_sync(
+                                gen, "error", code="FULL_SYNC_REQUIRED",
+                                message="Изменения библиотеки VK нельзя подтвердить по первой странице — запустите полную сверку",
+                                account_id=account_id,
+                                next_offset=int(snap["next_offset"]),
+                                loaded_count=int(snap["loaded_count"]),
+                                total=snap.get("total"),
+                                complete=False,
+                                needs_full_sync=True,
+                                auth_required=False, session_expired=False, stopped=False,
+                                retry_after=0.0,
                                 pages_fetched=pages_fetched,
                                 pages_skipped=pages_skipped)
                             return

@@ -548,6 +548,24 @@ class VKBridgeLibraryRouteTests(BridgeTestBase):
         self.assertEqual(self.vk_client.counts["metadata"], 1)
         self.assertTrue(self.vk_service.status()["authenticated"])
 
+    def test_vk_library_sync_full_route_reconciles_entire_library(self):
+        client = self._set_vk_client(total=250)
+        status, state = self._request("/vk/library/sync?start=1&full=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["status"], "running")
+        self.assertTrue(state["full"])
+        status, done = self._wait_http(
+            lambda: (lambda r: r if r[1].get("status") not in ("running", "idle") else None)(
+                self._request("/vk/library/sync")),
+            message="full sync did not finish",
+        )
+        self.assertEqual(done["status"], "done")
+        self.assertTrue(done["complete"])
+        self.assertFalse(done["needs_full_sync"])
+        self.assertEqual(done["loaded_count"], 250)
+        self.assertEqual(done["total"], 250)
+        self.assertEqual(client.metadata_calls, [(0, 100), (100, 100), (200, 100)])
+
     def test_vk_library_sync_routes_start_poll_cancel_resume(self):
         client = self._set_vk_client(total=5000)
         reached = threading.Event()

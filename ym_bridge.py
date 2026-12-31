@@ -1149,6 +1149,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                     "user": g_user_name,
                     "token_exists": _token_exists(),
                     "vk_authenticated": bool(vk_state.get("authenticated")),
+                    "vk_account_id": int(vk_state.get("account_id") or 0),
                     "vk_user": vk_state.get("user", ""),
                     "vk_message": vk_state.get("message", ""),
                     "vk_busy": bool(vk_state.get("busy")),
@@ -1219,6 +1220,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             try:
                 state = VK_SERVICE.import_session(source_path)
                 self.send_json({"status": "ok", "authenticated": state["authenticated"],
+                                "account_id": int(state.get("account_id") or 0),
                                 "user": state["user"], "message": state["message"],
                                 "busy": state["busy"],
                                 "vk_session_expired": bool(state.get("session_expired")),
@@ -1239,6 +1241,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             try:
                 state = VK_SERVICE.start_browser_login()
                 self.send_json({"status": "ok", "authenticated": state["authenticated"],
+                                "account_id": int(state.get("account_id") or 0),
                                 "user": state["user"], "message": state["message"],
                                 "busy": state["busy"],
                                 "vk_session_expired": bool(state.get("session_expired")),
@@ -1255,6 +1258,7 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
             try:
                 state = VK_SERVICE.cancel_browser_login()
                 self.send_json({"status": "ok", "authenticated": state["authenticated"],
+                                "account_id": int(state.get("account_id") or 0),
                                 "user": state["user"], "message": state["message"],
                                 "busy": state["busy"],
                                 "vk_session_expired": bool(state.get("session_expired")),
@@ -1325,8 +1329,9 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
 
         if path == "/vk/library/sync":
             start = query.get("start", ["0"])[0].strip().lower() in ("1", "true", "yes")
+            full = query.get("full", ["0"])[0].strip().lower() in ("1", "true", "yes")
             try:
-                state = (VK_SERVICE.start_library_sync() if start
+                state = (VK_SERVICE.start_library_sync(full=full) if start
                          else VK_SERVICE.library_sync_status())
                 self.send_json(state)
             except VKServiceError as exc:

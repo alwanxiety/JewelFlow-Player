@@ -164,11 +164,14 @@ void CoverTextureCache::update(std::span<const std::wstring_view> paths) {
         if (id) {
             m_failedAttempts.erase(item.path);
         }
-        const uint8_t failures = id ? 0 : static_cast<uint8_t>(m_failedAttempts[item.path] + 1);
+        const int attempts = id ? 0 : std::min(255, static_cast<int>(m_failedAttempts[item.path]) + 1);
+        const uint8_t failures = static_cast<uint8_t>(attempts);
         if (!id) m_failedAttempts[item.path] = failures;
-        const auto retryAt = !id && failures < 3
-            ? std::chrono::steady_clock::now() + std::chrono::seconds(30)
-            : std::chrono::steady_clock::time_point::max();
+        const auto nowPoint = std::chrono::steady_clock::now();
+        const int shift = std::min(std::max(0, attempts - 1), 5);
+        const auto retryAt = id
+            ? std::chrono::steady_clock::time_point::max()
+            : nowPoint + std::chrono::seconds(std::min(600, 15 << shift));
         std::erase(m_missing, std::wstring_view(item.path));
         m_textures.emplace(std::move(item.path), Texture{id, bytes, m_frame, item.cover.accent, retryAt,
                                                         item.cover.sourceWidth, item.cover.sourceHeight});

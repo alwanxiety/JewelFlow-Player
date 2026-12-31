@@ -429,6 +429,8 @@ static YmVkLibrarySyncInfo parseVkSyncInfo(const std::string& json, int httpStat
     info.authRequired = extractJsonBool(json, "auth_required");
     info.sessionExpired = extractJsonBool(json, "session_expired") || extractJsonBool(json, "vk_session_expired");
     info.stopped = extractJsonBool(json, "stopped") || extractJsonBool(json, "vk_stopped");
+    info.needsFullSync = extractJsonBool(json, "needs_full_sync");
+    info.full = extractJsonBool(json, "full");
     info.accountId = extractJsonInt(json, "account_id");
     info.nextOffset = extractJsonInt(json, "next_offset");
     info.loadedCount = extractJsonInt(json, "loaded_count");
@@ -619,6 +621,7 @@ struct YandexMusicManager::Impl {
     std::atomic<uint64_t> authEpoch{0};
     std::atomic<uint64_t> vkAuthEpoch{0};
     std::atomic<long long> vkCooldownUntilMs{0};
+    std::atomic<int> vkAccountId{0};
     bool vkLocalAuthActive = false;
     mutable std::mutex authMutex;
 
@@ -833,6 +836,7 @@ struct YandexMusicManager::Impl {
             bool auth = extractJsonBool(json, "authenticated");
             std::string user = extractJsonString(json, "user");
             bool vkAuth = extractJsonBool(json, "vk_authenticated");
+            const int vkAccount = extractJsonInt(json, "vk_account_id");
             std::string vkUser = extractJsonString(json, "vk_user");
             std::string vkMessage = extractJsonString(json, "vk_message");
             bool vkBusy = extractJsonBool(json, "vk_busy");
@@ -851,6 +855,7 @@ struct YandexMusicManager::Impl {
                 }
                 if (vkAuthEpoch.load() == vkEpoch && !vkLocalAuthActive) {
                     isVkAuthenticated = vkAuth;
+                    if (vkAccount > 0) vkAccountId = vkAccount;
                     vkUserName = vkUser;
                     vkAuthMessage = vkMessage;
                     isVkAuthBusy = vkBusy;
@@ -967,6 +972,10 @@ bool YandexMusicManager::isVkAuthenticated() const {
     return m_impl ? m_impl->isVkAuthenticated.load() : false;
 }
 
+int YandexMusicManager::getVkAccountId() const {
+    return m_impl ? m_impl->vkAccountId.load() : 0;
+}
+
 std::string YandexMusicManager::getVkUserName() const {
     if (!m_impl) return "";
     std::lock_guard<std::mutex> lock(m_impl->authMutex);
@@ -1017,8 +1026,10 @@ void YandexMusicManager::importVkSessionAsync(const std::wstring& sessionPath,
                     success = true;
                     const bool auth = extractJsonBool(resp, "authenticated");
                     const std::string user = extractJsonString(resp, "user");
+                    const int account = extractJsonInt(resp, "account_id");
                     m_impl->isVkAuthenticated = auth;
                     m_impl->isVkSessionExpired = extractJsonBool(resp, "vk_session_expired");
+                    if (auth && account > 0) m_impl->vkAccountId.store(account);
                     m_impl->vkUserName = user;
                     m_impl->vkAuthMessage = auth
                         ? ("Успешно авторизован VK как: " + (user.empty() ? std::string("аккаунт VK") : user))
@@ -1066,6 +1077,7 @@ void YandexMusicManager::logoutVkAsync(std::function<void()> onDone) {
         m_impl->isVkSessionExpired = false;
         m_impl->isVkAuthBusy = false;
         m_impl->vkUserName.clear();
+        m_impl->vkAccountId.store(0);
         m_impl->vkAuthMessage = "Вы вышли из аккаунта VK";
         m_impl->vkCooldownUntilMs.store(0);
     }
@@ -1080,6 +1092,7 @@ void YandexMusicManager::logoutVkAsync(std::function<void()> onDone) {
                 m_impl->isVkSessionExpired = false;
                 m_impl->isVkAuthBusy = false;
                 m_impl->vkUserName.clear();
+                m_impl->vkAccountId.store(0);
                 m_impl->vkAuthMessage = "Вы вышли из аккаунта VK";
                 m_impl->vkCooldownUntilMs.store(0);
             }
@@ -1183,6 +1196,7 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
             std::string st = httpGetLocalUtf8(m_impl->bridgePort, L"/status", 500, m_impl->bridgeKey);
             if (st.empty()) continue;
             const bool nextAuth = extractJsonBool(st, "vk_authenticated");
+            const int nextAccount = extractJsonInt(st, "vk_account_id");
             const std::string nextUser = extractJsonString(st, "vk_user");
             const std::string nextMsg = extractJsonString(st, "vk_message");
             const bool nextBusy = extractJsonBool(st, "vk_busy");
@@ -1197,6 +1211,7 @@ void YandexMusicManager::startVkBrowserLoginAsync(std::function<void(bool succes
                 statusMsg = nextMsg;
                 busy = nextBusy;
                 m_impl->isVkAuthenticated = authenticated;
+                if (nextAccount > 0) m_impl->vkAccountId.store(nextAccount);
                 m_impl->isVkSessionExpired = extractJsonBool(st, "vk_session_expired");
                 m_impl->vkUserName = user;
                 if (!statusMsg.empty()) m_impl->vkAuthMessage = statusMsg;
@@ -1509,7 +1524,7 @@ std::string YandexMusicManager::fetchDownloadedLyrics(const std::wstring& path) 
     return extractJsonString(response, "lyrics");
 }
 
-void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
+void YandexMusicManager::downloadTrackAsync(const YmTrack& track, uint64_t interactionSeq) {
     if (!m_impl || track.id.empty()) return;
 
     {
@@ -1521,7 +1536,7 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
         m_impl->downloadProgress.emplace(track.id, -1);
     }
 
-    m_impl->runAsync([this, track]() {
+    m_impl->runAsync([this, track, interactionSeq]() {
         const bool soundCloud = track.id.starts_with("sc_");
         const bool vkMusic = track.id.starts_with("vk_");
         std::wstring path = (vkMusic ? L"/vk/download?id=" :
@@ -1585,6 +1600,7 @@ void YandexMusicManager::downloadTrackAsync(const YmTrack& track) {
                 completed.error = resp.empty() ? "Нет ответа от музыкального каталога" : "Файл трека не получен";
             }
         }
+        completed.interactionSeq = interactionSeq;
         {
             std::lock_guard<std::mutex> lock(m_impl->downloadMutex);
             m_impl->completedDownloads.push_back(std::move(completed));
@@ -1726,7 +1742,7 @@ YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bo
     return page;
 }
 
-YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs) {
+YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs, bool full) {
     if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
         YmVkLibrarySyncInfo info;
         info.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
@@ -1735,7 +1751,8 @@ YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs) {
     const int bridgePort = m_impl->bridgePort;
     const std::wstring bridgeKey = m_impl->bridgeKey;
     int httpStatus = 0;
-    const std::string resp = httpGetLocalUtf8(bridgePort, L"/vk/library/sync?start=1", timeoutMs, bridgeKey, &httpStatus, true);
+    const std::wstring path = full ? L"/vk/library/sync?start=1&full=1" : L"/vk/library/sync?start=1";
+    const std::string resp = httpGetLocalUtf8(bridgePort, path, timeoutMs, bridgeKey, &httpStatus, true);
     return parseVkSyncInfo(resp, httpStatus);
 }
 

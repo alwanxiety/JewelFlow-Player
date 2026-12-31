@@ -325,7 +325,8 @@ static void trimBadgeCache() {
 }
 
 // Запрашивает обложки на один кадр вперёд. Активные боксы обслуживаются первыми.
-bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rouletteIdx) {
+bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rouletteIdx,
+                           float viewScale, float cullBleed) {
     ++g_keepGen;
     if (g_keepGen == 0) {
         std::fill(g_keepStamp.begin(), g_keepStamp.end(), 0u);
@@ -354,9 +355,9 @@ bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rou
 
     if (!g_visibleIndices.empty() && w > 0 && h > 0) {
         const float aspect = static_cast<float>(w) / static_cast<float>(h);
-        const float halfW = 1.40f * aspect;
-        const float minCullX = -halfW - 1.45f;
-        const float maxCullX = halfW + 0.40f;
+        const float halfW = 1.40f * aspect * std::max(1.0f, viewScale);
+        const float minCullX = -halfW - 1.45f - std::max(0.0f, cullBleed);
+        const float maxCullX = halfW + 0.40f + std::max(0.0f, cullBleed);
 
         int first = static_cast<int>(std::floor((minCullX + g_shelfScroll - kShelfStartX) / kSpacing)) - 2;
         int last  = static_cast<int>(std::ceil((maxCullX + g_shelfScroll - kShelfStartX) / kSpacing)) + 2;
@@ -535,11 +536,15 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
         if (!download.empty()) applyDownloadedMetadata(*result.track, download.mapped());
         appendTrack(std::move(*result.track));
         if (!download.empty()) {
+            if (!g_playlist[index].coverImagePath.empty()) {
+                ShelfSystem::syncVkCoverFromLocalTrack(index, g_playlist[index].coverImagePath);
+            }
             if (g_sortShelfByArtist) rebuildVisibleIndicesIfNeeded();
             if (!origin.empty()) g_downloadArrivals.push_back({result.path, origin.mapped(), now});
             bool autoplayVkQueue = false;
             const bool autoplay = ShelfSystem::shouldAutoplayDownload(
-                download.mapped().trackId, !origin.empty(), autoplayVkQueue);
+                download.mapped().trackId, !origin.empty(), autoplayVkQueue,
+                download.mapped().interactionSeq);
             ShelfSystem::invalidateVkDownloadedPool();
             if (autoplay) {
                 ShelfSystem::setQueueSource(autoplayVkQueue
@@ -556,11 +561,13 @@ bool pollLibraryLoader(AudioEngine& audio, double now) {
 }
 
 bool rebuildVisibleIndicesIfNeeded() {
+    if (ShelfSystem::activeShelf() != ShelfKind::Local) return false;
     if (!g_searchDirty && g_lastSearchQuery == g_searchQuery && g_lastSearchSource == g_searchSource) return false;
     g_lastSearchQuery = g_searchQuery;
     g_lastSearchSource = g_searchSource;
     g_searchDirty = false;
 
+    const std::vector<int> previousVisible = g_visibleIndices;
     g_visibleIndices.clear();
     if (g_searchSource != SearchSource::Local) {
         // В режиме онлайн-поиска Яндекс Музыки не скрываем локальную полку
@@ -585,6 +592,9 @@ bool rebuildVisibleIndicesIfNeeded() {
     }
 
     rebuildVisibleSlotMap();
+    if (g_visibleIndices != previousVisible) {
+        ShelfSystem::bumpNavigationOrderVersion();
+    }
     return true;
 }
 
@@ -684,9 +694,13 @@ void processDownloads(AudioEngine& audio, std::vector<PendingDownloadAnalysis>& 
                     rebuildVisibleIndicesIfNeeded();
                     notifyPlaybackLibraryChanged();
                 }
+                if (!g_playlist[index].coverImagePath.empty()) {
+                    ShelfSystem::syncVkCoverFromLocalTrack(index, g_playlist[index].coverImagePath);
+                }
                 bool autoplayVkQueue = false;
                 const bool autoplay = ShelfSystem::shouldAutoplayDownload(
-                    download.trackId, hadOrigin, autoplayVkQueue);
+                    download.trackId, hadOrigin, autoplayVkQueue,
+                    download.interactionSeq);
                 ShelfSystem::invalidateVkDownloadedPool();
                 if (autoplay) {
                     ShelfSystem::setQueueSource(autoplayVkQueue

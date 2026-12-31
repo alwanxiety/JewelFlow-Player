@@ -1705,6 +1705,70 @@ int main(int argc, char** argv) {
         const int onlyPick = pickShuffleIndex({7}, 7, rng);
         CHECK(onlyPick == 7);
         CHECK(pickShuffleIndex({}, 1, rng) == -1);
+
+        // VK: API/кэш newest-first, полка old-left/new-right (reversed display).
+        CHECK((displayOrderFromApi(4) == std::vector<int>{3, 2, 1, 0}));
+        CHECK(displayOrderFromApi(0).empty());
+        CHECK(displaySlotForApiIndex(0, 4) == 3);
+        CHECK(displaySlotForApiIndex(3, 4) == 0);
+        CHECK(apiIndexForDisplaySlot(0, 4) == 3);
+        CHECK(apiIndexForDisplaySlot(3, 4) == 0);
+        CHECK(displaySlotForApiIndex(4, 4) == -1);
+        // Next moves right (to newer = smaller API index), Prev moves left (older).
+        CHECK(shelfManualNextIndex(3, 4, true, true) == 2);
+        CHECK(shelfManualNextIndex(2, 4, true, true) == 1);
+        CHECK(shelfManualNextIndex(0, 4, true, true) == 3);
+        CHECK(shelfManualNextIndex(0, 4, false, true) == 1);
+        CHECK(shelfManualNextIndex(3, 4, false, true) == 0);
+        CHECK(shelfManualNextIndex(3, 4, true, false) == 2);
+        CHECK(shelfManualNextIndex(0, 4, true, false) == -1);
+        CHECK(shelfManualNextIndex(-1, 4, true, true) == 3);
+        CHECK(shelfManualNextIndex(-1, 4, false, true) == 0);
+        // Interaction freshness: stale download A must not match newer user action B.
+        CHECK(isCurrentInteraction(2, 2));
+        CHECK(!isCurrentInteraction(1, 2));
+        CHECK(!isCurrentInteraction(0, 0));
+
+        // Scroll anchored by track id: prepending N older tracks shifts scroll by N slots,
+        // and the restored coordinate stays within [0, maxScroll].
+        CHECK(std::abs(anchorScrollWithResidual(5, 0.05f, 0.21f, 10.0f) - 1.10f) < 1e-4f);
+        CHECK(std::abs(anchorScrollWithResidual(5, 0.05f, 0.21f, 0.9f) - 0.9f) < 1e-4f);
+        CHECK(std::abs(anchorScrollWithResidual(0, -0.5f, 0.21f, 10.0f)) < 1e-4f);
+
+        // Preload candidate depends on library order, not only its size.
+        CHECK(preloadOrderStale(3, 4, false));
+        CHECK(!preloadOrderStale(3, 3, false));
+        CHECK(!preloadOrderStale(3, 4, true));
+
+        // Missing-cover FS lookups are negatively cached, finite backoff (no tight loop).
+        CHECK(vkCoverResolveDue(-1.0, 100.0));
+        CHECK(!vkCoverResolveDue(100.0, 105.0));
+        CHECK(vkCoverResolveDue(100.0, 105.0, 5.0));
+        CHECK(!vkCoverResolveDue(100.0, 105.0, 20.0));
+        CHECK(vkCoverResolveDue(100.0, 121.0, 20.0));
+        CHECK(vkCoverResolveDue(200.0, 150.0, 20.0));
+        CHECK(std::abs(vkCoverBackoffSeconds(1, 10.0, 300.0) - 10.0) < 1e-6);
+        CHECK(std::abs(vkCoverBackoffSeconds(2, 10.0, 300.0) - 20.0) < 1e-6);
+        CHECK(std::abs(vkCoverBackoffSeconds(5, 10.0, 300.0) - 160.0) < 1e-6);
+        CHECK(std::abs(vkCoverBackoffSeconds(8, 10.0, 300.0) - 300.0) < 1e-6);
+
+        // Overview cache_only preview is attempted once; no loop after a miss.
+        CHECK(canAttemptVkCachePreview(false, false, false, false, false));
+        CHECK(!canAttemptVkCachePreview(false, false, false, false, true));
+        CHECK(!canAttemptVkCachePreview(true, false, false, false, false));
+        CHECK(!canAttemptVkCachePreview(false, true, false, false, false));
+
+        // VK auto-pagination only at the left (oldest) edge and never with local filter.
+        CHECK(shouldAutoPaginateVk(true, false, true, false, false, false, true, false,
+                                   false, true, true, 5, false, true));
+        CHECK(!shouldAutoPaginateVk(true, false, true, false, false, false, true, false,
+                                    true, true, true, 0, false, true));
+        CHECK(!shouldAutoPaginateVk(true, false, true, false, false, false, true, false,
+                                    false, true, true, 6, false, true));
+        CHECK(!shouldAutoPaginateVk(true, true, true, false, false, false, true, false,
+                                    false, true, true, 0, false, true));
+        CHECK(!shouldAutoPaginateVk(false, false, true, false, false, false, true, false,
+                                    false, true, true, 0, false, true));
     }
 
     if (g_failures == 0) {

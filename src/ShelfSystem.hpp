@@ -25,8 +25,13 @@ struct VkShelfTrack {
     int coverAttempts = 0;
     bool coverFailed = false;
     double coverFailedAt = 0.0;
+    double coverNextRetryAt = 0.0;
     bool coverRequested = false;
     bool coverFallbackRequested = false;
+    double coverFallbackRetryAt = 0.0;
+    int coverFallbackAttempts = 0;
+    double coverResolveCheckedAt = -1.0;
+    bool accentFromCover = false;
     double localExistsCheckedAt = -1.0;
     bool localExists = false;
     int localIndexCache = -1;
@@ -143,7 +148,8 @@ void ensureVkLibraryLoaded();
 void ensureVkLibraryCachePreview();
 void retryVkLibrary();
 void requestNextVkPage();
-void startVkSync();
+void startVkSync(bool full = false);
+bool vkNeedsFullSync();
 void cancelVkSync();
 void resetVkLibrary();
 void rebuildVkVisible(std::string_view query);
@@ -165,12 +171,14 @@ const std::vector<float>& vkStatusBlend();
 
 // Updates covers/badges/status/prefetch while the VK shelf is active.
 bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
-                   bool* outVisibleTexturesPending = nullptr);
+                   bool* outVisibleTexturesPending = nullptr,
+                   float viewScale = 1.0f, float cullBleed = 0.0f);
 
 CoverTextureCache& vkCoverCache();
 size_t vkCoverBytesInUse();
 bool applyFetchedVkCover(const std::wstring& keyWide, const std::wstring& cachePath,
                          bool forceRefresh, bool fileUpdated);
+void onVkCoverFallbackFailed(const std::wstring& keyWide);
 void syncVkCoverFromLocalTrack(int localIndex, const std::wstring& coverPath);
 uint64_t vkBadgeRevision();
 void trimVkBadges();
@@ -181,6 +189,9 @@ void setQueueSource(PlaybackQueueSource source);
 bool vkQueue();
 const std::vector<int>& vkDownloadedLocalPool();
 void invalidateVkDownloadedPool();
+uint64_t vkOrderVersion();
+void bumpNavigationOrderVersion();
+uint64_t navigationOrderVersion();
 int vkManualNextIndex(int currentVkIndex, bool forward, bool shuffle);
 int vkAutoNextIndex(int currentVkIndex, bool shuffle, bool allowWrap, bool downloadedOnly);
 int vkFirstIndex(bool downloadedOnly);
@@ -208,7 +219,8 @@ std::vector<std::string> activeAutoPrefetchDownloads();
 void cancelAllAutoPrefetchIntents();
 
 // Called by LibraryController when a bridge download finishes or is parsed.
-bool shouldAutoplayDownload(const std::string& trackId, bool hasOrigin, bool& outVkQueue);
+bool shouldAutoplayDownload(const std::string& trackId, bool hasOrigin, bool& outVkQueue,
+                            uint64_t requestSeq = 0);
 bool onDownloadOutcome(const std::string& trackId, bool success, bool cancelled);
 bool wasDownloadFailed(const std::string& trackId);
 void clearDownloadFailed(const std::string& trackId);

@@ -31,6 +31,7 @@ struct YmCompletedDownload {
     std::string album;
     int duration = 0;
     std::string error;
+    uint64_t interactionSeq = 0;
 };
 
 struct YmVkLibraryPage {
@@ -64,6 +65,8 @@ struct YmVkLibrarySyncInfo {
     bool authRequired = false;
     bool sessionExpired = false;
     bool stopped = false;
+    bool needsFullSync = false;
+    bool full = false;
     int accountId = 0;
     int nextOffset = 0;
     int loadedCount = 0;
@@ -106,6 +109,7 @@ public:
     bool isBridgeRunning() const;
 
     bool isVkAuthenticated() const;
+    int getVkAccountId() const;
     std::string getVkUserName() const;
     std::string getVkAuthMessage() const;
     bool isVkAuthBusy() const;
@@ -126,14 +130,14 @@ public:
     std::string fetchDownloadedLyrics(const std::wstring& path);
 
     // Скачивание трека
-    void downloadTrackAsync(const YmTrack& track);
+    void downloadTrackAsync(const YmTrack& track, uint64_t interactionSeq = 0);
     void cancelDownloadAsync(const std::string& trackId);
     int downloadProgress(const std::string& trackId) const; // -2 idle, -1 waiting for size, 0–95 percent
     std::vector<YmCompletedDownload> pollCompletedDownloads();
 
     // VK библиотека (синхронные вызовы из рабочего потока, не из UI-потока)
     YmVkLibraryPage fetchVkLibraryPage(int offset, int limit, bool allowNetwork = true, int timeoutMs = 20000);
-    YmVkLibrarySyncInfo startVkLibrarySync(int timeoutMs = 15000);
+    YmVkLibrarySyncInfo startVkLibrarySync(int timeoutMs = 15000, bool full = false);
     YmVkLibrarySyncInfo pollVkLibrarySync(int timeoutMs = 10000);
     YmVkLibrarySyncInfo cancelVkLibrarySync(int timeoutMs = 10000);
     YmVkLibraryStatus fetchVkLibraryStatus(int timeoutMs = 10000);

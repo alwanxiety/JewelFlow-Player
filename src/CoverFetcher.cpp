@@ -343,7 +343,7 @@ std::string CoverFetcher::computeTrackCoverHash(const std::string& artist, const
 }
 
 fs::path CoverFetcher::getCachedCoverPath(const std::string& artist, const std::string& title) {
-    fs::path dir = getCoverCacheDir();
+    fs::path dir = fs::path(StoragePaths::layout().cacheCovers);
     fs::path modern = dir / (computeTrackCoverHash(artist, title) + ".jpg");
 
     // Обратная совместимость: старый алгоритм был корректен только для ASCII
@@ -409,9 +409,8 @@ void CoverFetcher::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             m_inFlight.erase(req.widePath);
-            if (ok) {
-                m_completed.push_back({std::move(req.widePath), cachePath.wstring(), req.forceRefresh, fileUpdated});
-            }
+            m_completed.push_back({std::move(req.widePath), ok ? cachePath.wstring() : std::wstring{},
+                                   req.forceRefresh, fileUpdated, ok});
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));

@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include "Metadata.hpp"
 #include "CoverFetcher.hpp"
+#include "StoragePaths.hpp"
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -1242,6 +1243,21 @@ void MetadataParser::resolveCoverPath(TrackData& t) {
                 t.coverImagePath = (dir / n).wstring();
                 haveCover = true;
                 break;
+            }
+        }
+    }
+
+    if (!haveCover) {
+        const fs::path trackPath(t.widePath);
+        const std::wstring stem = trackPath.stem().wstring();
+        if (stem.rfind(L"vk_", 0) == 0) {
+            const std::wstring covers = StoragePaths::layout().cacheCovers;
+            if (!covers.empty()) {
+                const fs::path vkCover = fs::path(covers) / (L"vk_cover_" + stem.substr(3) + L".jpg");
+                if (fs::is_regular_file(vkCover, ec)) {
+                    t.coverImagePath = vkCover.wstring();
+                    haveCover = true;
+                }
             }
         }
     }

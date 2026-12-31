@@ -49,6 +49,8 @@ public:
     void setThemeProgress(float progress) { m_themeProgress = progress; }
     void setOverviewZoom(float progress);
     void setOverviewCamera(float departureV, float betweenB);
+    float getViewScale() const;
+    void setShelfPullback(float amount);
     void setPrimaryRowPresentation(float rowY, float pushZ, float opacity,
                                    float rowHighlight, const glm::vec3& highlightColor);
     bool hasVisiblePlayingCase() const { return m_visiblePlayingCase; }
@@ -118,6 +120,8 @@ public:
     glm::vec4 getRowScreenRect(const ShelfRowView& row) const;
     // Верхняя экранная координата ряда по мировой точке (стабильна при прокрутке).
     float getRowTopScreenY(float rowY, float pushZ) const;
+    // Экранная Y-координата линии полки текущего основного ряда.
+    float getShelfLineScreenY() const;
 
     int pickTrack(double mouseX,
                   double mouseY,
@@ -175,6 +179,7 @@ private:
     float m_overviewZoom = 0.0f;
     float m_overviewV = 0.0f;
     float m_overviewB = 0.0f;
+    float m_shelfPullback = 0.0f;
     float m_primaryRowY = 0.0f;
     float m_primaryPushZ = 0.0f;
     float m_primaryOpacity = 1.0f;

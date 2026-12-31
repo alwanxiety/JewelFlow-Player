@@ -16,6 +16,7 @@ struct CoverResult {
     std::wstring cachePath;
     bool forceRefresh;
     bool fileUpdated;
+    bool ok = true;
 };
 
 class CoverFetcher {

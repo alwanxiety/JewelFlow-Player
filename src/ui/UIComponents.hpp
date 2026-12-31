@@ -12,7 +12,7 @@
 #include <string>
 #include <unordered_map>
 
-enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Expand, Minimize, Maximize, Restore, Refresh, CloseWin };
+enum class IconType { Play, Pause, Prev, Next, Shuffle, Repeat, Volume, Mute, Dice, Lyrics, Settings, Expand, Minimize, Maximize, Restore, Refresh, Reconcile, Stop, CloseWin };
 
 void drawTriangle(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImU32 color);
 
@@ -169,7 +169,7 @@ inline constexpr float kContextRowGap = 2.0f;
 bool CustomScrubber(const char* label, float* value, float max_val, float width, float height, const ImVec4& accentColor, bool seekOnRelease = false, bool* outIsDragging = nullptr, float lightSurface = 0.0f);
 void showItemTooltip(const char* text);
 bool AnimatedToggle(const char* strId, bool* v, const ImVec4& accent, float alpha, float lightSurface, float scale = 1.0f);
-bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f, bool dockStyle = false);
+bool IconButton(const char* idStr, IconType icon, ImVec2 size, bool activeState, const ImVec4& accent, float alpha, bool primary = false, float extraVal = 0.0f, float lightSurface = 0.0f, bool dockStyle = false, bool accentHover = false);
 struct RefreshButtonVisual {
     float morph = 0.0f;
     int resultKind = 0;

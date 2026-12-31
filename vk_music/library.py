@@ -122,6 +122,7 @@ class LibraryCache:
         self._loaded_count = 0
         self._updated_at = 0.0
         self._cover_index: dict[str, str] = {}
+        self._needs_full_sync = False
         self._load_if_needed()
 
     # --- чтение/загрузка ---
@@ -141,6 +142,7 @@ class LibraryCache:
         self._loaded_count = 0
         self._updated_at = 0.0
         self._cover_index = {}
+        self._needs_full_sync = False
 
     def _load_if_needed(self) -> None:
         with self._lock:
@@ -203,6 +205,7 @@ class LibraryCache:
             self._pages = pages
             self._end_bound = end_bound
             self._updated_at = updated_at
+            self._needs_full_sync = bool(data.get("needs_full_sync"))
             self._recompute_locked()
 
     def _recompute_locked(self) -> None:
@@ -253,7 +256,8 @@ class LibraryCache:
             "version": LIBRARY_CACHE_VERSION,
             "account_id": self.account_id,
             "page_size": self.page_size,
-            "complete": self._complete,
+            "complete": bool(self._complete and not self._needs_full_sync),
+            "needs_full_sync": bool(self._needs_full_sync),
             "total": self._total,
             "end_bound": self._end_bound,
             "next_offset": self._next_offset,
@@ -301,12 +305,13 @@ class LibraryCache:
             self._save_locked()
 
     def apply_incremental(self, fetched: Any, *, terminal: bool = False) -> dict[str, Any]:
-        """Пересобирает кэш из префикса, полученного с начала библиотеки.
+        """????????? ????????? ??????? ????? ?????????? (??? ?????? ??????).
 
-        Новые элементы встают в начало, старая совпавшая часть заменяется
-        порядком из сети, удалённые в просмотренном префиксе выпадают, а
-        нетронутый хвост сдвигается. При terminal=True переданный список
-        считается всей текущей библиотекой.
+        ??? terminal=True ?????????? ?????? ????????? ???? ??????????? ? ?????????
+        ???????? ???. ??? terminal=False ??????????? ?????? ?????????? ?????????
+        ?????; ???? ??????? ?????? ?????????? ??????????? ?? ?????? ????????
+        (????????????/???????? ? ?????), ??? ?? ??????????, ? sync ?????????? ???
+        ????????? ?????? ?????? ??????.
         """
         fetched_items: list[dict[str, Any]] = []
         seen_fetched: set[str] = set()
@@ -326,6 +331,7 @@ class LibraryCache:
                 if items
             }
             old_end_bound = self._end_bound
+            old_needs_full_sync = bool(self._needs_full_sync)
             old_pos_by_id: dict[str, int] = {}
             old_entries: list[tuple[int, dict[str, Any]]] = []
             for start in sorted(old_pages):
@@ -337,99 +343,234 @@ class LibraryCache:
                     old_pos_by_id[track_id] = pos
                     old_entries.append((pos, entry))
             old_entries.sort(key=lambda item: item[0])
-            matched_positions = [
-                old_pos_by_id[entry["id"]]
-                for entry in fetched_items
-                if entry["id"] in old_pos_by_id
-            ]
-            lis_tail = -1
-            lis_len = 0
-            if matched_positions:
-                tails: list[int] = []
-                for pos in matched_positions:
-                    slot = bisect.bisect_left(tails, pos)
-                    if slot == len(tails):
-                        tails.append(pos)
+            old_by_pos = {pos: entry for pos, entry in old_entries}
+            old_ids = set(old_pos_by_id)
+            old_complete = (
+                bool(self._complete)
+                and old_end_bound is not None
+                and len(old_entries) == old_end_bound
+                and all(pos == idx for idx, (pos, _) in enumerate(old_entries))
+            )
+
+            def _make_pages(positions: dict[int, dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+                pages: dict[int, list[dict[str, Any]]] = {}
+                sorted_positions = sorted(positions)
+                run: list[int] = []
+                runs: list[list[int]] = []
+                for pos in sorted_positions:
+                    if run and pos == run[-1] + 1:
+                        run.append(pos)
                     else:
-                        tails[slot] = pos
-                lis_tail = tails[-1]
-                lis_len = len(tails)
-            boundary = lis_tail
-            base_delta = n - (boundary + 1)
-            new_positions: dict[int, dict[str, Any]] = {
-                index: entry for index, entry in enumerate(fetched_items)
-            }
-            skipped_moved_suffix = 0
+                        if run:
+                            runs.append(run)
+                        run = [pos]
+                if run:
+                    runs.append(run)
+                for run_positions in runs:
+                    run_start = run_positions[0]
+                    for offset in range(0, len(run_positions), self.page_size):
+                        chunk = run_positions[offset:offset + self.page_size]
+                        page_start = run_start + offset
+                        pages[page_start] = [positions[pos] for pos in chunk]
+                return pages
+
+            def _finish(
+                new_positions: dict[int, dict[str, Any]],
+                new_end_bound: Optional[int],
+                *,
+                added: int,
+                removed: int,
+                reordered: int,
+                clear_needs_flag: bool,
+            ) -> dict[str, Any]:
+                new_pages = _make_pages(new_positions)
+                flag_changed = clear_needs_flag and self._needs_full_sync
+                changed = new_pages != old_pages or new_end_bound != old_end_bound or flag_changed
+                if clear_needs_flag:
+                    self._needs_full_sync = False
+                if changed:
+                    self._pages = new_pages
+                    self._end_bound = new_end_bound
+                    self._updated_at = time.time()
+                    self._recompute_locked()
+                    self._save_locked()
+                return {
+                    "changed": bool(changed),
+                    "added": added,
+                    "removed": removed,
+                    "reordered": reordered,
+                    "added_count": added,
+                    "removed_count": removed,
+                    "reordered_count": reordered,
+                    "loaded_count": int(self._loaded_count),
+                    "complete": bool(self._complete and not self._needs_full_sync),
+                    "total": self._total,
+                    "next_offset": int(self._next_offset),
+                    "needs_full_sync": bool(self._needs_full_sync),
+                }
+
+            def _ambiguous() -> dict[str, Any]:
+                # ?????? ?? ?????????????: ?????? ??? ???????? ?????, ?? ?????? ??
+                # ????????? ????????? ????????? ?? ?????? ?????? ??????.
+                if not self._needs_full_sync:
+                    self._needs_full_sync = True
+                    self._save_locked()
+                return {
+                    "changed": False,
+                    "added": 0,
+                    "removed": 0,
+                    "reordered": 0,
+                    "added_count": 0,
+                    "removed_count": 0,
+                    "reordered_count": 0,
+                    "loaded_count": int(self._loaded_count),
+                    "complete": False,
+                    "total": self._total,
+                    "next_offset": int(self._next_offset),
+                    "needs_full_sync": True,
+                }
+
             if terminal:
-                new_end_bound: Optional[int] = n
-            else:
-                for old_pos, entry in old_entries:
-                    if old_pos <= boundary:
-                        continue
-                    if entry["id"] in fetched_ids:
-                        skipped_moved_suffix += 1
-                        continue
-                    new_pos = old_pos + base_delta - skipped_moved_suffix
-                    if new_pos < n:
-                        continue
-                    new_positions[new_pos] = entry
-                if old_end_bound is None:
-                    new_end_bound = None
-                else:
-                    new_end_bound = max(
-                        0, old_end_bound + base_delta - skipped_moved_suffix)
-            new_pages: dict[int, list[dict[str, Any]]] = {}
-            sorted_positions = sorted(new_positions)
-            run: list[int] = []
-            runs: list[list[int]] = []
-            for pos in sorted_positions:
-                if run and pos == run[-1] + 1:
-                    run.append(pos)
-                else:
-                    if run:
-                        runs.append(run)
-                    run = [pos]
-            if run:
-                runs.append(run)
-            for positions in runs:
-                start = positions[0]
-                for offset in range(0, len(positions), self.page_size):
-                    chunk_positions = positions[offset:offset + self.page_size]
-                    page_start = start + offset
-                    new_pages[page_start] = [
-                        new_positions[pos] for pos in chunk_positions
-                    ]
-            changed = new_pages != old_pages or new_end_bound != old_end_bound
-            if terminal:
-                removed_ids = [tid for tid in old_pos_by_id if tid not in fetched_ids]
-            else:
-                removed_ids = [
-                    tid for tid, pos in old_pos_by_id.items()
-                    if pos <= boundary and tid not in fetched_ids
-                ]
-            added_ids = [
-                entry["id"] for entry in fetched_items if entry["id"] not in old_pos_by_id
-            ]
-            reordered = max(0, len(matched_positions) - lis_len)
-            if changed:
-                self._pages = new_pages
-                self._end_bound = new_end_bound
-                self._updated_at = time.time()
-                self._recompute_locked()
-                self._save_locked()
-            return {
-                "changed": bool(changed),
-                "added": len(added_ids),
-                "removed": len(removed_ids),
-                "reordered": reordered,
-                "added_count": len(added_ids),
-                "removed_count": len(removed_ids),
-                "reordered_count": reordered,
-                "loaded_count": int(self._loaded_count),
-                "complete": bool(self._complete),
-                "total": self._total,
-                "next_offset": int(self._next_offset),
+                new_positions = {index: entry for index, entry in enumerate(fetched_items)}
+                added = sum(1 for entry in fetched_items if entry["id"] not in old_ids)
+                removed = sum(1 for tid in old_ids if tid not in fetched_ids)
+                return _finish(
+                    new_positions, n, added=added, removed=removed,
+                    reordered=0, clear_needs_flag=True)
+
+            if old_needs_full_sync:
+                return _ambiguous()
+
+            if not old_entries:
+                new_positions = {index: entry for index, entry in enumerate(fetched_items)}
+                return _finish(
+                    new_positions, old_end_bound, added=n, removed=0,
+                    reordered=0, clear_needs_flag=True)
+
+            old0_entry = old_by_pos.get(0)
+            if old0_entry is None:
+                if any(entry["id"] in old_ids for entry in fetched_items):
+                    return _ambiguous()
+                new_positions = {index: entry for index, entry in enumerate(fetched_items)}
+                shift = n
+                for pos, entry in old_entries:
+                    new_positions[pos + shift] = entry
+                new_end_bound = old_end_bound + shift if old_end_bound is not None else None
+                return _finish(
+                    new_positions, new_end_bound, added=n, removed=0,
+                    reordered=0, clear_needs_flag=True)
+
+            old0_id = old0_entry["id"]
+            try:
+                old0_fetch_idx = next(
+                    index for index, entry in enumerate(fetched_items)
+                    if entry["id"] == old0_id)
+            except StopIteration:
+                if any(entry["id"] in old_ids for entry in fetched_items):
+                    return _ambiguous()
+                new_positions = {index: entry for index, entry in enumerate(fetched_items)}
+                shift = n
+                for pos, entry in old_entries:
+                    new_positions[pos + shift] = entry
+                new_end_bound = old_end_bound + shift if old_end_bound is not None else None
+                return _finish(
+                    new_positions, new_end_bound, added=n, removed=0,
+                    reordered=0, clear_needs_flag=True)
+
+            head_items = fetched_items[:old0_fetch_idx]
+            head_old_ids = {
+                entry["id"] for entry in head_items if entry["id"] in old_ids
             }
+
+            if not old_complete:
+                # ??????????? ???: ????????? ?????? ?????????? ????? ?????? ? ??????
+                # ? ?????? ?????????? ???????? ? ??? ???????????? ?????????.
+                if head_old_ids:
+                    return _ambiguous()
+                expected = 0
+                for entry in fetched_items[old0_fetch_idx:]:
+                    if entry["id"] not in old_pos_by_id:
+                        return _ambiguous()
+                    pos = old_pos_by_id[entry["id"]]
+                    if pos != expected:
+                        return _ambiguous()
+                    expected += 1
+                delta = n - expected
+                new_positions = {
+                    index: entry for index, entry in enumerate(fetched_items)
+                }
+                for pos, entry in old_entries:
+                    if pos >= expected:
+                        new_positions[pos + delta] = entry
+                new_end_bound = (
+                    old_end_bound + delta if old_end_bound is not None else None
+                )
+                added = sum(1 for entry in fetched_items if entry["id"] not in old_ids)
+                return _finish(
+                    new_positions, new_end_bound, added=added, removed=0,
+                    reordered=0, clear_needs_flag=True)
+
+            old_count = len(old_entries)
+            expected = 0
+            deleted_ids: set[str] = set()
+            pending_gap_ids: list[str] = []
+            gap_run = 0
+
+            for entry in fetched_items[old0_fetch_idx:]:
+                track_id = entry["id"]
+                while expected < old_count and old_by_pos[expected]["id"] in head_old_ids:
+                    expected += 1
+                if track_id not in old_pos_by_id:
+                    # ????? ???? ????? ?????? ??????? ??????: ??????? ?? ?????????.
+                    return _ambiguous()
+                pos = old_pos_by_id[track_id]
+                if pos < expected:
+                    return _ambiguous()
+                if pos == expected:
+                    if pending_gap_ids:
+                        gap_run += 1
+                    expected += 1
+                    continue
+                skipped: list[str] = []
+                cursor = expected
+                while cursor < pos:
+                    skipped_id = old_by_pos[cursor]["id"]
+                    if skipped_id not in head_old_ids:
+                        skipped.append(skipped_id)
+                    cursor += 1
+                if not skipped:
+                    if pending_gap_ids:
+                        gap_run += 1
+                    expected = pos + 1
+                    continue
+                if any(sid in fetched_ids for sid in skipped):
+                    return _ambiguous()
+                if pending_gap_ids:
+                    if gap_run < 2:
+                        return _ambiguous()
+                    deleted_ids.update(pending_gap_ids)
+                pending_gap_ids = skipped
+                gap_run = 1
+                expected = pos + 1
+            if pending_gap_ids:
+                if gap_run < 2:
+                    return _ambiguous()
+                deleted_ids.update(pending_gap_ids)
+
+            result: list[dict[str, Any]] = list(fetched_items)
+            for pos in range(old_count):
+                entry = old_by_pos[pos]
+                track_id = entry["id"]
+                if track_id in fetched_ids or track_id in deleted_ids:
+                    continue
+                result.append(entry)
+            new_positions = {index: entry for index, entry in enumerate(result)}
+            added = sum(1 for entry in fetched_items if entry["id"] not in old_ids)
+            removed = len(deleted_ids)
+            reordered = len(head_old_ids)
+            return _finish(
+                new_positions, len(result), added=added, removed=removed,
+                reordered=reordered, clear_needs_flag=True)
 
     def cached_ids(self) -> set[str]:
         with self._lock:
@@ -510,7 +651,8 @@ class LibraryCache:
                 "page_size": self.page_size,
                 "loaded_count": self._loaded_count,
                 "total": self._total,
-                "complete": self._complete,
+                "complete": bool(self._complete and not self._needs_full_sync),
+                "needs_full_sync": bool(self._needs_full_sync),
                 "next_offset": self._next_offset,
                 "updated_at": self._updated_at,
                 "end_bound": self._end_bound,
