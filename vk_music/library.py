@@ -265,6 +265,22 @@ class LibraryCache:
                 return True
             return self._save_locked()
 
+    def mark_needs_full_sync(self) -> bool:
+        with self._lock:
+            self._load_if_needed()
+            if self._needs_full_sync:
+                return True
+            old_flag = self._needs_full_sync
+            old_dirty = self._dirty
+            old_signature = self._signature
+            self._needs_full_sync = True
+            if not self._save_locked():
+                self._needs_full_sync = old_flag
+                self._dirty = old_dirty
+                self._signature = old_signature
+                return False
+            return True
+
     def _save_locked(self) -> bool:
         payload = {
             "version": LIBRARY_CACHE_VERSION,

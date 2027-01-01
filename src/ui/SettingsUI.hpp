@@ -9,6 +9,8 @@ extern AAMode g_savedAAMode;
 extern int g_savedMaxFps;
 extern bool g_savedReflections;
 extern bool g_savedParallax;
+extern bool g_winterThemeEnabled;
+void setWinterThemeManualChoice(bool enabled);
 
 struct SettingsUIContext {
     int w;

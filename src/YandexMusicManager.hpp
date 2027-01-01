@@ -67,6 +67,9 @@ struct YmVkLibrarySyncInfo {
     bool stopped = false;
     bool needsFullSync = false;
     bool full = false;
+    bool autoSync = false;
+    bool skipped = false;
+    bool changed = false;
     int accountId = 0;
     int nextOffset = 0;
     int loadedCount = 0;
@@ -137,7 +140,7 @@ public:
 
     // VK библиотека (синхронные вызовы из рабочего потока, не из UI-потока)
     YmVkLibraryPage fetchVkLibraryPage(int offset, int limit, bool allowNetwork = true, int timeoutMs = 20000);
-    YmVkLibrarySyncInfo startVkLibrarySync(int timeoutMs = 15000, bool full = false);
+    YmVkLibrarySyncInfo startVkLibrarySync(int timeoutMs = 15000, bool full = false, bool autoSync = false);
     YmVkLibrarySyncInfo pollVkLibrarySync(int timeoutMs = 10000);
     YmVkLibrarySyncInfo cancelVkLibrarySync(int timeoutMs = 10000);
     YmVkLibraryStatus fetchVkLibraryStatus(int timeoutMs = 10000);

@@ -23,6 +23,7 @@
 #include "Metadata.hpp"
 #include "CoverTextureCache.hpp"
 #include "Renderer.hpp"
+#include "WinterEffects.hpp"
 #include "YandexMusicManager.hpp"
 #include "ApplicationState.hpp"
 #include "ui/AccountIcons.hpp"
@@ -41,6 +42,8 @@ extern char g_searchQuery[256];
 extern SearchSource g_searchSource;
 extern float g_shelfScroll;
 extern bool g_showTrackEditor;
+extern bool g_lyricsInspectMode;
+extern float g_settingsAnimProgress;
 extern CoverTextureCache g_coverTextures;
 extern ImFont* g_fontSettingsBold;
 extern ImFont* g_fontMainBold;

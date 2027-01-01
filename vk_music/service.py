@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import shutil
 import threading
@@ -38,6 +39,9 @@ COVER_MAX_BYTES = 8 * 1024 * 1024
 LIBRARY_SYNC_MAX_RETRIES = 3
 LIBRARY_SYNC_MAX_RETRY_WAIT = 5.0
 LIBRARY_SYNC_HEAD_MAX_PAGES = 1000
+LIBRARY_AUTO_SYNC_MAX_PAGES = 20
+LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS = 600.0
+LIBRARY_AUTO_SYNC_OVERLAP_RUN = 2
 AUDIO_EXTENSIONS = (".mp3", ".m4a", ".ogg", ".flac", ".wav")
 MEDIA_HOST_ROOTS = ("vkuseraudio.ru", "vkuseraudio.net", "vkuseraudio.com")
 COVER_HOST_ROOTS = ("userapi.com", "vkuserphoto.ru", "vkuserphoto.net", "vkuserphoto.com", "vk.com", "vk.ru")
@@ -228,6 +232,7 @@ class VKService:
         self._library_sync_cancel: Optional[threading.Event] = None
         self._library_sync_resume_tail: Optional[tuple[Optional[int], int]] = None
         self._library_sync_state: dict[str, Any] = self._idle_sync_state()
+        self._auto_sync_memory: dict[int, float] = {}
         self._hydrate_saved_session()
 
     def _hydrate_saved_session(self) -> None:
@@ -700,6 +705,10 @@ class VKService:
             "stopped": False,
             "needs_full_sync": False,
             "full": False,
+            "auto": False,
+            "skipped": False,
+            "limit_reached": False,
+            "changed": False,
         }
 
     def _library_active_account_path(self) -> Path:
@@ -769,6 +778,47 @@ class VKService:
                 store = LibraryCache(self.data_dir, account_id)
                 self._library_stores[account_id] = store
             return store
+
+    def _auto_sync_state_path(self, account_id: int) -> Path:
+        return self.data_dir / "library" / f"auto_sync_{int(account_id)}.json"
+
+    def _read_auto_sync_last_time(self, account_id: int) -> float:
+        memory = self._auto_sync_memory.get(int(account_id), 0.0)
+        try:
+            data = json.loads(self._auto_sync_state_path(account_id).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return max(memory, float(data.get("last_auto_sync_at") or 0.0))
+        except Exception:
+            pass
+        return memory
+
+    def _note_auto_sync_attempt(self, account_id: int) -> None:
+        now = time.time()
+        self._auto_sync_memory[int(account_id)] = now
+        path = self._auto_sync_state_path(account_id)
+        tmp: Optional[Path] = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps({
+                "account_id": int(account_id),
+                "last_auto_sync_at": now,
+            }), encoding="utf-8")
+            os.replace(tmp, path)
+            tmp = None
+        except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _has_reliable_overlap(cached_keys: set[str], best_run: int) -> bool:
+        if not cached_keys:
+            return False
+        needed = min(LIBRARY_AUTO_SYNC_OVERLAP_RUN, len(cached_keys))
+        return best_run >= max(1, needed)
 
     def _library_cover_file_cached(self, raw_id: str) -> bool:
         raw = _span_key(str(raw_id or ""))
@@ -1072,21 +1122,96 @@ class VKService:
             self._library_sync_state["updated_at"] = time.time()
             return True
 
-    def start_library_sync(self, full: bool = False) -> dict[str, Any]:
-        """Запускает фоновую ручную синхронизацию библиотеки VK (single-flight).
+    def start_library_sync(self, full: bool = False, auto: bool = False) -> dict[str, Any]:
+        """Запускает фоновую синхронизацию библиотеки VK (single-flight).
 
-        full=True — безопасная полная сверка: старый кэш не меняется до успешного
-        чтения всех страниц, после чего атомарно заменяется новым порядком.
+        full=True — безопасная ручная полная сверка: старый кэш не меняется до
+        успешного чтения всех страниц. auto=True — автоматическая проверка новых
+        треков без полной сверки, с cooldown и безопасным лимитом страниц.
         """
+        auto = bool(auto)
+        full = bool(full) and not auto
         account_id = self._library_account_id()
         with self._lock:
             epoch = self._auth_epoch
+            auth_confirmed = bool(
+                self._authenticated and self._account_id is not None
+                and not self._session_expired and not self._auth_stopped)
+        if auto:
+            if not auth_confirmed or account_id is None:
+                state = self._idle_sync_state()
+                state.update({
+                    "status": "skipped",
+                    "running": False,
+                    "auto": True,
+                    "skipped": True,
+                    "code": "AUTH_REQUIRED",
+                    "message": "Требуется авторизация VK",
+                    "account_id": account_id,
+                    "updated_at": time.time(),
+                })
+                return state
         with self._library_sync_lock:
             thread = self._library_sync_thread
             if thread is not None and thread.is_alive():
                 state = dict(self._library_sync_state)
                 state["already_running"] = True
                 return state
+            if auto:
+                store = self._library_store(account_id)
+                snap = store.snapshot()
+                snap_fields = {
+                    "account_id": account_id,
+                    "next_offset": int(snap.get("next_offset") or 0),
+                    "loaded_count": int(snap.get("loaded_count") or 0),
+                    "total": snap.get("total"),
+                    "complete": bool(snap.get("complete")),
+                    "needs_full_sync": bool(snap.get("needs_full_sync")),
+                }
+                if snap.get("needs_full_sync"):
+                    state = self._idle_sync_state()
+                    state.update(snap_fields)
+                    state.update({
+                        "status": "error",
+                        "running": False,
+                        "auto": True,
+                        "code": "FULL_SYNC_REQUIRED",
+                        "message": "Требуется ручная полная сверка библиотеки VK",
+                        "needs_full_sync": True,
+                        "updated_at": time.time(),
+                    })
+                    self._library_sync_state = state
+                    return dict(state)
+                if not store.exists() or int(snap.get("loaded_count") or 0) <= 0:
+                    state = self._idle_sync_state()
+                    state.update(snap_fields)
+                    state.update({
+                        "status": "error",
+                        "running": False,
+                        "auto": True,
+                        "code": "FULL_SYNC_REQUIRED",
+                        "message": "Нет сохранённой библиотеки VK для безопасной проверки — запустите полную сверку",
+                        "needs_full_sync": True,
+                        "updated_at": time.time(),
+                    })
+                    self._library_sync_state = state
+                    return dict(state)
+                last_auto = self._read_auto_sync_last_time(account_id)
+                remaining = LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS - (time.time() - last_auto)
+                if last_auto > 0.0 and remaining > 0.0:
+                    state = self._idle_sync_state()
+                    state.update(snap_fields)
+                    state.update({
+                        "status": "skipped",
+                        "running": False,
+                        "auto": True,
+                        "skipped": True,
+                        "code": "COOLDOWN",
+                        "retry_after": round(remaining, 3),
+                        "updated_at": time.time(),
+                    })
+                    self._library_sync_state = state
+                    return dict(state)
             if self._library_sync_cancel is not None:
                 self._library_sync_cancel.set()
             self._library_sync_generation += 1
@@ -1110,12 +1235,16 @@ class VKService:
                 "complete": (bool(snap.get("complete")) and not full) if snap else False,
                 "needs_full_sync": bool(snap.get("needs_full_sync")) if snap else False,
                 "full": bool(full),
+                "auto": auto,
                 "started_at": time.time(),
                 "updated_at": time.time(),
             })
+            if auto and account_id is not None:
+                self._note_auto_sync_attempt(account_id)
             self._library_sync_state = state
             thread = threading.Thread(
-                target=self._library_sync_worker, args=(cancel, gen, epoch, bool(full)), daemon=True)
+                target=self._library_sync_worker,
+                args=(cancel, gen, epoch, bool(full), auto), daemon=True)
             self._library_sync_thread = thread
             snapshot = dict(state)
         thread.start()
@@ -1369,17 +1498,18 @@ class VKService:
             next_offset=int(snap2["next_offset"]),
             loaded_count=int(snap2["loaded_count"]),
             total=snap2.get("total"), complete=bool(snap2.get("complete")),
-            needs_full_sync=False, full=True,
+            needs_full_sync=False, full=True, changed=True,
             pages_fetched=pages_fetched, pages_skipped=0,
             message="", code="", retry_after=0.0,
             auth_required=False, session_expired=False, stopped=False)
 
     def _library_sync_worker(self, cancel_event: threading.Event, gen: int, epoch: int,
-                             full: bool = False) -> None:
+                             full: bool = False, auto: bool = False) -> None:
         account_id = self._library_account_id()
         pages_fetched = 0
         pages_skipped = 0
         retries = 0
+        changed = False
         try:
             # Incremental scan of the head for an already populated cache.
             snap: Optional[dict[str, Any]] = None
@@ -1424,8 +1554,21 @@ class VKService:
                 resume_marker = None
             head_mode = snap is not None and (int(snap.get("loaded_count") or 0) > 0
                                               or bool(snap.get("complete")))
-            if resume_tail:
+            if resume_tail and not auto:
                 head_mode = False
+            if auto:
+                resume_tail = False
+                if not head_mode:
+                    self._finish_sync(
+                        gen, "error", code="FULL_SYNC_REQUIRED",
+                        message="Нет сохранённой библиотеки VK для безопасной проверки — запустите полную сверку",
+                        account_id=account_id,
+                        next_offset=int(snap["next_offset"]) if snap else 0,
+                        loaded_count=int(snap["loaded_count"]) if snap else 0,
+                        total=snap.get("total") if snap else None,
+                        complete=False, needs_full_sync=True,
+                        retry_after=0.0, pages_fetched=0, pages_skipped=0)
+                    return
             full_sequential_mode = False
             if not head_mode and (snap is None or (
                     int(snap.get("loaded_count") or 0) == 0
@@ -1456,6 +1599,10 @@ class VKService:
                 head_entries: list[Any] = []
                 head_offset = 0
                 head_pages = 0
+                overlap_run = 0
+                best_overlap_run = 0
+                head_page_limit = (LIBRARY_AUTO_SYNC_MAX_PAGES if auto
+                                   else LIBRARY_SYNC_HEAD_MAX_PAGES)
                 while True:
                     if cancel_event.is_set():
                         _head_cancelled("CANCELLED", "Синхронизация остановлена")
@@ -1487,15 +1634,20 @@ class VKService:
                     pages_fetched += 1
                     head_pages += 1
                     head_entries.extend(page_tracks)
-                    page_keys: set[str] = set()
                     for raw in page_tracks:
                         if isinstance(raw, dict):
                             raw_id = str(raw.get("id") or "").strip()
                         else:
                             raw_id = str(getattr(raw, "id", "") or "").strip()
-                        if raw_id:
-                            page_keys.add(_span_key(raw_id))
-                    overlap = bool(cached_keys & page_keys)
+                        if not raw_id:
+                            continue
+                        if _span_key(raw_id) in cached_keys:
+                            overlap_run += 1
+                            if overlap_run > best_overlap_run:
+                                best_overlap_run = overlap_run
+                        else:
+                            overlap_run = 0
+                    overlap = self._has_reliable_overlap(cached_keys, best_overlap_run)
                     self._sync_update(
                         gen, account_id=account_id,
                         next_offset=int(snap["next_offset"]),
@@ -1516,6 +1668,22 @@ class VKService:
                         _head_cancelled("AUTH_CANCELLED", "Авторизация VK была изменена")
                         return
                     if overlap or page_terminal:
+                        if auto and page_terminal and not overlap:
+                            store.mark_needs_full_sync()
+                            self._finish_sync(
+                                gen, "error", code="FULL_SYNC_REQUIRED",
+                                message="Не найдено надёжное пересечение с сохранённой библиотекой VK — запустите полную сверку",
+                                account_id=account_id,
+                                next_offset=int(snap["next_offset"]),
+                                loaded_count=int(snap["loaded_count"]),
+                                total=snap.get("total"),
+                                complete=False,
+                                needs_full_sync=True,
+                                auth_required=False, session_expired=False, stopped=False,
+                                retry_after=0.0,
+                                pages_fetched=pages_fetched,
+                                pages_skipped=pages_skipped)
+                            return
                         try:
                             summary = store.apply_incremental(
                                 head_entries, terminal=bool(page_terminal))
@@ -1550,8 +1718,27 @@ class VKService:
                                 pages_fetched=pages_fetched,
                                 pages_skipped=pages_skipped)
                             return
+                        changed = bool(summary.get("changed"))
+                        self._sync_update(gen, changed=changed)
                         break
-                    if head_pages >= LIBRARY_SYNC_HEAD_MAX_PAGES:
+                    if head_pages >= head_page_limit:
+                        if auto:
+                            store.mark_needs_full_sync()
+                            self._finish_sync(
+                                gen, "error", code="FULL_SYNC_REQUIRED",
+                                message="Проверка новых треков VK превысила безопасный лимит — запустите полную сверку",
+                                account_id=account_id,
+                                next_offset=int(snap["next_offset"]),
+                                loaded_count=int(snap["loaded_count"]),
+                                total=snap.get("total"),
+                                complete=False,
+                                needs_full_sync=True,
+                                auth_required=False, session_expired=False, stopped=False,
+                                retry_after=0.0,
+                                pages_fetched=pages_fetched,
+                                pages_skipped=pages_skipped,
+                                limit_reached=True)
+                            return
                         self._finish_sync(
                             gen, "error", code="VK_ERROR",
                             message="Слишком много новых страниц библиотеки VK",
@@ -1568,9 +1755,21 @@ class VKService:
                     loaded_count=int(snap["loaded_count"]),
                     total=snap.get("total"), complete=bool(snap["complete"]),
                     pages_fetched=pages_fetched, pages_skipped=pages_skipped,
+                    changed=changed,
                     status="running", running=True, message="", code="",
                     retry_after=0.0, auth_required=False, session_expired=False,
                     stopped=False)
+                if auto:
+                    self._finish_sync(
+                        gen, "done", account_id=account_id,
+                        next_offset=int(snap["next_offset"]),
+                        loaded_count=int(snap["loaded_count"]),
+                        total=snap.get("total"), complete=bool(snap["complete"]),
+                        pages_fetched=pages_fetched, pages_skipped=pages_skipped,
+                        changed=changed,
+                        message="", code="", retry_after=0.0,
+                        auth_required=False, session_expired=False, stopped=False)
+                    return
             while True:
                 if cancel_event.is_set():
                     self._finish_sync(gen, "cancelled")
@@ -1600,6 +1799,7 @@ class VKService:
                         loaded_count=int(snap["loaded_count"]),
                         total=snap.get("total"), complete=True,
                         pages_fetched=pages_fetched, pages_skipped=pages_skipped,
+                        changed=changed,
                         message="", code="", retry_after=0.0,
                         auth_required=False, session_expired=False, stopped=False)
                     return
@@ -1638,6 +1838,7 @@ class VKService:
                 retries = 0
                 if fetched:
                     pages_fetched += 1
+                    changed = True
                 else:
                     pages_skipped += 1
                 resolved = self._library_account_id() or account_id
@@ -1669,6 +1870,7 @@ class VKService:
                     loaded_count=int(snap2["loaded_count"]),
                     total=snap2.get("total"), complete=bool(snap2.get("complete")),
                     pages_fetched=pages_fetched, pages_skipped=pages_skipped,
+                    changed=changed,
                     status="running", running=True, message="", code="",
                     retry_after=0.0, auth_required=False, session_expired=False,
                     stopped=False)
@@ -1679,6 +1881,7 @@ class VKService:
                         loaded_count=int(snap2["loaded_count"]),
                         total=snap2.get("total"), complete=True,
                         pages_fetched=pages_fetched, pages_skipped=pages_skipped,
+                        changed=changed,
                         message="", code="", retry_after=0.0,
                         auth_required=False, session_expired=False, stopped=False)
                     return

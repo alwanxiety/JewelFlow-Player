@@ -118,6 +118,10 @@ public:
 
     // Экранный прямоугольник видимого ряда в текущей камере (для обзора полок).
     glm::vec4 getRowScreenRect(const ShelfRowView& row) const;
+    // Визуальный сдвиг прокрутки только для общего обзора: у правого края
+    // сокращает пустое поле после крайнего бокса, не меняя сохранённый scroll.
+    float overviewVisualScroll(float shelfScroll, int slotCount, float rowY, float pushZ,
+                               float overviewV, float rightMargin, float leftMargin) const;
     // Верхняя экранная координата ряда по мировой точке (стабильна при прокрутке).
     float getRowTopScreenY(float rowY, float pushZ) const;
     // Экранная Y-координата линии полки текущего основного ряда.

@@ -56,6 +56,7 @@
 #include "AudioEngine.hpp"
 #include "Animation.hpp"
 #include "FramePacing.hpp"
+#include "WinterEffects.hpp"
 #include "Metadata.hpp"
 #include "LibraryLoader.hpp"
 #include "LyricsFetcher.hpp"
@@ -202,9 +203,24 @@ int g_savedMaxFps = 0;
 bool g_savedReflections = true;
 bool g_savedParallax = false;
 bool g_lightTheme = false;
+bool g_winterThemeEnabled = false;
+int g_winterThemeOverride = -1;
+int g_winterThemeOverrideBoundary = 0;
+bool g_winterWelcomeDontShow = false;
+bool g_winterWelcomePending = false;
 bool g_sortShelfByArtist = false;
 bool g_boldInterfaceFont = false;
 int g_monitorRefreshRate = 60;
+
+void setWinterThemeManualChoice(bool enabled) {
+    WinterTheme::Date today;
+    if (!WinterTheme::localToday(today)) {
+        today = {2027, 1, 1};
+    }
+    WinterTheme::makeManualChoice(enabled, today.year, today.month, today.day,
+                                  g_winterThemeOverride, g_winterThemeOverrideBoundary);
+    g_winterThemeEnabled = enabled;
+}
 
 // ------------------ ДЕБАГ-МОНИТОР ПРОИЗВОДИТЕЛЬНОСТИ (F3) ------------------
 static bool g_showDebugOverlay = false;
@@ -394,9 +410,10 @@ static float g_shortcutPromptCloseT = 0.0f;
 static bool g_shortcutPromptPending = false;
 static WNDPROC g_origWndProc = nullptr;
 
-enum class PromptKind { Shortcut, FirstDownload };
+enum class PromptKind { Shortcut, FirstDownload, WinterWelcome };
 static PromptKind g_promptKind = PromptKind::Shortcut;
 static bool g_firstDownloadPromptChecked = false;
+static bool g_winterWelcomeChecked = false;
 static std::string g_firstDownloadPendingVkId;
 static VkPlayReason g_firstDownloadPendingReason = VkPlayReason::UserClick;
 static bool g_firstDownloadModalRequested = false;
@@ -609,6 +626,9 @@ void saveSettingsToDisk(const AudioEngine& audio) {
     out << "boldFont=" << (g_boldInterfaceFont ? 1 : 0) << "\n";
     out << "parallax=" << (g_savedParallax ? 1 : 0) << "\n";
     out << "lightTheme=" << (g_lightTheme ? 1 : 0) << "\n";
+    out << "winterOverride=" << g_winterThemeOverride << "\n";
+    out << "winterOverrideBoundary=" << g_winterThemeOverrideBoundary << "\n";
+    out << "winterWelcomeDontShow=" << (g_winterWelcomeDontShow ? 1 : 0) << "\n";
     out << "sortShelfByArtist=" << (g_sortShelfByArtist ? 1 : 0) << "\n";
     out << "crossfade=" << (audio.isCrossfadeEnabled() ? 1 : 0) << "\n";
     out << "audioEnhance=" << (audio.isAudioEnhanceEnabled() ? 1 : 0) << "\n";
@@ -677,6 +697,13 @@ static AudioSettingsValues readSettingsFromDisk() {
                 g_savedParallax = (std::stoi(val) != 0);
             } else if (key == "lightTheme") {
                 g_lightTheme = (val == "1");
+            } else if (key == "winterOverride") {
+                int v = std::stoi(val);
+                g_winterThemeOverride = (v == 0 || v == 1) ? v : -1;
+            } else if (key == "winterOverrideBoundary") {
+                g_winterThemeOverrideBoundary = std::max(0, std::stoi(val));
+            } else if (key == "winterWelcomeDontShow") {
+                g_winterWelcomeDontShow = (std::stoi(val) != 0);
             } else if (key == "sortShelfByArtist") {
                 g_sortShelfByArtist = (val == "1");
             } else if (key == "crossfade") {
@@ -1206,198 +1233,97 @@ static void drawShelfOverviewOverlay(int w, int h, double now, double& lastActiv
     }
 }
 
-static bool drawGlassIconSmallButton(const char* id, IconType icon, ImVec2 pos,
-                                     float height, float alpha, float light, const ImVec4& accent) {
-    ImGui::SetCursorScreenPos(pos);
-    return IconButton(id, icon, ImVec2(height, height), false, accent, alpha,
-                      false, 0.0f, light, false, true);
-}
+struct VkShelfMenuState {
+    std::string headline;
+    std::string detail;
+    bool authOk = false;
+    bool wantSync = false;
+    bool wantFull = false;
+    bool wantStop = false;
+    bool wantRetry = false;
+    bool wantLoad = false;
+    bool wantSettings = false;
+};
 
-static float vkSurfaceLightAt(float themeEase, int w, int h, float x, float y) {
-    if (themeEase == 0.0f || themeEase == 1.0f) return themeEase;
-    const float distance = std::hypot(x - w * 0.5f, y - h * 0.5f) / std::hypot(w * 0.5f, h * 0.5f);
-    const float radius = -0.14f + 1.28f * themeEase;
-    return 1.0f - Animation::smoothStep(std::clamp((distance - radius + 0.14f) / 0.28f, 0.0f, 1.0f));
-}
-
-static void drawVkShelfStatusBar(int w, int h, double now, float dt, double& lastActiveTime,
-                                 float themeEase, float topBarY, float topBarH, float mainUiScale,
-                                 float dockTopY, Renderer& renderer) {
-    (void)h;
-    static float s_visibility = 0.0f;
-    const bool wantVisible = ShelfSystem::vkActive() && !ShelfSystem::overviewOpen() && !g_showTrackEditor;
-    const float targetVisibility = wantVisible ? 1.0f : 0.0f;
-    if (s_visibility != targetVisibility) {
-        const float fadeDuration = wantVisible ? 0.20f : 0.16f;
-        const float step = std::max(0.0f, dt) / fadeDuration;
-        s_visibility = Animation::advance(s_visibility, targetVisibility, step);
-        if (std::abs(s_visibility - targetVisibility) <= 0.001f) s_visibility = targetVisibility;
-        lastActiveTime = now;
-    }
-    if (s_visibility <= 0.001f) return;
-    const float visibility = Animation::smoothStep(s_visibility);
+static VkShelfMenuState buildVkShelfMenuState(double now) {
+    VkShelfMenuState st;
     auto& ym = YandexMusicManager::instance();
-    const bool authOk = ym.isVkAuthenticated() && !ym.isVkSessionExpired() &&
-                        !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkAuthRequired();
-    const float scale = std::max(1.0f, mainUiScale * 0.92f);
-    ImFont* font = g_fontUiSmallBold ? g_fontUiSmallBold : ImGui::GetFont();
-    const float fontSize = font->FontSize;
-    std::string text;
-    bool wantSyncButton = false;
-    bool wantFullButton = false;
-    bool wantStopButton = false;
-    bool wantRetryButton = false;
-    bool wantLoadButton = false;
-    bool wantSettingsButton = false;
-    if (!authOk) {
-        text = ym.isVkSessionExpired()
+    st.authOk = ym.isVkAuthenticated() && !ym.isVkSessionExpired() &&
+                !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkAuthRequired();
+    if (!st.authOk) {
+        st.headline = ym.isVkSessionExpired()
             ? "Сессия VK истекла — войдите в аккаунт повторно"
             : "Войдите в аккаунт VK в настройках, чтобы открыть библиотеку";
-        wantSettingsButton = true;
-    } else if (!ShelfSystem::vkLibraryLoaded()) {
-        if (ShelfSystem::vkLibraryLoading()) {
-            text = "Загружаем библиотеку VK…";
+        st.wantSettings = true;
+        return st;
+    }
+    if (!ShelfSystem::vkLibraryLoaded()) {
+        if (ShelfSystem::vkNeedsFullSync()) {
+            st.headline = "Нет локального кэша VK";
+            st.detail = "Требуется ручная полная сверка библиотеки";
+            st.wantFull = true;
+        } else if (ShelfSystem::vkLibraryLoading()) {
+            st.headline = "Музыка VK";
+            st.detail = "Загружаем библиотеку VK…";
         } else if (!ShelfSystem::vkErrorMessage().empty()) {
-            text = "Не удалось загрузить библиотеку VK";
-            wantRetryButton = true;
+            st.headline = "Не удалось загрузить библиотеку VK";
+            st.detail = truncateUtf8(ShelfSystem::vkErrorMessage(), 64);
+            st.wantRetry = true;
         } else {
-            text = "Музыка VK";
-            wantSyncButton = false;
-            wantLoadButton = ShelfSystem::vkManualLoadRequired() || ShelfSystem::startupCacheOnly();
+            st.headline = "Музыка VK";
+            st.wantLoad = ShelfSystem::vkManualLoadRequired() || ShelfSystem::startupCacheOnly();
+            if (!st.wantLoad) st.detail = "Библиотека VK ещё не загружена";
         }
+        return st;
+    }
+    const int loaded = ShelfSystem::vkLoadedCount();
+    const int total = ShelfSystem::vkTotal();
+    const auto trackWord = [](int count) {
+        const int mod100 = count % 100;
+        const int mod10 = count % 10;
+        if (mod100 >= 11 && mod100 <= 14) return "треков";
+        if (mod10 == 1) return "трек";
+        if (mod10 >= 2 && mod10 <= 4) return "трека";
+        return "треков";
+    };
+    st.headline = std::to_string(loaded);
+    if (total >= 0 && total != loaded) {
+        st.headline += " из " + std::to_string(total) + " треков";
     } else {
-        text = "VK · " + std::to_string(ShelfSystem::vkLoadedCount());
-        if (ShelfSystem::vkTotal() >= 0) text += " из " + std::to_string(ShelfSystem::vkTotal());
-        text += " треков";
-        const auto summaries = ShelfSystem::shelfSummaries();
-        if (summaries.size() > 1 && summaries[1].downloadedCount > 0) {
-            text += " · " + std::to_string(summaries[1].downloadedCount) + " скачано";
-        }
-        if (ShelfSystem::vkSyncing()) {
-            text += " · синхронизация…";
-            wantStopButton = true;
-        } else if (ShelfSystem::vkNeedsFullSync()) {
-            text += " · требуется полная сверка";
-            wantFullButton = true;
-        } else {
-            wantSyncButton = true;
-            wantFullButton = true;
-        }
-        if (g_searchSource == SearchSource::Local && g_searchQuery[0] != '\0' &&
-            (ShelfSystem::vkHasMore() || !ShelfSystem::vkLibraryComplete())) {
-            text += " · поиск по загруженной части";
-        }
+        st.headline += std::string(" ") + trackWord(loaded);
     }
-    const double cooldown = ShelfSystem::vkCooldownRemaining(static_cast<double>(now));
+    const auto summaries = ShelfSystem::shelfSummaries();
+    if (summaries.size() > 1 && summaries[1].downloadedCount > 0) {
+        st.headline += " · " + std::to_string(summaries[1].downloadedCount) + " скачано";
+    }
+    if (ShelfSystem::vkSyncing()) {
+        st.detail = "Синхронизация…";
+        st.wantStop = true;
+    } else if (ShelfSystem::vkNeedsFullSync()) {
+        st.detail = "Требуется полная сверка";
+        st.wantFull = true;
+    } else {
+        st.wantSync = true;
+        st.wantFull = true;
+    }
+    if (g_searchSource == SearchSource::Local && g_searchQuery[0] != '\0' &&
+        (ShelfSystem::vkHasMore() || !ShelfSystem::vkLibraryComplete())) {
+        if (!st.detail.empty()) st.detail += " · ";
+        st.detail += "поиск по загруженной части";
+    }
+    const double cooldown = ShelfSystem::vkCooldownRemaining(now);
     if (cooldown > 0.0) {
-        text += " · повторите через " + std::to_string(static_cast<int>(std::ceil(cooldown))) + " с";
-    } else if (!ShelfSystem::vkErrorMessage().empty() && authOk && ShelfSystem::vkLibraryLoaded()) {
-        std::string err = truncateUtf8(ShelfSystem::vkErrorMessage(), 48);
-        text += " · " + err;
+        if (!st.detail.empty()) st.detail += " · ";
+        st.detail += "повторите через " + std::to_string(static_cast<int>(std::ceil(cooldown))) + " с";
+    } else if (!ShelfSystem::vkErrorMessage().empty() && st.authOk) {
+        if (!st.detail.empty()) st.detail += " · ";
+        st.detail += truncateUtf8(ShelfSystem::vkErrorMessage(), 48);
         if (!ShelfSystem::vkStopped() && !ShelfSystem::vkAuthRequired() &&
-            !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkNeedsFullSync()) wantRetryButton = true;
-    }
-    if (!authOk) wantSyncButton = wantFullButton = wantStopButton = wantRetryButton = wantLoadButton = false;
-
-    const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text.c_str());
-    const float padX = 15.0f * scale;
-    const float btnH = 30.0f * scale;
-    const float gap = 6.0f * scale;
-    const int buttonCount = (wantSyncButton ? 1 : 0) + (wantFullButton ? 1 : 0) +
-        (wantStopButton ? 1 : 0) + (wantRetryButton ? 1 : 0) +
-        (wantLoadButton ? 1 : 0) + (wantSettingsButton ? 1 : 0);
-    const float buttonsW = buttonCount > 0
-        ? static_cast<float>(buttonCount) * btnH + static_cast<float>(buttonCount - 1) * gap
-        : 0.0f;
-    const float contentW = textSize.x + (buttonsW > 0.0f ? buttonsW + gap * 2.0f : 0.0f);
-    const float barW = contentW + padX * 2.0f;
-    const float barH = 42.0f * scale;
-    const float barX = std::clamp((w - barW) * 0.5f, 12.0f, std::max(12.0f, static_cast<float>(w) - barW - 12.0f));
-    const float barGapAboveDock = 12.0f * scale;
-    const float minBarY = topBarY + topBarH + 8.0f * mainUiScale;
-    const float barY = std::max(minBarY, dockTopY - barH - barGapAboveDock) + (1.0f - visibility) * 8.0f * scale;
-    const bool interactive = wantVisible && s_visibility >= 0.999f;
-    ImGui::SetNextWindowPos(ImVec2(barX, barY), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(barW, barH), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    const float statusLight = vkSurfaceLightAt(themeEase, w, static_cast<int>(h), barX + barW * 0.5f, barY + barH * 0.5f);
-    ImVec4 barBg = CalmGlassSurface(statusLight);
-    barBg.w *= visibility;
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, barBg);
-    ImGui::PushStyleColor(ImGuiCol_Border, CalmGlassBorder(statusLight, visibility));
-    ImGuiWindowFlags barFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
-        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
-    if (!interactive) barFlags |= ImGuiWindowFlags_NoInputs;
-    ImGui::Begin("##VkShelfStatusBar", nullptr, barFlags);
-    DrawWindowMaterial(statusLight, visibility);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec4 ink = ImLerp(ImVec4(0.94f, 0.96f, 0.99f, 1.0f), ImVec4(0.16f, 0.19f, 0.25f, 1.0f), themeEase);
-    dl->AddText(font, fontSize,
-                ImVec2(std::round(barX + padX), std::round(barY + (barH - textSize.y) * 0.5f)),
-                ImGui::ColorConvertFloat4ToU32(ImVec4(ink.x, ink.y, ink.z, visibility)), text.c_str());
-    const glm::vec3 accentAtBar = renderer.getAccentAtScreenPos(
-        glm::vec2(barX + barW * 0.5f, barY + barH * 0.5f));
-    const ImVec4 accentCol(accentAtBar.r, accentAtBar.g, accentAtBar.b, 1.0f);
-    float bx = barX + padX + textSize.x + gap * 2.0f;
-    const float by = barY + (barH - btnH) * 0.5f;
-    if (wantSyncButton) {
-        if (drawGlassIconSmallButton("##VkSyncStart", IconType::Refresh, ImVec2(bx, by), btnH,
-                                     visibility, statusLight, accentCol)) {
-            ShelfSystem::startVkSync();
-            lastActiveTime = now;
+            !ShelfSystem::vkSessionExpired() && !ShelfSystem::vkNeedsFullSync()) {
+            st.wantRetry = true;
         }
-        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Синхронизировать библиотеку VK");
-        bx += btnH + gap;
     }
-    if (wantFullButton) {
-        if (drawGlassIconSmallButton("##VkFullSync", IconType::Reconcile, ImVec2(bx, by), btnH,
-                                     visibility, statusLight, accentCol)) {
-            ShelfSystem::startVkSync(true);
-            lastActiveTime = now;
-        }
-        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Полная сверка библиотеки VK");
-        bx += btnH + gap;
-    }
-    if (wantStopButton) {
-        if (drawGlassIconSmallButton("##VkSyncStop", IconType::Stop, ImVec2(bx, by), btnH,
-                                     visibility, statusLight, accentCol)) {
-            ShelfSystem::cancelVkSync();
-            lastActiveTime = now;
-        }
-        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Остановить синхронизацию");
-        bx += btnH + gap;
-    }
-    if (wantRetryButton) {
-        if (drawGlassIconSmallButton("##VkRetry", IconType::Refresh, ImVec2(bx, by), btnH,
-                                     visibility, statusLight, accentCol)) {
-            ShelfSystem::retryVkLibrary();
-            lastActiveTime = now;
-        }
-        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Повторить синхронизацию");
-        bx += btnH + gap;
-    }
-    if (wantLoadButton) {
-        if (drawGlassIconSmallButton("##VkLoadLibrary", IconType::Refresh, ImVec2(bx, by), btnH,
-                                     visibility, statusLight, accentCol)) {
-            ShelfSystem::loadVkLibraryManually();
-            lastActiveTime = now;
-        }
-        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Загрузить библиотеку VK");
-        bx += btnH + gap;
-    }
-    if (wantSettingsButton) {
-        if (drawGlassIconSmallButton("##VkSettings", IconType::Settings, ImVec2(bx, by), btnH,
-                                     visibility, statusLight, accentCol)) {
-            g_showSettingsWindow = true;
-            lastActiveTime = now;
-        }
-        if (interactive && ImGui::IsItemHovered()) showItemTooltip("Настройки");
-        bx += btnH + gap;
-    }
-    ImGui::End();
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(1);
+    return st;
 }
 
 static void drawVkEmptyHint(int w, int h, float themeEase) {
@@ -1413,13 +1339,16 @@ static void drawVkEmptyHint(int w, int h, float themeEase) {
         subText = "Настройки → Аккаунты";
     } else if (ShelfSystem::vkLibraryLoading()) {
         mainText = "Загружаем библиотеку VK…";
+    } else if (ShelfSystem::vkNeedsFullSync() && ShelfSystem::vkLoadedCount() == 0) {
+        mainText = "Нет локального кэша VK";
+        subText = "ПКМ по полке → полная сверка библиотеки";
     } else if (!ShelfSystem::vkErrorMessage().empty() && ShelfSystem::vkLoadedCount() == 0) {
         mainText = "Не удалось загрузить библиотеку VK";
         subText = "Проверьте подключение или повторите попытку";
     } else if (!ShelfSystem::vkLibraryLoaded()) {
         if (ShelfSystem::startupCacheOnly() || ShelfSystem::vkManualLoadRequired()) {
             mainText = "Нет локального кэша VK";
-            subText = "Нажмите кнопку загрузки на панели ниже";
+            subText = "Нажмите ПКМ по полке, чтобы открыть меню";
         } else {
             mainText = "Музыка VK";
             subText = "Откройте полку, чтобы загрузить добавленные треки";
@@ -2371,6 +2300,20 @@ int runApplication() {
     }
 
     const AudioSettingsValues audioSettings = readSettingsFromDisk();
+    {
+        WinterTheme::Date today;
+        if (WinterTheme::localToday(today)) {
+            const WinterTheme::Evaluation winter = WinterTheme::evaluate(
+                today.year, today.month, today.day,
+                g_winterThemeOverride, g_winterThemeOverrideBoundary);
+            g_winterThemeEnabled = winter.enabled;
+            if (!winter.overrideActive && g_winterThemeOverride != -1) {
+                g_winterThemeOverride = -1;
+                g_winterThemeOverrideBoundary = 0;
+            }
+            g_winterWelcomePending = winter.enabled && !winter.overrideActive && !g_winterWelcomeDontShow;
+        }
+    }
     if (!isolatedMode) {
         setJewelFlowAutostartEnabled(g_autostartEnabled);
         if (StoragePaths::isShortcutPromptForced()) {
@@ -2769,6 +2712,11 @@ int runApplication() {
     renderer.setReflectionsEnabled(g_savedReflections);
     renderer.setParallaxEnabled(g_savedParallax);
     float themeProgress = g_lightTheme ? 1.0f : 0.0f;
+    {
+        const glm::vec3 initialAccent = renderer.getCurrentAccent();
+        WinterEffects::instance().initialize(g_winterThemeEnabled, Animation::smootherStep(themeProgress),
+                                             initialAccent.r, initialAccent.g, initialAccent.b);
+    }
 
     // Инициализация аппаратных таймеров OpenGL для дебаг-монитора (0% CPU оверхед)
 
@@ -2816,6 +2764,7 @@ int runApplication() {
     int lastAppliedSavedMaxFps = g_savedMaxFps;
     bool lastFrameActive = false;
     bool settingsWasOpen = false;
+    double nextWinterDateCheck = 0.0;
     double lastTimerLatenessMs = 0.0;
     double pendingInputWakeTime = -1.0;
     bool diagnosticsPrevActive = false;
@@ -3130,6 +3079,23 @@ const int slot = findVisibleSlot(index);
         }
         const float dt = static_cast<float>(rawDt);
         lastTime = now;
+        if (now >= nextWinterDateCheck) {
+            nextWinterDateCheck = now + 60.0;
+            WinterTheme::Date today;
+            if (WinterTheme::localToday(today)) {
+                const WinterTheme::Evaluation winter = WinterTheme::evaluate(
+                    today.year, today.month, today.day,
+                    g_winterThemeOverride, g_winterThemeOverrideBoundary);
+                if (!winter.overrideActive && g_winterThemeOverride != -1) {
+                    g_winterThemeOverride = -1;
+                    g_winterThemeOverrideBoundary = 0;
+                }
+                if (winter.enabled != g_winterThemeEnabled) {
+                    g_winterThemeEnabled = winter.enabled;
+                    g_screenBlur.reusable = false;
+                }
+            }
+        }
         if (inputEvent) lastActiveTime = now;
         g_controlAnimation = {
             dt,
@@ -3196,6 +3162,16 @@ const int slot = findVisibleSlot(index);
             g_shortcutPromptConfirmT = 0.0f;
             g_shortcutPromptCloseT = 0.0f;
         }
+        if (g_winterWelcomePending && g_shortcutPromptPhase == ShortcutPromptPhase::Hidden &&
+            !g_shortcutPromptPending && !g_firstDownloadModalRequested) {
+            g_winterWelcomePending = false;
+            g_promptKind = PromptKind::WinterWelcome;
+            g_winterWelcomeChecked = false;
+            g_shortcutPromptPhase = ShortcutPromptPhase::Opening;
+            g_shortcutPromptAnim = 0.0f;
+            g_shortcutPromptConfirmT = 0.0f;
+            g_shortcutPromptCloseT = 0.0f;
+        }
         if (g_shortcutPromptPhase == ShortcutPromptPhase::Opening) {
             g_shortcutPromptAnim = std::min(1.0f, g_shortcutPromptAnim + dt / 0.28f);
             shortcutPromptAnimating = true;
@@ -3218,7 +3194,7 @@ const int slot = findVisibleSlot(index);
                 g_shortcutPromptConfirmT = 0.0f;
                 g_shortcutPromptAnim = 0.0f;
                 g_shortcutPromptPhase = ShortcutPromptPhase::Hidden;
-                if (g_promptKind == PromptKind::FirstDownload) g_promptKind = PromptKind::Shortcut;
+                if (g_promptKind != PromptKind::Shortcut) g_promptKind = PromptKind::Shortcut;
                 if (g_firstDownloadModalRequested && g_shortcutPromptPhase == ShortcutPromptPhase::Hidden) {
                     g_firstDownloadModalRequested = false;
                     g_promptKind = PromptKind::FirstDownload;
@@ -3232,7 +3208,7 @@ const int slot = findVisibleSlot(index);
                 g_shortcutPromptCloseT = 0.0f;
                 g_shortcutPromptAnim = 0.0f;
                 g_shortcutPromptPhase = ShortcutPromptPhase::Hidden;
-                if (g_promptKind == PromptKind::FirstDownload) g_promptKind = PromptKind::Shortcut;
+                if (g_promptKind != PromptKind::Shortcut) g_promptKind = PromptKind::Shortcut;
                 g_settingsButtonGlow = 1.0f;
             }
         }
@@ -4099,6 +4075,19 @@ const int slot = findVisibleSlot(index);
             : glm::vec3(0.52f, 0.53f, 0.55f);
         const std::wstring* accentTrackKey = accentSourceValid ? &g_playlist[accentSourceIdx].widePath : nullptr;
         currentThemeAccent = renderer.getCurrentAccent();
+        if (g_winterThemeEnabled || WinterEffects::instance().isVisible()) {
+            WinterEffects::instance().update(now, dt, lastFrameRate == FrameRate::Paused,
+                                             g_winterThemeEnabled, themeEase,
+                                             currentThemeAccent.r, currentThemeAccent.g, currentThemeAccent.b);
+        }
+        const bool winterPopupOpen = ImGui::GetCurrentContext() &&
+            ImGui::GetCurrentContext()->OpenPopupStack.Size > 0;
+        const bool winterOverlayMode = g_showSettingsWindow || g_settingsAnimProgress > 0.001f ||
+            g_showTrackEditor || g_editorAnim > 0.001f || g_lyricsInspectMode ||
+            g_showHotkeysDialog || g_shortcutPromptPhase != ShortcutPromptPhase::Hidden ||
+            g_contextMenuTrack >= 0 || g_vkContextMenuTrack >= 0 ||
+            fileDialog != FileDialog::None || winterPopupOpen;
+        WinterEffects::instance().setOverlayMode(winterOverlayMode);
 
         float targetHud = (!g_playlist.empty()) ? 1.0f : 0.0f;
         if (hudAlpha != targetHud) {
@@ -4137,15 +4126,35 @@ const int slot = findVisibleSlot(index);
         bool localTexturesPending = false;
         bool vkTexturesPending = false;
         if (overviewActive) {
+            const float overviewUiScale = std::clamp(std::min(static_cast<float>(w) / 1380.0f,
+                                                                static_cast<float>(h) / 800.0f), 1.0f, 1.12f);
+            const float edgeMargin = 24.0f * overviewUiScale;
+            if (overviewLocalRow.visibleIndices) {
+                overviewLocalRow.shelfScroll = renderer.overviewVisualScroll(
+                    g_shelfScroll, static_cast<int>(overviewLocalRow.visibleIndices->size()),
+                    overviewLocalRow.rowY, overviewLocalRow.pushZ, overviewPose.v,
+                    edgeMargin, edgeMargin);
+            }
+            if (overviewVkRow.visibleIndices) {
+                overviewVkRow.shelfScroll = renderer.overviewVisualScroll(
+                    ShelfSystem::vkShelfScroll(), static_cast<int>(overviewVkRow.visibleIndices->size()),
+                    overviewVkRow.rowY, overviewVkRow.pushZ, overviewPose.v,
+                    edgeMargin, edgeMargin);
+            }
+        }
+
+        if (overviewActive) {
             const float overviewViewScale = renderer.getViewScale();
             localTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack, rouletteHi,
-                                                         overviewViewScale, 1.5f);
+                                                         overviewViewScale, 1.5f, overviewLocalRow.shelfScroll);
             ShelfSystem::updateVkShelf(now, dt, shelfScrollVelocity, w, h, &vkTexturesPending,
-                                       overviewViewScale, 1.5f);
+                                       overviewViewScale, 1.5f, overviewVkRow.shelfScroll);
         } else if (vkShelfActive) {
             ShelfSystem::updateVkShelf(now, dt, shelfScrollVelocity, w, h, &vkTexturesPending,
                                        renderer.getViewScale(), 0.0f);
-            localTexturesPending = ensureDockActiveTexture(g_activePlayingTrack);
+            const bool dockPending = ensureDockActiveTexture(g_activePlayingTrack);
+            const bool editorPending = ensureEditorCoverTexture();
+            localTexturesPending = dockPending || editorPending;
         } else {
             localTexturesPending = ensureVisibleTextures(w, h, g_activePlayingTrack, g_selectedTrack,
                                                          rouletteHi, renderer.getViewScale(), 0.0f);
@@ -4155,7 +4164,8 @@ const int slot = findVisibleSlot(index);
         const glm::vec2 dockCoverCenter(dockX + dockCoverInset + dockCoverSize * 0.5f, dockY + dockH * 0.5f);
         const auto renderShelf = [&] {
             if (overviewActive) {
-                renderer.renderShelf(g_playlist, g_coverTextures, g_visibleIndices, g_hoverWeights, g_shelfScroll,
+                renderer.renderShelf(g_playlist, g_coverTextures, g_visibleIndices, g_hoverWeights,
+                                     overviewLocalRow.shelfScroll,
                                      -1, -1, -1, 0.0f, 0.0f, 0.0f,
                                      static_cast<float>(now), targetAccent, Renderer::ShelfRemoval{},
                                      dockCoverCenter, dockCoverSize, renderProfiler,
@@ -4197,6 +4207,7 @@ const int slot = findVisibleSlot(index);
         const uint64_t activeBadgeRevision = vkShelfActive
             ? ShelfSystem::vkBadgeRevision() : g_badgeRevision;
         const bool reuseBackdrop = stableBackdrop && g_screenBlur.reusable &&
+                                   !WinterEffects::instance().isFading() &&
                                    g_screenBlur.w == w && g_screenBlur.h == h &&
                                    g_screenBlur.activeTrack == g_activePlayingTrack &&
                                    g_screenBlur.playing == audio.isPlaying() &&
@@ -4376,8 +4387,6 @@ const int slot = findVisibleSlot(index);
         const float setPillX = 18.0f * mainUiScale + leftCtrlW + 6.0f * mainUiScale;
         const float setPillY = topBarY;
         drawTopLeftPills(TopPillsContext{w, h, themeEase, topBarY, topBarH, leftCtrlW, setPillX, setPillY, now, lastActiveTime, renderer, audio});
-        drawVkShelfStatusBar(w, h, now, static_cast<float>(dt), lastActiveTime, themeEase,
-                             topBarY, topBarH, mainUiScale, dockRestY, renderer);
 
 
 
@@ -4551,6 +4560,46 @@ const int slot = findVisibleSlot(index);
                         ImGui::SetNextWindowPos(io.MousePos, ImGuiCond_Appearing);
                         ImGui::OpenPopup("VkTrackContextMenu");
                         lastActiveTime = now;
+                    } else if (!(dockVisible && mouseX >= dockX && mouseX <= dockX + dockW &&
+                                 mouseY >= dockY && mouseY <= dockY + dockH)) {
+                        const VkShelfMenuState st = buildVkShelfMenuState(now);
+                        constexpr float edgeGap = 8.0f;
+                        const float lineHeight = ImGui::GetTextLineHeight();
+                        const float rowHeight = lineHeight + 2.0f * kContextRowPadY + kContextRowGap;
+                        int itemCount = 0;
+                        if (st.wantSync) ++itemCount;
+                        if (st.wantFull) ++itemCount;
+                        if (st.wantStop) ++itemCount;
+                        if (st.wantRetry) ++itemCount;
+                        if (st.wantLoad) ++itemCount;
+                        if (st.wantSettings) ++itemCount;
+                        const std::string headline = truncateUtf8(st.headline, 64);
+                        const std::string detail = truncateUtf8(st.detail, 72);
+                        float menuContentWidth = ImGui::CalcTextSize("Музыка VK").x;
+                        if (!headline.empty()) menuContentWidth = std::max(menuContentWidth, ImGui::CalcTextSize(headline.c_str()).x);
+                        if (!detail.empty()) menuContentWidth = std::max(menuContentWidth, ImGui::CalcTextSize(detail.c_str()).x);
+                        menuContentWidth = std::max(menuContentWidth,
+                            ImGui::CalcTextSize("Синхронизировать библиотеку").x);
+                        const float menuWidth = std::clamp(
+                            menuContentWidth + 2.0f * (kContextMenuPadding + kContextRowPadX),
+                            220.0f, std::max(220.0f, io.DisplaySize.x - 2.0f * edgeGap));
+                        const int headerRows = 1 + (!headline.empty() ? 1 : 0) + (!detail.empty() ? 1 : 0);
+                        const float menuHeight = 2.0f * kContextMenuPadding +
+                            headerRows * (lineHeight + kContextRowGap) + lineHeight + 2.0f * kContextRowGap + 2.0f +
+                            itemCount * rowHeight;
+                        const ImVec2 click = io.MousePos;
+                        const float maxX = std::max(edgeGap, io.DisplaySize.x - menuWidth - edgeGap);
+                        const float menuX = std::clamp(click.x, edgeGap, maxX);
+                        const bool aboveDock = dockVisible && menuX < dockX + dockW && menuX + menuWidth > dockX;
+                        const float bottom = (aboveDock ? dockY : io.DisplaySize.y) - edgeGap;
+                        const float maxY = std::max(edgeGap, bottom - menuHeight);
+                        float menuY = std::clamp(click.y, edgeGap, maxY);
+                        if (click.y > maxY && click.y - menuHeight >= edgeGap) {
+                            menuY = std::min(click.y - menuHeight, maxY);
+                        }
+                        ImGui::SetNextWindowPos(ImVec2(menuX, menuY), ImGuiCond_Appearing);
+                        ImGui::OpenPopup("VkShelfContextMenu");
+                        lastActiveTime = now;
                     }
                     g_contextMenuTrack = -1;
                 } else {
@@ -4686,6 +4735,60 @@ const int slot = findVisibleSlot(index);
             }
             ImGui::EndPopup();
         }
+        if (ImGui::BeginPopup("VkShelfContextMenu")) {
+            lastActiveTime = now;
+            const ImVec2 menuMin = ImGui::GetWindowPos();
+            const ImVec2 menuSize = ImGui::GetWindowSize();
+            const ImVec2 menuMax(menuMin.x + menuSize.x, menuMin.y + menuSize.y);
+            ImDrawList* menuDraw = ImGui::GetWindowDrawList();
+            menuDraw->PushClipRect(ImVec2(menuMin.x - 1.0f, menuMin.y - 1.0f),
+                                   ImVec2(menuMax.x + 1.0f, menuMax.y + 1.0f), false);
+            DrawFrostedBackdrop(*menuDraw, menuMin, menuMax, 16.0f, 0, themeEase, menuAccent, w, h);
+            menuDraw->AddRect(menuMin, menuMax, ImGui::GetColorU32(CalmGlassBorder(themeEase)), 16.0f, 0, 1.0f);
+            menuDraw->PopClipRect();
+            const VkShelfMenuState st = buildVkShelfMenuState(now);
+            const ImVec4 menuMuted = ImLerp(ImVec4(0.65f, 0.70f, 0.80f, 1.0f),
+                                            ImVec4(0.34f, 0.38f, 0.45f, 1.0f), themeEase);
+            const ImVec4 menuTitle = ImVec4(menuAccent.r * (1.0f - themeEase * 0.4f),
+                                            menuAccent.g * (1.0f - themeEase * 0.4f),
+                                            menuAccent.b * (1.0f - themeEase * 0.4f), 1.0f);
+            const auto centeredLine = [&](const std::string& text, const ImVec4& color) {
+                if (text.empty()) return;
+                const float textW = ImGui::CalcTextSize(text.c_str()).x;
+                const float lineX = std::max(ImGui::GetStyle().WindowPadding.x, (menuSize.x - textW) * 0.5f);
+                ImGui::SetCursorPosX(std::floor(lineX));
+                ImGui::TextColored(color, "%s", text.c_str());
+            };
+            centeredLine("Музыка VK", menuTitle);
+            centeredLine(truncateUtf8(st.headline, 64), menuMuted);
+            centeredLine(truncateUtf8(st.detail, 72), menuMuted);
+            ImGui::Separator();
+            const auto runItem = [&](const char* label, auto&& action) {
+                if (RoundedMenuItem(label, menuAccent)) {
+                    action();
+                    ImGui::CloseCurrentPopup();
+                }
+            };
+            if (st.wantSync) {
+                runItem("Синхронизировать библиотеку", [] { ShelfSystem::startVkSync(); });
+            }
+            if (st.wantFull) {
+                runItem("Полная сверка библиотеки", [] { ShelfSystem::startVkSync(true); });
+            }
+            if (st.wantStop) {
+                runItem("Остановить синхронизацию", [] { ShelfSystem::cancelVkSync(); });
+            }
+            if (st.wantRetry) {
+                runItem("Повторить синхронизацию", [] { ShelfSystem::retryVkLibrary(); });
+            }
+            if (st.wantLoad) {
+                runItem("Загрузить библиотеку VK", [] { ShelfSystem::loadVkLibraryManually(); });
+            }
+            if (st.wantSettings) {
+                runItem("Настройки VK…", [] { g_showSettingsWindow = true; });
+            }
+            ImGui::EndPopup();
+        }
         if (ImGui::BeginPopup("VkTrackContextMenu")) {
             lastActiveTime = now;
             const ImVec2 menuMin = ImGui::GetWindowPos();
@@ -4756,17 +4859,19 @@ const int slot = findVisibleSlot(index);
                         g_coverFetcher.requestCover(lt.widePath, lt.artist, lt.title, lt.album, true);
                         ImGui::CloseCurrentPopup();
                     }
+                    if (RoundedMenuItem("Удалить из коллекции", vAccent)) {
+                        removeFromCollection(localIndex);
+                        g_vkContextMenuTrack = -1;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                if (!downloading) {
                     if (RoundedMenuItem("Редактор трека", vAccent)) {
                         const ImVec2 itemMin = ImGui::GetItemRectMin();
                         const ImVec2 itemMax = ImGui::GetItemRectMax();
                         g_editorOriginMin = ImVec2(itemMin.x, itemMin.y);
                         g_editorOriginMax = ImVec2(itemMax.x, itemMax.y);
-                        openTrackEditor(localIndex);
-                        ImGui::CloseCurrentPopup();
-                    }
-                    if (RoundedMenuItem("Удалить из коллекции", vAccent)) {
-                        removeFromCollection(localIndex);
-                        g_vkContextMenuTrack = -1;
+                        openVkTrackEditor(g_vkContextMenuTrack);
                         ImGui::CloseCurrentPopup();
                     }
                 }
@@ -4849,9 +4954,13 @@ const int slot = findVisibleSlot(index);
         }
         s_editorWasOpen = g_showTrackEditor;
 
-        bool editorHasTrack = (g_trackEditorIndex >= 0 &&
-                               g_trackEditorIndex < static_cast<int>(g_playlist.size()));
-        const TrackData* editorTrack = editorHasTrack ? &g_playlist[g_trackEditorIndex] : nullptr;
+        const bool editorHasLocalTrack = (g_trackEditorIndex >= 0 &&
+                                          g_trackEditorIndex < static_cast<int>(g_playlist.size()));
+        const auto& editorVkTracks = ShelfSystem::vkTracks();
+        const bool editorVirtualVk = !editorHasLocalTrack && g_trackEditorVkIndex >= 0 &&
+            g_trackEditorVkIndex < static_cast<int>(editorVkTracks.size());
+        const bool editorHasTrack = editorHasLocalTrack || editorVirtualVk;
+        const TrackData* editorTrack = editorHasLocalTrack ? &g_playlist[g_trackEditorIndex] : nullptr;
         if (g_showTrackEditor) {
             const float width = std::min(840.0f, std::max(540.0f, io.DisplaySize.x - 28.0f));
             constexpr float paddingX = 20.0f;
@@ -4950,7 +5059,7 @@ const int slot = findVisibleSlot(index);
                                1.0f, false, 0.0f, themeEase) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                     g_editorClosing = true;
                 }
-                if (editorTrack) {
+                if (editorHasTrack) {
                     constexpr float saveWidth = 100.0f;
                     const float fieldWidth = (contentWidth - saveWidth - 16.0f) * 0.5f;
                     ImGui::TextColored(dialogMuted, "Название");
@@ -4965,10 +5074,13 @@ const int slot = findVisibleSlot(index);
                     ImGui::SameLine(0, 8.0f);
                     const bool valid = std::string_view(g_editorTitle).find_first_not_of(" \t") != std::string_view::npos &&
                                        std::string_view(g_editorArtist).find_first_not_of(" \t") != std::string_view::npos;
-                    const bool changed = editorTrack->title != g_editorTitle || editorTrack->artist != g_editorArtist;
+                    const std::string currentTitle = editorTrack ? editorTrack->title : editorVkTracks[g_trackEditorVkIndex].title;
+                    const std::string currentArtist = editorTrack ? editorTrack->artist : editorVkTracks[g_trackEditorVkIndex].artist;
+                    const bool changed = currentTitle != g_editorTitle || currentArtist != g_editorArtist;
                     ImGui::BeginDisabled(!valid || !changed);
                     if (dialogPrimary("Сохранить", ImVec2(saveWidth, 0))) {
-                        saveEditorTrackNames(g_trackEditorIndex, audio);
+                        if (editorTrack) saveEditorTrackNames(g_trackEditorIndex, audio);
+                        else saveEditorVkTrackNames(g_trackEditorVkIndex);
                     }
                     ImGui::EndDisabled();
                     ImGui::EndDisabled();
@@ -5012,9 +5124,11 @@ const int slot = findVisibleSlot(index);
                 }
                 dl->AddRect(coverMin, coverMax, ImColor(dialogBorder), 12.0f);
                 ImGui::SetCursorPos(ImVec2(left, firstActionY));
+                ImGui::BeginDisabled(editorVirtualVk);
                 if (ImGui::Button("Выбрать изображение…", ImVec2(coverSide, buttonHeight))) fileDialog = FileDialog::EditorCover;
+                ImGui::EndDisabled();
                 ImGui::SetCursorPos(ImVec2(left, secondActionY));
-                ImGui::BeginDisabled(busy || g_editorCoverTex == 0);
+                ImGui::BeginDisabled(busy || editorVirtualVk || g_editorCoverTex == 0);
                 if (dialogPrimary("Вшить обложку", ImVec2(coverSide, buttonHeight))) {
                     startEditorCoverEmbed(g_trackEditorIndex, audio);
                     lastActiveTime = now;
@@ -5036,7 +5150,7 @@ const int slot = findVisibleSlot(index);
                     ImGui::EndPopup();
                 }
                 ImGui::SameLine(0, 8.0f);
-                const bool canFetch = !busy && g_editorUrl[0] != '\0';
+                const bool canFetch = !busy && !editorVirtualVk && g_editorUrl[0] != '\0';
                 ImGui::BeginDisabled(!canFetch);
                 if ((ImGui::Button("Загрузить", ImVec2(fetchWidth, 0)) || entered) && canFetch) {
                     startEditorUrlFetch(std::string(g_editorUrl), g_trackEditorIndex);
@@ -5059,7 +5173,7 @@ const int slot = findVisibleSlot(index);
 
                 ImGui::SetCursorPos(ImVec2(lyricsX, firstActionY));
                 const bool hasText = g_editorLyrics.find_first_not_of(" \t\r\n") != std::string::npos;
-                ImGui::BeginDisabled(busy || !hasText);
+                ImGui::BeginDisabled(busy || editorVirtualVk || !hasText);
                 if (dialogPrimary("Вшить текст", ImVec2(138, buttonHeight))) {
                     startEditorLyricsEmbed(g_trackEditorIndex, audio);
                     lastActiveTime = now;
@@ -5163,6 +5277,7 @@ const int slot = findVisibleSlot(index);
 
         if (g_shortcutPromptPhase != ShortcutPromptPhase::Hidden) {
             const bool downloadHint = g_promptKind == PromptKind::FirstDownload;
+            const bool winterHint = g_promptKind == PromptKind::WinterWelcome;
             constexpr float kPromptW = 460.0f;
             constexpr float kPromptH = 236.0f;
             constexpr float kPromptPad = 18.0f;
@@ -5191,9 +5306,15 @@ const int slot = findVisibleSlot(index);
                 promptOffsetY = (1.0f - e) * 12.0f;
             } else if (g_shortcutPromptPhase == ShortcutPromptPhase::ClosingAccept) {
                 const float e = Animation::smoothStep(g_shortcutPromptCloseT);
-                promptScale = 1.0f - 0.05f * e;
-                promptAlpha = 1.0f - e;
-                promptOffsetY = e * 8.0f;
+                if (winterHint) {
+                    promptScale = 1.0f;
+                    promptAlpha = 1.0f - e;
+                    promptOffsetY = 0.0f;
+                } else {
+                    promptScale = 1.0f - 0.05f * e;
+                    promptAlpha = 1.0f - e;
+                    promptOffsetY = e * 8.0f;
+                }
             } else if (g_shortcutPromptPhase == ShortcutPromptPhase::ClosingRemind) {
                 const float e = Animation::smootherStep(g_shortcutPromptCloseT);
                 const float topScale = topBarH / 46.0f;
@@ -5270,6 +5391,23 @@ const int slot = findVisibleSlot(index);
                                       arrowCol, 1.8f * promptScale);
                     promptDl->AddLine(P(ix + 7.4f, iy + 18.4f), P(ix + 16.6f, iy + 18.4f),
                                       promptColor(iconInk), 1.5f * promptScale);
+                } else if (winterHint) {
+                    const ImVec2 sc = P(iconLeft + 20.0f, kPromptIconY + 20.0f);
+                    const float rad = 10.5f * promptScale;
+                    for (int spoke = 0; spoke < 6; ++spoke) {
+                        const float ang = static_cast<float>(spoke) * 1.04719755f;
+                        const float cx = std::cos(ang), sy = std::sin(ang);
+                        const ImVec2 pOuter(sc.x + cx * rad, sc.y + sy * rad);
+                        promptDl->AddLine(sc, pOuter, promptColor(iconInk, 0.92f), 1.7f * promptScale);
+                        const ImVec2 pBranch(sc.x + cx * rad * 0.66f, sc.y + sy * rad * 0.66f);
+                        for (int side = -1; side <= 1; side += 2) {
+                            const float ba = ang + side * 0.95f;
+                            const ImVec2 pTip(pBranch.x + std::cos(ba) * 4.1f * promptScale,
+                                              pBranch.y + std::sin(ba) * 4.1f * promptScale);
+                            promptDl->AddLine(pBranch, pTip, promptColor(accent4, 0.86f), 1.35f * promptScale);
+                        }
+                    }
+                    promptDl->AddCircleFilled(sc, 2.3f * promptScale, promptColor(ImVec4(0.97f, 0.99f, 1.0f, 1.0f)), 16);
                 } else {
                 promptDl->AddRect(P(ix, iy), P(ix + 20.0f, iy + 13.0f), promptColor(iconInk),
                                   2.0f * promptScale, 0, 1.4f * promptScale);
@@ -5288,8 +5426,9 @@ const int slot = findVisibleSlot(index);
                     : (g_fontSettingsBold ? g_fontSettingsBold
                     : (g_fontArtistMed ? g_fontArtistMed : ImGui::GetFont()));
                 const float titleSize = titleFont->FontSize * promptScale;
-                const char* titleText = downloadHint ? "Музыка всегда под рукой" : "Создать ярлык на рабочем столе?";
-                const float titleLocalY = downloadHint ? 54.0f : kPromptTitleY;
+                const char* titleText = downloadHint ? "Музыка всегда под рукой"
+                    : (winterHint ? "С Новым годом!" : "Создать ярлык на рабочем столе?");
+                const float titleLocalY = (downloadHint || winterHint) ? 54.0f : kPromptTitleY;
                 promptDl->AddText(titleFont, titleSize,
                                   centeredTextPos(titleFont, titleSize, titleText, titleLocalY),
                                   promptColor(ink), titleText);
@@ -5309,6 +5448,19 @@ const int slot = findVisibleSlot(index);
                             centeredTextPos(bodyFont, bodySize, bodyLines[line], bodyStart + line * lineGap),
                             promptColor(muted), bodyLines[line]);
                     }
+                } else if (winterHint) {
+                    const char* bodyLines[3] = {
+                        "Зимняя тема включена автоматически.",
+                        "Если она не нужна, её можно выключить",
+                        "в настройках → Интерфейс."
+                    };
+                    const float bodyStart = 84.0f;
+                    const float lineGap = 22.0f;
+                    for (int line = 0; line < 3; ++line) {
+                        promptDl->AddText(bodyFont, bodySize,
+                            centeredTextPos(bodyFont, bodySize, bodyLines[line], bodyStart + line * lineGap),
+                            promptColor(muted), bodyLines[line]);
+                    }
                 } else {
                 const char* bodyLine1 = "Создать ярлык на рабочем столе, чтобы";
                 const char* bodyLine2 = "запускать плеер в один клик?";
@@ -5321,8 +5473,9 @@ const int slot = findVisibleSlot(index);
                 }
 
                 const bool promptInteractive = g_shortcutPromptPhase == ShortcutPromptPhase::Open;
-                const bool promptAcceptedVisual = g_shortcutPromptPhase == ShortcutPromptPhase::Confirmed ||
-                                                  g_shortcutPromptPhase == ShortcutPromptPhase::ClosingAccept;
+                const bool promptAcceptedVisual = !winterHint &&
+                    (g_shortcutPromptPhase == ShortcutPromptPhase::Confirmed ||
+                     g_shortcutPromptPhase == ShortcutPromptPhase::ClosingAccept);
                 const float acceptMorph = promptAcceptedVisual
                     ? Animation::smoothStep(std::clamp(g_shortcutPromptConfirmT / 0.38f, 0.0f, 1.0f))
                     : 0.0f;
@@ -5454,7 +5607,7 @@ const int slot = findVisibleSlot(index);
                     return pressed;
                 };
                 bool checkboxToggled = false;
-                if (downloadHint) {
+                if (downloadHint || winterHint) {
                     ImFont* cbFont = g_fontLibraryToggle ? g_fontLibraryToggle
                         : (g_fontMain ? g_fontMain : bodyFont);
                     const float cbLocalX = 12.0f;
@@ -5476,7 +5629,8 @@ const int slot = findVisibleSlot(index);
                         cbHovered = ImGui::IsItemHovered();
                         if (ImGui::IsItemClicked()) checkboxToggled = true;
                     }
-                    if (g_firstDownloadPromptChecked) {
+                    const bool cbChecked = downloadHint ? g_firstDownloadPromptChecked : g_winterWelcomeChecked;
+                    if (cbChecked) {
                         promptDl->AddRectFilled(cbMin, cbMax, promptColor(accent4, 0.88f), cbRounding);
                         const ImVec2 c((cbMin.x + cbMax.x) * 0.5f, (cbMin.y + cbMax.y) * 0.5f);
                         const ImVec2 p0(c.x - 4.2f * promptScale, c.y + 0.4f * promptScale);
@@ -5494,30 +5648,71 @@ const int slot = findVisibleSlot(index);
                                                                           ImVec4(0.16f, 0.20f, 0.28f, 0.42f), themeEase)),
                                           cbRounding, 0, 1.1f * promptScale);
                     }
-                    const ImVec2 cbTextPos(
-                        std::round(cbMax.x + cbGap * promptScale),
-                        std::round((kPromptButtonY + kPromptButtonH * 0.5f) * promptScale + panelMin.y -
-                                   cbTextSize.y * 0.5f));
+                    float cbInkMinY = 1e30f;
+                    float cbInkMaxY = -1e30f;
+                    const float cbFontScale = cbFontSize / cbFont->FontSize;
+                    const unsigned char* cbP = reinterpret_cast<const unsigned char*>(cbLabel);
+                    while (*cbP) {
+                        unsigned int c = *cbP;
+                        if (c < 0x80) {
+                            ++cbP;
+                        } else if ((c & 0xE0) == 0xC0 && cbP[1]) {
+                            c = ((c & 0x1F) << 6) | (cbP[1] & 0x3F);
+                            cbP += 2;
+                        } else if ((c & 0xF0) == 0xE0 && cbP[1] && cbP[2]) {
+                            c = ((c & 0x0F) << 12) | ((cbP[1] & 0x3F) << 6) | (cbP[2] & 0x3F);
+                            cbP += 3;
+                        } else if ((c & 0xF8) == 0xF0 && cbP[1] && cbP[2] && cbP[3]) {
+                            c = ((c & 0x07) << 18) | ((cbP[1] & 0x3F) << 12) |
+                                ((cbP[2] & 0x3F) << 6) | (cbP[3] & 0x3F);
+                            cbP += 4;
+                        } else {
+                            ++cbP;
+                            continue;
+                        }
+                        if (c < 32) continue;
+                        const ImFontGlyph* glyph = cbFont->FindGlyph(static_cast<ImWchar>(c));
+                        if (glyph && glyph->Visible) {
+                            cbInkMinY = (std::min)(cbInkMinY, glyph->Y0 * cbFontScale);
+                            cbInkMaxY = (std::max)(cbInkMaxY, glyph->Y1 * cbFontScale);
+                        }
+                    }
+                    const float cbCenterY = (cbMin.y + cbMax.y) * 0.5f;
+                    const float cbTextY = (cbInkMinY <= cbInkMaxY)
+                        ? std::round(cbCenterY - (cbInkMinY + cbInkMaxY) * 0.5f)
+                        : std::round(cbCenterY - cbTextSize.y * 0.5f);
+                    const ImVec2 cbTextPos(std::round(cbMax.x + cbGap * promptScale), cbTextY);
                     const ImVec4 cbTextColor = cbHovered ? ink : ImLerp(muted, ink, 0.55f);
                     promptDl->AddText(cbFont, cbFontSize, cbTextPos,
                                       promptColor(cbTextColor), cbLabel);
                 }
-                const bool remindPressed = downloadHint ? false
+                const bool singleActionPrompt = downloadHint || winterHint;
+                const bool remindPressed = singleActionPrompt ? false
                     : promptButton("##PromptRemindLater", "Напомнить позже",
                                    kPromptRemindX, kPromptRemindW, false);
                 const bool acceptPressed = promptButton("##PromptAccept", "Хорошо",
-                                                        downloadHint ? (kPromptW - kPromptAcceptW) * 0.5f : kPromptAcceptX,
+                                                        singleActionPrompt ? (kPromptW - kPromptAcceptW) * 0.5f : kPromptAcceptX,
                                                         kPromptAcceptW, true, true);
                 promptDl->PopClipRect();
                 ImGui::End();
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar(2);
 
-                if (downloadHint) {
-                    if (checkboxToggled) g_firstDownloadPromptChecked = !g_firstDownloadPromptChecked;
+                if (downloadHint || winterHint) {
+                    if (checkboxToggled) {
+                        if (downloadHint) g_firstDownloadPromptChecked = !g_firstDownloadPromptChecked;
+                        else g_winterWelcomeChecked = !g_winterWelcomeChecked;
+                    }
                     if (promptInteractive && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-                        g_firstDownloadPendingVkId.clear();
-                        g_firstDownloadModalRequested = false;
+                        if (winterHint) {
+                            if (g_winterWelcomeChecked) {
+                                g_winterWelcomeDontShow = true;
+                                saveSettingsToDisk(audio);
+                            }
+                        } else {
+                            g_firstDownloadPendingVkId.clear();
+                            g_firstDownloadModalRequested = false;
+                        }
                         g_shortcutPromptPhase = ShortcutPromptPhase::ClosingAccept;
                         g_shortcutPromptCloseT = 0.0f;
                         g_shortcutPromptConfirmT = 0.0f;
@@ -5525,7 +5720,16 @@ const int slot = findVisibleSlot(index);
                     }
                 }
                 if (acceptPressed) {
-                    if (downloadHint) {
+                    if (winterHint) {
+                        if (g_winterWelcomeChecked) {
+                            g_winterWelcomeDontShow = true;
+                            saveSettingsToDisk(audio);
+                        }
+                        g_shortcutPromptPhase = ShortcutPromptPhase::ClosingAccept;
+                        g_shortcutPromptConfirmT = 0.0f;
+                        g_shortcutPromptCloseT = 0.0f;
+                        lastActiveTime = now;
+                    } else if (downloadHint) {
                         if (g_firstDownloadPromptChecked) {
                             g_dontShowFirstDownloadHint = true;
                             saveSettingsToDisk(audio);
@@ -5551,7 +5755,7 @@ const int slot = findVisibleSlot(index);
                         showNotice("Не удалось создать ярлык на рабочем столе");
                     }
                     lastActiveTime = now;
-                } else if (remindPressed && !downloadHint) {
+                } else if (remindPressed && !singleActionPrompt) {
                     g_desktopShortcutPromptNextAt =
                         static_cast<long long>(std::time(nullptr)) + 7LL * 24LL * 60LL * 60LL;
                     saveSettingsToDisk(audio);
@@ -5659,6 +5863,9 @@ const int slot = findVisibleSlot(index);
             g_editorClosing = false;
             g_editorAnim = 0.0f;
         }
+        if (winterOverlayMode && WinterEffects::instance().renderForegroundSnow(w, h) && renderProfiler) {
+            renderProfiler->draw(160);
+        }
 
         if (renderProfiler) {
             renderProfiler->endFrame();
@@ -5719,6 +5926,7 @@ const int slot = findVisibleSlot(index);
         wasMeasuring = g_showDebugOverlay || AppTelemetry::instance().enabled();
         if (!windowShown) {
             windowShown = true;
+            ShelfSystem::armStartupAutoSync(0.35);
             g_windowOccluded = false;
             g_lastOcclusionCheckTime = 0.0;
             glfwShowWindow(window);
@@ -5934,6 +6142,7 @@ const int slot = findVisibleSlot(index);
     YandexMusicManager::instance().shutdown();
 
     // Освобождаем GL-ресурсы рендера, пока контекст OpenGL ещё жив.
+    WinterEffects::instance().shutdown();
     g_screenBlur.destroy();
     renderer.shutdown();
 

@@ -3,7 +3,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-project(JewelPlayer VERSION 1.5.3 LANGUAGES CXX C)
+project(JewelPlayer VERSION 1.5.4 LANGUAGES CXX C)
 enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -89,6 +89,7 @@ add_executable(JewelPlayer WIN32
         src/CoverFetcher.cpp
         src/CoverTextureCache.cpp
         src/Renderer.cpp
+        src/WinterEffects.cpp
         src/SmtcManager.cpp
         src/YandexMusicManager.cpp
         src/EmbeddedRuntime.cpp

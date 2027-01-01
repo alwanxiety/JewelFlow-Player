@@ -93,6 +93,7 @@ int& activeLastHoverIndex();
 void markActiveSearchChanged();
 void setStartupCacheOnly(bool enabled);
 bool startupCacheOnly();
+void armStartupAutoSync(double delaySeconds = 0.35);
 bool vkManualLoadRequired();
 void loadVkLibraryManually();
 std::string localShelfSearchQuery();
@@ -184,7 +185,8 @@ void notifyVkUserScroll();
 // Updates covers/badges/status/prefetch while the VK shelf is active.
 bool updateVkShelf(double now, double dt, double scrollVelocity, int w, int h,
                    bool* outVisibleTexturesPending = nullptr,
-                   float viewScale = 1.0f, float cullBleed = 0.0f);
+                   float viewScale = 1.0f, float cullBleed = 0.0f,
+                   float shelfScrollOverride = -1.0f);
 
 CoverTextureCache& vkCoverCache();
 size_t vkCoverBytesInUse();
@@ -192,6 +194,10 @@ bool applyFetchedVkCover(const std::wstring& keyWide, const std::wstring& cacheP
                          bool forceRefresh, bool fileUpdated);
 void onVkCoverFallbackFailed(const std::wstring& keyWide);
 void syncVkCoverFromLocalTrack(int localIndex, const std::wstring& coverPath);
+void syncVkMetadataFromLocalTrack(int localIndex);
+void updateVkTrackMetadata(int vkIndex, const std::string& title, const std::string& artist);
+bool lookupVkMetadataOverride(const std::string& id, std::string& title, std::string& artist);
+std::wstring vkLocalCoverPath(int vkIndex);
 uint64_t vkBadgeRevision();
 void trimVkBadges();
 

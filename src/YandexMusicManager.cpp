@@ -431,6 +431,9 @@ static YmVkLibrarySyncInfo parseVkSyncInfo(const std::string& json, int httpStat
     info.stopped = extractJsonBool(json, "stopped") || extractJsonBool(json, "vk_stopped");
     info.needsFullSync = extractJsonBool(json, "needs_full_sync");
     info.full = extractJsonBool(json, "full");
+    info.autoSync = extractJsonBool(json, "auto");
+    info.skipped = extractJsonBool(json, "skipped");
+    info.changed = extractJsonBool(json, "changed");
     info.accountId = extractJsonInt(json, "account_id");
     info.nextOffset = extractJsonInt(json, "next_offset");
     info.loadedCount = extractJsonInt(json, "loaded_count");
@@ -1742,7 +1745,7 @@ YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bo
     return page;
 }
 
-YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs, bool full) {
+YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs, bool full, bool autoSync) {
     if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
         YmVkLibrarySyncInfo info;
         info.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
@@ -1751,7 +1754,9 @@ YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs, bool f
     const int bridgePort = m_impl->bridgePort;
     const std::wstring bridgeKey = m_impl->bridgeKey;
     int httpStatus = 0;
-    const std::wstring path = full ? L"/vk/library/sync?start=1&full=1" : L"/vk/library/sync?start=1";
+    std::wstring path = L"/vk/library/sync?start=1";
+    if (full) path += L"&full=1";
+    if (autoSync) path += L"&auto=1";
     const std::string resp = httpGetLocalUtf8(bridgePort, path, timeoutMs, bridgeKey, &httpStatus, true);
     return parseVkSyncInfo(resp, httpStatus);
 }

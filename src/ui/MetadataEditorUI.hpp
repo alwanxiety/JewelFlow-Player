@@ -20,6 +20,7 @@
 
 extern bool g_showTrackEditor;
 extern int g_trackEditorIndex;
+extern int g_trackEditorVkIndex;
 extern char g_editorUrl[2048];
 extern std::string g_editorLyrics;
 extern std::wstring g_editorCoverPath;
@@ -70,6 +71,8 @@ void loadEditorCoverPreview(const std::wstring& path);
 std::wstring chooseEditorImageFile(HWND hwnd);
 std::wstring chooseVkSessionFile(HWND hwnd);
 void openTrackEditor(int idx);
+void openVkTrackEditor(int vkIndex);
+void saveEditorVkTrackNames(int vkIndex);
 std::string serializeLyricsLrc(const LyricsResult& result);
 void startEditorUrlFetch(const std::string& url, int trackIdx);
 void stopPlaybackForEditorTagging(int trackIdx, AudioEngine& audio);

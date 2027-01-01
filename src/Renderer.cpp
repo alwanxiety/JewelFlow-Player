@@ -4,6 +4,7 @@
 #include "CoverTextureCache.hpp"
 #include "PlaybackLogic.hpp"
 #include "StoragePaths.hpp"
+#include "WinterEffects.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <cmath>
@@ -2106,6 +2107,72 @@ float Renderer::getShelfLineScreenY() const {
     return (1.0f - (clip.y / clip.w * 0.5f + 0.5f)) * static_cast<float>(m_height);
 }
 
+float Renderer::overviewVisualScroll(float shelfScroll, int slotCount, float rowY, float pushZ,
+                                     float overviewV, float rightMargin, float leftMargin) const {
+    if (m_width <= 0 || m_height <= 0 || slotCount <= 1 || overviewV <= 0.001f) return shelfScroll;
+    const float maxScroll = (static_cast<float>(slotCount) - 1.0f) * kSpacing;
+    if (maxScroll <= 0.001f) return shelfScroll;
+    const float progress = std::clamp(shelfScroll / maxScroll, 0.0f, 1.0f);
+    const float near = std::clamp((progress - 0.72f) / 0.28f, 0.0f, 1.0f);
+    const float proximity = near * near * (3.0f - 2.0f * near);
+    if (proximity <= 0.001f) return shelfScroll;
+    const float v = std::clamp(overviewV, 0.0f, 1.0f);
+    const float viewFactor = v * v * (3.0f - 2.0f * v);
+    if (viewFactor <= 0.001f) return shelfScroll;
+
+    const auto boxScreenBounds = [&](float xPos, float& outMinX, float& outMaxX) {
+        glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(xPos, rowY, pushZ));
+        model = glm::rotate(model, glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        const glm::mat4 mvp = m_proj * m_view * model;
+        float minX = 1.0e30f;
+        float maxX = -1.0e30f;
+        bool valid = false;
+        const float ys[2] = {-kBoxH * 0.5f, kBoxH * 0.5f};
+        const float zs[2] = {-kBoxD * 0.5f, kBoxD * 0.5f};
+        for (const float x : {0.0f, kBoxW}) {
+            for (const float y : ys) {
+                for (const float z : zs) {
+                    const glm::vec4 clip = mvp * glm::vec4(x, y, z, 1.0f);
+                    // Boxes far to the left can fall behind the overview camera plane;
+                    // their perspective division is not a valid screen position.
+                    if (clip.w <= 1.0e-4f) continue;
+                    const float sx = (clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(m_width);
+                    minX = (std::min)(minX, sx);
+                    maxX = (std::max)(maxX, sx);
+                    valid = true;
+                }
+            }
+        }
+        outMinX = minX;
+        outMaxX = maxX;
+        return valid;
+    };
+
+    const float firstSlotX = kStartX - shelfScroll;
+    float naturalFirstMinX = 0.0f, naturalFirstMaxX = 0.0f;
+    const bool naturalFirstValid = boxScreenBounds(firstSlotX, naturalFirstMinX, naturalFirstMaxX);
+    // Short rows that already fit at their stored scroll stay in place instead of jumping right.
+    if (naturalFirstValid && naturalFirstMinX > leftMargin) return shelfScroll;
+
+    const float lastSlotX = kStartX + (static_cast<float>(slotCount) - 1.0f) * kSpacing - shelfScroll;
+    const float targetRight = static_cast<float>(m_width) - rightMargin;
+    const auto rightEdgeForShift = [&](float delta) {
+        float minX = 0.0f, maxX = 0.0f;
+        if (!boxScreenBounds(lastSlotX + delta, minX, maxX)) return targetRight;
+        return maxX;
+    };
+    float delta = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float r0 = rightEdgeForShift(delta);
+        const float r1 = rightEdgeForShift(delta + 0.25f);
+        const float slope = (r1 - r0) / 0.25f;
+        if (std::abs(slope) < 1.0e-4f) break;
+        delta = (std::max)(0.0f, delta + (targetRight - r0) / slope);
+    }
+    delta *= proximity * viewFactor;
+    return shelfScroll - delta;
+}
+
 glm::vec4 Renderer::getRowScreenRect(const ShelfRowView& row) const {
     if (m_width <= 0 || m_height <= 0 || !row.playlist || !row.visibleIndices) return glm::vec4(0.0f);
     const auto& visible = *row.visibleIndices;
@@ -2331,6 +2398,7 @@ void Renderer::renderShelf(const std::vector<TrackData>& playlist,
     glBindVertexArray(m_bgVAO);
     glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
     if (profiler) profiler->draw(2);
+    if (WinterEffects::instance().renderBackdropSnow(m_width, m_height) && profiler) profiler->draw(160);
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);

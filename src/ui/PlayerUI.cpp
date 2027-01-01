@@ -58,6 +58,7 @@
 #include "CoverFetcher.hpp"
 #include "CoverTextureCache.hpp"
 #include "Renderer.hpp"
+#include "WinterEffects.hpp"
 #include "RenderProfiler.hpp"
 #include "SmtcManager.hpp"
 #include "YandexMusicManager.hpp"
@@ -537,7 +538,7 @@ void drawPlayerDock(const DockUIContext& ctx) {
             const float btnGap = 6.0f * dockScale;
             const float totalBtnsW = secBtnSz * 5.0f + mainBtnSz + btnGap * 5.0f;
             const float textX = coverX + coverSz + 16.0f * dockScale;
-            const float textRight = centerAxisX - totalBtnsW * 0.5f - 10.0f * dockScale;
+            const float textRight = centerAxisX - 180.0f * dockScale;
             auto drawTrackLine = [&](const std::string& text, float x, float centerY, const ImVec4& color) {
                 if (x >= textRight || text.empty()) return;
                 const float right = std::floor(winPos.x + textRight);
@@ -691,6 +692,29 @@ void drawPlayerDock(const DockUIContext& ctx) {
 
             ImGui::End();
             ImGui::PopStyleColor(3);
+        }
+        if (dockVisible && WinterEffects::instance().isVisible()) {
+            const float capTop = 17.0f * dockScale;
+            const float capHeight = 25.0f * dockScale;
+            ImGui::SetNextWindowPos(ImVec2(dockX, dockY - capTop), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(dockW, capHeight), ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            ImGui::Begin("##DockSnowCap", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
+                         ImGuiWindowFlags_NoBringToFrontOnFocus);
+            float capBrightness = 1.0f;
+            if (g_lyricsInspectMode || g_inspectProgress > 0.001f) {
+                const float sceneFocus = Animation::smoothStep(std::clamp(
+                    0.72f * g_inspectProgress + 0.28f * g_lyricsWindowProgress, 0.0f, 1.0f));
+                capBrightness = 1.0f - 0.14f * sceneFocus;
+            }
+            WinterEffects::instance().drawDockSnowCaps(
+                ImGui::GetWindowDrawList(), dockX, dockY, dockW, dockH, dockScale, hudAlpha, capBrightness);
+            ImGui::End();
+            ImGui::PopStyleVar();
         }
 }
 

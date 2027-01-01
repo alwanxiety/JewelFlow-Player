@@ -4,6 +4,7 @@
 #include "Animation.hpp"
 #include "FramePacing.hpp"
 #include "FrameDiagnostics.hpp"
+#include "WinterEffects.hpp"
 #include "LyricsFetcher.hpp"
 #include "CoverFetcher.hpp"
 #include "Metadata.hpp"
@@ -2003,6 +2004,51 @@ int main(int argc, char** argv) {
         CHECK(s.low1Fps > 0.0 && s.low01Fps > 0.0);
         CHECK(std::abs(s.avgCpuMs - 1.0) < 0.001);
         CHECK(std::abs(s.avgGpuMs - 2.0) < 0.001);
+    }
+
+    {
+        using namespace WinterTheme;
+        CHECK(isWinterDate(12));
+        CHECK(isWinterDate(1));
+        CHECK(isWinterDate(2));
+        CHECK(!isWinterDate(3));
+        CHECK(!isWinterDate(11));
+        CHECK(!evaluate(2026, 11, 30, -1, 0).enabled);
+        CHECK(evaluate(2026, 12, 1, -1, 0).enabled);
+        CHECK(evaluate(2027, 1, 15, -1, 0).enabled);
+        CHECK(evaluate(2028, 2, 29, -1, 0).enabled);
+        CHECK(!evaluate(2028, 3, 1, -1, 0).enabled);
+        CHECK(nextBoundaryKey(2026, 12, 1) == 20270301);
+        CHECK(nextBoundaryKey(2027, 1, 15) == 20270301);
+        CHECK(nextBoundaryKey(2027, 2, 28) == 20270301);
+        CHECK(nextBoundaryKey(2027, 3, 1) == 20271201);
+        CHECK(nextBoundaryKey(2027, 11, 30) == 20271201);
+
+        int ov = -1, bd = 0;
+        makeManualChoice(false, 2026, 12, 15, ov, bd);
+        CHECK(ov == 0 && bd == 20270301);
+        auto e = evaluate(2027, 2, 28, ov, bd);
+        CHECK(e.overrideActive && !e.enabled);
+        e = evaluate(2027, 3, 1, ov, bd);
+        CHECK(!e.overrideActive && !e.enabled);
+        makeManualChoice(true, 2027, 7, 15, ov, bd);
+        CHECK(ov == 1 && bd == 20271201);
+        e = evaluate(2027, 11, 30, ov, bd);
+        CHECK(e.overrideActive && e.enabled);
+        e = evaluate(2027, 12, 1, ov, bd);
+        CHECK(!e.overrideActive && e.enabled);
+        // Missed seasonal boundary while the app was closed.
+        makeManualChoice(false, 2026, 12, 15, ov, bd);
+        e = evaluate(2027, 12, 10, ov, bd);
+        CHECK(!e.overrideActive && e.enabled);
+        makeManualChoice(true, 2026, 7, 15, ov, bd);
+        e = evaluate(2027, 3, 1, ov, bd);
+        CHECK(!e.overrideActive && !e.enabled);
+        // Leap day override expiration.
+        e = evaluate(2028, 2, 29, 0, 20280301);
+        CHECK(e.overrideActive && !e.enabled);
+        e = evaluate(2028, 3, 1, 0, 20280301);
+        CHECK(!e.overrideActive && !e.enabled);
     }
 
     if (g_failures == 0) {

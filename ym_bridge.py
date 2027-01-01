@@ -1330,8 +1330,9 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
         if path == "/vk/library/sync":
             start = query.get("start", ["0"])[0].strip().lower() in ("1", "true", "yes")
             full = query.get("full", ["0"])[0].strip().lower() in ("1", "true", "yes")
+            auto = query.get("auto", ["0"])[0].strip().lower() in ("1", "true", "yes")
             try:
-                state = (VK_SERVICE.start_library_sync(full=full) if start
+                state = (VK_SERVICE.start_library_sync(full=full, auto=auto) if start
                          else VK_SERVICE.library_sync_status())
                 self.send_json(state)
             except VKServiceError as exc:

@@ -366,7 +366,7 @@ static void trimBadgeCache() {
 
 // Запрашивает обложки на один кадр вперёд. Активные боксы обслуживаются первыми.
 bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rouletteIdx,
-                           float viewScale, float cullBleed) {
+                           float viewScale, float cullBleed, float shelfScrollOverride) {
     ++g_keepGen;
     if (g_keepGen == 0) {
         std::fill(g_keepStamp.begin(), g_keepStamp.end(), 0u);
@@ -399,8 +399,9 @@ bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rou
         const float minCullX = -halfW - 1.45f - std::max(0.0f, cullBleed);
         const float maxCullX = halfW + 0.40f + std::max(0.0f, cullBleed);
 
-        int first = static_cast<int>(std::floor((minCullX + g_shelfScroll - kShelfStartX) / kSpacing)) - 2;
-        int last  = static_cast<int>(std::ceil((maxCullX + g_shelfScroll - kShelfStartX) / kSpacing)) + 2;
+        const float visualScroll = shelfScrollOverride >= 0.0f ? shelfScrollOverride : g_shelfScroll;
+        int first = static_cast<int>(std::floor((minCullX + visualScroll - kShelfStartX) / kSpacing)) - 2;
+        int last  = static_cast<int>(std::ceil((maxCullX + visualScroll - kShelfStartX) / kSpacing)) + 2;
         first = std::max(0, first);
         last = std::min(static_cast<int>(g_visibleIndices.size()) - 1, last);
 
@@ -435,6 +436,17 @@ bool ensureDockActiveTexture(int activeIdx) {
         g_coverTextures.update(paths);
         updateTrackAccent(activeIdx);
     }
+    return g_coverTextures.hasPendingWork();
+}
+
+bool ensureEditorCoverTexture() {
+    if (!g_showTrackEditor || g_editorCoverPath.empty()) return false;
+    const std::wstring_view paths[1] = { std::wstring_view(g_editorCoverPath) };
+    g_coverTextures.update(paths);
+    g_editorCoverTex = g_coverTextures.textureFor(std::wstring_view(g_editorCoverPath));
+    const auto [width, height] = g_coverTextures.sourceSize(g_editorCoverPath);
+    g_editorCoverW = width;
+    g_editorCoverH = height;
     return g_coverTextures.hasPendingWork();
 }
 
@@ -515,6 +527,18 @@ static bool applyDownloadedMetadata(TrackData& track, const YmCompletedDownload&
     if (!download.album.empty() && track.album.empty()) {
         track.album = download.album;
         changed = true;
+    }
+    std::string overrideTitle;
+    std::string overrideArtist;
+    if (ShelfSystem::lookupVkMetadataOverride(download.trackId, overrideTitle, overrideArtist)) {
+        if (!overrideTitle.empty() && track.title != overrideTitle) {
+            track.title = overrideTitle;
+            changed = true;
+        }
+        if (!overrideArtist.empty() && track.artist != overrideArtist) {
+            track.artist = overrideArtist;
+            changed = true;
+        }
     }
     if (changed) {
         track.searchKeyLower = MetadataParser::toLowerWide(

@@ -142,7 +142,6 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImGui::PushFont(settingsFont ? settingsFont : ImGui::GetFont());
                 ImGui::PushStyleVar(ImGuiStyleVar_Alpha, contentAlpha);
                 ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * uiScale, 12.0f * uiScale));
                 ImGui::PushStyleColor(ImGuiCol_Text, ink);
                 ImGui::PushClipRect(start, end, true);
                 ImGui::SetCursorPos(ImVec2(pageLeft, 20.0f * uiScale + contentOffset));
@@ -352,12 +351,21 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 };
 
                 category("Интерфейс");
-                if (settingsToggle("Светлая тема", nullptr, "##LightThemeToggle", g_lightTheme)) {
+                if (settingsToggle("Светлая тема", "Переключает оформление плеера между тёмной и светлой темой.", "##LightThemeToggle", g_lightTheme)) {
                     g_screenBlur.reusable = false;
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
-                if (settingsToggle("Жирный шрифт интерфейса", nullptr, "##BoldToggle", g_boldInterfaceFont)) {
+                if (settingsToggle("Жирный шрифт интерфейса", "Использует более плотное начертание для надписей в интерфейсе.", "##BoldToggle", g_boldInterfaceFont)) {
+                    saveSettingsToDisk(audio);
+                    lastActiveTime = now;
+                }
+                bool winterOn = g_winterThemeEnabled;
+                if (settingsToggle("Зимняя тема",
+                                   "Снежные шапки на панели воспроизведения, гирлянда на поиске и снегопад. Автоматически включается с 1 декабря по 1 марта.",
+                                   "##WinterThemeToggle", winterOn)) {
+                    setWinterThemeManualChoice(winterOn);
+                    g_screenBlur.reusable = false;
                     saveSettingsToDisk(audio);
                     lastActiveTime = now;
                 }
@@ -461,7 +469,6 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     ImGui::PopStyleVar(7);
                     ImGui::PopStyleColor();
                     ImGui::PopStyleColor(4);
-                    ImGui::PopStyleVar();
                 }
 
                 category("Графика");
@@ -483,10 +490,12 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImVec4 field = ImLerp(matte, island, island.w);
                 field.w = 1.0f; // Match the island over the settings surface without showing controls through the menu.
                 const ImVec4 hover = ImLerp(field, ink, 0.09f);
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * uiScale, 8.0f * uiScale));
-                settingsRow("Сглаживание сцены", nullptr, inlineAA ? comboWidth : 0.0f);
+                settingsRow("Сглаживание сцены",
+                            "Смягчает края объектов. 2x MSAA даёт лучшее качество, FXAA работает быстрее.",
+                            inlineAA ? comboWidth : 0.0f);
                 if (!inlineAA)
                     ImGui::SetCursorPosX(contentRight - comboWidth);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * uiScale, 8.0f * uiScale));
                 ImGui::PushStyleColor(ImGuiCol_Button, field);
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hover);
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, hover);
@@ -561,7 +570,6 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                 ImGui::PopStyleVar(7);
                 ImGui::PopStyleColor();
                 ImGui::PopStyleColor(4);
-                ImGui::PopStyleVar();
                 {
                     constexpr const char* fpsLabels[] = {"Авто", "144", "120", "75", "60"};
                     constexpr int fpsValues[] = {0, 144, 120, 75, 60};
@@ -582,10 +590,12 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     ImVec4 fpsField = ImLerp(fpsMatte, fpsIsland, fpsIsland.w);
                     fpsField.w = 1.0f;
                     const ImVec4 fpsHover = ImLerp(fpsField, ink, 0.09f);
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * uiScale, 8.0f * uiScale));
-                    settingsRow("Максимальный FPS", nullptr, inlineFps ? fpsComboWidth : 0.0f);
+                    settingsRow("Максимальный FPS",
+                                "Ограничивает частоту кадров для снижения нагрузки. «Авто» подбирает режим автоматически.",
+                                inlineFps ? fpsComboWidth : 0.0f);
                     if (!inlineFps)
                         ImGui::SetCursorPosX(contentRight - fpsComboWidth);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * uiScale, 8.0f * uiScale));
                     ImGui::PushStyleColor(ImGuiCol_Button, fpsField);
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fpsHover);
                     ImGui::PushStyleColor(ImGuiCol_ButtonActive, fpsHover);
@@ -599,6 +609,12 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                         const ImVec2 textPos(row.Min.x + ImGui::GetStyle().FramePadding.x,
                             row.GetCenter().y - ImGui::GetTextLineHeight() * 0.5f - 1.0f);
                         ImGui::RenderTextClipped(textPos, row.Max, fpsPreview, nullptr, nullptr, ImVec2(0, 0), &row);
+                        if (fpsComboWidth >= 100.0f * uiScale) {
+                            for (int i = 0; i < 3; ++i)
+                                ImGui::GetWindowDrawList()->AddCircleFilled(
+                                    ImVec2(row.Max.x - 24.0f * uiScale + 5.0f * uiScale * i, row.GetCenter().y),
+                                    1.35f * uiScale, ImGui::GetColorU32(muted));
+                        }
                         return pressed;
                     };
                     if (drawFpsButton(fpsComboWidth))
@@ -652,7 +668,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
                     ImGui::PopStyleColor(4);
                 }
                 bool reflOn = renderer.isReflectionsEnabled();
-                if (settingsToggle("Отражения под боксами", nullptr, "##ReflToggle", reflOn)) {
+                if (settingsToggle("Отражения под боксами", "Показывает отражения боксов на поверхности полки.", "##ReflToggle", reflOn)) {
                     renderer.setReflectionsEnabled(reflOn);
                     g_savedReflections = reflOn;
                     saveSettingsToDisk(audio);
@@ -1090,7 +1106,7 @@ void drawSettingsScreen(const SettingsUIContext& ctx) {
 
                 ImGui::PopClipRect();
                 ImGui::PopStyleColor();
-                ImGui::PopStyleVar(3);
+                ImGui::PopStyleVar(2);
                 ImGui::PopFont();
             } else {
                 s_accountsScrollReady = false;

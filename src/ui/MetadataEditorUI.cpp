@@ -64,6 +64,7 @@
 #include "YandexMusicManager.hpp"
 #include "Logger.hpp"
 #include "ApplicationState.hpp"
+#include "ShelfSystem.hpp"
 #include "ui/UIComponents.hpp"
 
 
@@ -87,6 +88,7 @@ void invalidateTrackBadge(int idx);
 // ------------------ РЕДАКТОР ТРЕКА (ОБЛОЖКА / ТЕКСТ) ------------------
 bool g_showTrackEditor = false;
 int g_trackEditorIndex = -1;
+int g_trackEditorVkIndex = -1;
 char g_editorUrl[2048] = {0};
 std::string g_editorLyrics;
 std::wstring g_editorCoverPath;
@@ -192,11 +194,41 @@ char g_editorTitle[1024]{};
 char g_editorArtist[1024]{};
 std::optional<std::tuple<std::wstring, std::string, std::string>> g_editorMetadataApplied;
 
+static std::string readEditorSidecarLyrics(const std::wstring& audioPath) {
+    if (audioPath.empty()) return {};
+    std::error_code ec;
+    fs::path lrcPath(audioPath);
+    lrcPath.replace_extension(L".lrc");
+    if (!fs::is_regular_file(lrcPath, ec)) return {};
+    std::ifstream in(lrcPath, std::ios::binary);
+    if (!in.is_open()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+static int findLocalTrackIndexForVkId(const std::string& id) {
+    if (id.empty()) return -1;
+    const auto check = [&](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return false;
+        const std::string stem = MetadataParser::wideToUtf8(
+            fs::path(g_playlist[idx].widePath).stem().wstring());
+        return stem == id;
+    };
+    auto it = g_yandexTrackIndices.find(id);
+    if (it != g_yandexTrackIndices.end() && check(it->second)) return it->second;
+    for (int i = 0; i < static_cast<int>(g_playlist.size()); ++i) {
+        if (check(i)) return i;
+    }
+    return -1;
+}
+
 void openTrackEditor(int idx) {
     if (idx < 0 || idx >= static_cast<int>(g_playlist.size())) return;
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
         g_trackEditorIndex = idx;
+        g_trackEditorVkIndex = -1;
         ++g_editorOpenGeneration;
         ++g_editorFetchGeneration;
         g_editorInitialLyricsResult = LyricsResult{};
@@ -212,14 +244,37 @@ void openTrackEditor(int idx) {
     ++g_editorReadGeneration;
     g_editorLyricsToRead.clear();
     const auto cached = g_lyricsFetcher.getLyrics(tr.widePath);
-    if (cached->status == LyricsStatus::FoundSynced || cached->status == LyricsStatus::FoundPlain) {
+    if (cached && (cached->status == LyricsStatus::FoundSynced || cached->status == LyricsStatus::FoundPlain)) {
         current = cached->plainText;
         g_editorInitialLyricsResult = *cached;
         g_editorInitialLyricsText = current;
-    } else if (tr.hasEmbeddedLyrics) {
-        g_editorLyricsToRead = tr.widePath;
+    }
+    if (current.empty()) {
+        LyricsResult diskResult;
+        if (LyricsFetcher::loadFromDiskCache(tr.widePath, diskResult) &&
+            (diskResult.status == LyricsStatus::FoundSynced || diskResult.status == LyricsStatus::FoundPlain)) {
+            current = diskResult.plainText;
+            g_editorInitialLyricsResult = diskResult;
+            g_editorInitialLyricsText = current;
+        }
+    }
+    if (current.empty()) {
+        std::string sidecar = readEditorSidecarLyrics(tr.widePath);
+        if (!sidecar.empty()) {
+            current = sidecar;
+            LyricsResult parsed = LyricsFetcher::parseRawLyrics(sidecar, "LOCAL LRC");
+            if (parsed.status == LyricsStatus::FoundSynced || parsed.status == LyricsStatus::FoundPlain) {
+                g_editorInitialLyricsResult = std::move(parsed);
+                g_editorInitialLyricsText = current;
+            }
+        }
     }
     g_editorLyrics = current;
+    std::error_code fileEc;
+    const bool localFileExists = fs::is_regular_file(tr.widePath, fileEc);
+    if (g_editorLyrics.empty() && (tr.hasEmbeddedLyrics || localFileExists)) {
+        g_editorLyricsToRead = tr.widePath;
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
@@ -240,6 +295,71 @@ void openTrackEditor(int idx) {
     g_editorClosing = false;
     g_editorAnim = 0.0f;
     g_showTrackEditor = true;
+}
+
+void openVkTrackEditor(int vkIndex) {
+    auto& tracks = ShelfSystem::vkTracks();
+    if (vkIndex < 0 || vkIndex >= static_cast<int>(tracks.size())) return;
+    const std::string id = tracks[vkIndex].id;
+    const int localIndex = findLocalTrackIndexForVkId(id);
+    if (localIndex >= 0) {
+        openTrackEditor(localIndex);
+        if (g_editorCoverPath.empty()) {
+            const std::wstring cachedCover = ShelfSystem::vkLocalCoverPath(vkIndex);
+            if (!cachedCover.empty()) loadEditorCoverPreview(cachedCover);
+        }
+        return;
+    }
+    const std::string title = tracks[vkIndex].title;
+    const std::string artist = tracks[vkIndex].artist;
+    {
+        std::lock_guard<std::mutex> lock(g_editorMutex);
+        g_trackEditorIndex = -1;
+        g_trackEditorVkIndex = vkIndex;
+        ++g_editorOpenGeneration;
+        ++g_editorFetchGeneration;
+        g_editorInitialLyricsResult = LyricsResult{};
+        g_editorInitialLyricsText.clear();
+        g_editorLyricsApplyResult = LyricsResult{};
+        g_editorFetchDone = false;
+        g_editorFetchDoneTrack = -1;
+        g_editorFetchedResult = LyricsResult{};
+        g_editorFetchedResultPending = LyricsResult{};
+        g_editorCoverApplyPending = false;
+        g_editorCoverApplyTrackPath.clear();
+        g_editorLyricsApplyPending = false;
+        g_editorLyricsApplyTrackPath.clear();
+    }
+    g_editorUrl[0] = '\0';
+    strncpy_s(g_editorTitle, sizeof(g_editorTitle), title.c_str(), _TRUNCATE);
+    strncpy_s(g_editorArtist, sizeof(g_editorArtist), artist.c_str(), _TRUNCATE);
+    ++g_editorReadGeneration;
+    g_editorLyricsToRead.clear();
+    g_editorLyrics.clear();
+    g_editorFetchedDisplay.clear();
+    loadEditorCoverPreview(ShelfSystem::vkLocalCoverPath(vkIndex));
+    {
+        std::lock_guard<std::mutex> lock(g_editorMutex);
+        g_editorBusy = false;
+        g_editorStatus = "Трек не скачан — можно изменить название и исполнителя";
+        g_editorStatusOk = true;
+    }
+    g_editorClosing = false;
+    g_editorAnim = 0.0f;
+    g_showTrackEditor = true;
+}
+
+void saveEditorVkTrackNames(int vkIndex) {
+    auto& tracks = ShelfSystem::vkTracks();
+    if (vkIndex < 0 || vkIndex >= static_cast<int>(tracks.size())) return;
+    const std::string title(g_editorTitle);
+    const std::string artist(g_editorArtist);
+    if (title.find_first_not_of(" \t") == std::string::npos ||
+        artist.find_first_not_of(" \t") == std::string::npos) {
+        return;
+    }
+    ShelfSystem::updateVkTrackMetadata(vkIndex, title, artist);
+    setEditorStatusLocked("Название и исполнитель сохранены", true);
 }
 
 // Переводит найденный караоке-результат в обычный LRC для вшивания в теги.
@@ -534,6 +654,14 @@ void processEditorJobs(AudioEngine& audio) {
             if (g_showTrackEditor && g_editorReadingGeneration == g_editorReadGeneration &&
                 g_editorLyrics.empty() && g_editorFetchedDisplay.empty()) {
                 g_editorLyrics = text;
+                if (!text.empty()) {
+                    LyricsResult parsed = LyricsFetcher::parseRawLyrics(text, "AUDIO TAG");
+                    if (parsed.status == LyricsStatus::FoundSynced ||
+                        parsed.status == LyricsStatus::FoundPlain) {
+                        g_editorInitialLyricsResult = std::move(parsed);
+                        g_editorInitialLyricsText = g_editorLyrics;
+                    }
+                }
             }
         } catch (const std::exception&) {
             // Metadata read failures leave the editable field available.
@@ -589,6 +717,7 @@ void processEditorJobs(AudioEngine& audio) {
             track.searchKeyLower = MetadataParser::toLowerWide(
                 MetadataParser::utf8ToWide(title + " " + artist + " " + track.album));
             invalidateTrackBadge(index);
+            ShelfSystem::syncVkMetadataFromLocalTrack(index);
             g_searchDirty = true;
         }
     }
@@ -613,11 +742,12 @@ void processEditorJobs(AudioEngine& audio) {
         tr.coverImagePath = coverPath;
         tr.hasRealCover = true;
         g_coverTextures.invalidate(coverPath);
+        ShelfSystem::syncVkCoverFromLocalTrack(coverIdx, coverPath);
 
         if (coverIdx == g_activePlayingTrack) {
             SmtcManager::instance().updateTrack(tr.title, tr.artist, tr.album, tr.coverImagePath);
         }
-        if (coverIdx == g_trackEditorIndex && g_editorCoverTex == 0) {
+        if (coverIdx == g_trackEditorIndex) {
             loadEditorCoverPreview(coverPath);
         }
     }

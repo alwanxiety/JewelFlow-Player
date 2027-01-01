@@ -38,8 +38,10 @@ void addPathOrDirectory(const std::filesystem::path& p);
 bool pollLibraryLoader(AudioEngine& audio, double now);
 bool rebuildVisibleIndicesIfNeeded();
 bool ensureVisibleTextures(int w, int h, int activeIdx, int selectedIdx, int rouletteIdx,
-                           float viewScale = 1.0f, float cullBleed = 0.0f);
+                           float viewScale = 1.0f, float cullBleed = 0.0f,
+                           float shelfScrollOverride = -1.0f);
 bool ensureDockActiveTexture(int activeIdx);
+bool ensureEditorCoverTexture();
 bool applyFetchedCover(const CoverResult& item, double now, double& lastActiveTime);
 void invalidateTrackBadge(int idx);
 void reindexPlaylist();
