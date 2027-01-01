@@ -381,7 +381,8 @@ static std::vector<std::string> extractJsonObjectArrayField(const std::string& j
                     if (depth == 0 && objStart != std::string::npos) {
                         objects.push_back(json.substr(objStart, i - objStart + 1));
                         objStart = std::string::npos;
-                        if (objects.size() >= 512) break;
+                        // Batch cache export can legitimately contain 10k+ items.
+                        if (objects.size() >= 200000) break;
                     }
                 }
             } else if (c == ']' && depth == 0) {
@@ -621,6 +622,7 @@ struct YandexMusicManager::Impl {
     std::string vkAuthMessage;
     std::atomic<bool> isVkAuthBusy{false};
     std::atomic<bool> isVkSessionExpired{false};
+    std::atomic<bool> isVkAuthStateKnown{false};
     std::atomic<uint64_t> authEpoch{0};
     std::atomic<uint64_t> vkAuthEpoch{0};
     std::atomic<long long> vkCooldownUntilMs{0};
@@ -768,6 +770,19 @@ struct YandexMusicManager::Impl {
             helperArg = L" --helper-sha256 " + MetadataParser::utf8ToWide(helperHash);
         }
 
+        // Test hook: allow an isolated local mock bridge executable for integration tests.
+        wchar_t* bridgeOverrideRaw = nullptr;
+        if (_wdupenv_s(&bridgeOverrideRaw, nullptr, L"JEWELFLOW_BRIDGE_EXE") == 0 && bridgeOverrideRaw) {
+            const fs::path overridePath(bridgeOverrideRaw);
+            free(bridgeOverrideRaw);
+            std::error_code overrideEc;
+            if (!overridePath.empty() && fs::is_regular_file(overridePath, overrideEc)) {
+                std::wstring cmdLine = L"\"" + overridePath.wstring() + L"\" --port " +
+                                       std::to_wstring(bridgePort) + L" --portable-data" + helperArg;
+                if (spawnBridge(cmdLine, dirArg)) return;
+            }
+        }
+
         // 1. Приоритет №1: Автономный скомпилированный бинарник ym_bridge.exe
         // (содержит всё окружение и библиотеки yandex-music, не требует установленного Python у пользователя)
         fs::path bridgeExe = (runtimeDir.empty() ? exeDir : runtimeDir) / "ym_bridge.exe";
@@ -835,16 +850,16 @@ struct YandexMusicManager::Impl {
         const uint64_t vkEpoch = vkAuthEpoch.load();
         std::string json = httpGetLocalUtf8(bridgePort, L"/status", 100, bridgeKey);
         if (!json.empty()) {
-            isBridgeRunning.store(true);
-            bool auth = extractJsonBool(json, "authenticated");
-            std::string user = extractJsonString(json, "user");
-            bool vkAuth = extractJsonBool(json, "vk_authenticated");
+            const bool auth = extractJsonBool(json, "authenticated");
+            const std::string user = extractJsonString(json, "user");
+            const bool vkAuth = extractJsonBool(json, "vk_authenticated");
             const int vkAccount = extractJsonInt(json, "vk_account_id");
-            std::string vkUser = extractJsonString(json, "vk_user");
-            std::string vkMessage = extractJsonString(json, "vk_message");
-            bool vkBusy = extractJsonBool(json, "vk_busy");
-            bool vkExpired = extractJsonBool(json, "vk_session_expired");
+            const std::string vkUser = extractJsonString(json, "vk_user");
+            const std::string vkMessage = extractJsonString(json, "vk_message");
+            const bool vkBusy = extractJsonBool(json, "vk_busy");
+            const bool vkExpired = extractJsonBool(json, "vk_session_expired");
             const double vkRetryAfter = extractJsonDouble(json, "vk_retry_after");
+            bool vkApplied = false;
             {
                 std::lock_guard<std::mutex> lock(authMutex);
                 if (authEpoch.load() == epoch) {
@@ -863,6 +878,7 @@ struct YandexMusicManager::Impl {
                     vkAuthMessage = vkMessage;
                     isVkAuthBusy = vkBusy;
                     isVkSessionExpired = vkExpired;
+                    vkApplied = true;
                     if (vkRetryAfter > 0.0) {
                         const long long untilMs = steadyNowMs() +
                             static_cast<long long>(vkRetryAfter * 1000.0);
@@ -870,6 +886,10 @@ struct YandexMusicManager::Impl {
                     }
                 }
             }
+            // Publish readiness only after auth fields are visible to readers.
+            isVkAuthStateKnown.store(true);
+            isBridgeRunning.store(true);
+            (void)vkApplied;
         }
     }
 };
@@ -997,6 +1017,10 @@ bool YandexMusicManager::isVkAuthBusy() const {
 
 bool YandexMusicManager::isVkSessionExpired() const {
     return m_impl ? m_impl->isVkSessionExpired.load() : false;
+}
+
+bool YandexMusicManager::isVkAuthStateKnown() const {
+    return m_impl ? m_impl->isVkAuthStateKnown.load() : false;
 }
 
 void YandexMusicManager::importVkSessionAsync(const std::wstring& sessionPath,
@@ -1660,26 +1684,10 @@ std::vector<YmCompletedDownload> YandexMusicManager::pollCompletedDownloads() {
     return result;
 }
 
-YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bool allowNetwork, int timeoutMs) {
+static YmVkLibraryPage parseVkLibraryPagePayload(const std::string& resp, int httpStatus,
+                                                 int defaultOffset, int defaultLimit) {
     YmVkLibraryPage page;
-    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
-        page.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
-        return page;
-    }
-
-    const int bridgePort = m_impl->bridgePort;
-    const std::wstring bridgeKey = m_impl->bridgeKey;
-    std::wstring path = L"/vk/library/page?offset=" + std::to_wstring(offset) +
-                        L"&limit=" + std::to_wstring(limit);
-    if (!allowNetwork) path += L"&cache_only=1";
-
-    int httpStatus = 0;
-    const std::string resp = httpGetLocalUtf8(bridgePort, path, timeoutMs, bridgeKey, &httpStatus, true);
     page.httpStatus = httpStatus;
-    if (resp.empty()) {
-        page.error = "Нет ответа от локального моста VK";
-        return page;
-    }
 
     const std::string status = extractJsonString(resp, "status");
     const std::string errorField = extractJsonString(resp, "error");
@@ -1712,8 +1720,8 @@ YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bo
     }
 
     int parsed = 0;
-    page.offset = extractJsonNullableInt(resp, "offset", parsed) ? parsed : offset;
-    page.limit = extractJsonNullableInt(resp, "limit", parsed) ? parsed : limit;
+    page.offset = extractJsonNullableInt(resp, "offset", parsed) ? parsed : defaultOffset;
+    page.limit = extractJsonNullableInt(resp, "limit", parsed) ? parsed : defaultLimit;
     page.total = extractJsonNullableInt(resp, "total", parsed) ? parsed : -1;
     page.loadedCount = extractJsonInt(resp, "loaded_count");
     page.hasMore = extractJsonBool(resp, "has_more");
@@ -1743,6 +1751,47 @@ YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bo
         page.nextOffset = page.offset + static_cast<int>(page.tracks.size());
     }
     return page;
+}
+
+YmVkLibraryPage YandexMusicManager::fetchVkLibraryPage(int offset, int limit, bool allowNetwork, int timeoutMs) {
+    YmVkLibraryPage page;
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        page.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return page;
+    }
+
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    std::wstring path = L"/vk/library/page?offset=" + std::to_wstring(offset) +
+                        L"&limit=" + std::to_wstring(limit);
+    if (!allowNetwork) path += L"&cache_only=1";
+
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, path, timeoutMs, bridgeKey, &httpStatus, true);
+    if (resp.empty()) {
+        page.httpStatus = httpStatus;
+        page.error = "Нет ответа от локального моста VK";
+        return page;
+    }
+    return parseVkLibraryPagePayload(resp, httpStatus, offset, limit);
+}
+
+YmVkLibraryPage YandexMusicManager::fetchVkLibraryCacheSnapshot(int timeoutMs) {
+    YmVkLibraryPage page;
+    if (!m_impl || !m_impl->isBridgeRunning.load() || m_impl->shutdownRequested.load()) {
+        page.error = (m_impl && m_impl->shutdownRequested.load()) ? "Мост останавливается" : "Мост ещё не запущен";
+        return page;
+    }
+    const int bridgePort = m_impl->bridgePort;
+    const std::wstring bridgeKey = m_impl->bridgeKey;
+    int httpStatus = 0;
+    const std::string resp = httpGetLocalUtf8(bridgePort, L"/vk/library/export", timeoutMs, bridgeKey, &httpStatus, true);
+    if (resp.empty()) {
+        page.httpStatus = httpStatus;
+        page.error = "Нет ответа от локального моста VK";
+        return page;
+    }
+    return parseVkLibraryPagePayload(resp, httpStatus, 0, 100);
 }
 
 YmVkLibrarySyncInfo YandexMusicManager::startVkLibrarySync(int timeoutMs, bool full, bool autoSync) {

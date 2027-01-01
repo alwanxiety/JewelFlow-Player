@@ -196,6 +196,8 @@ void onVkCoverFallbackFailed(const std::wstring& keyWide);
 void syncVkCoverFromLocalTrack(int localIndex, const std::wstring& coverPath);
 void syncVkMetadataFromLocalTrack(int localIndex);
 void updateVkTrackMetadata(int vkIndex, const std::string& title, const std::string& artist);
+bool updateVkTrackMetadataById(const std::string& id, int expectedAccount,
+                               const std::string& title, const std::string& artist);
 bool lookupVkMetadataOverride(const std::string& id, std::string& title, std::string& artist);
 std::wstring vkLocalCoverPath(int vkIndex);
 uint64_t vkBadgeRevision();

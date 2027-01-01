@@ -1327,6 +1327,13 @@ class YmBridgeHandler(BaseHTTPRequestHandler):
                 self.send_json({"status": "error", "message": "Не удалось загрузить библиотеку VK"}, 500)
             return
 
+        if path == "/vk/library/export":
+            try:
+                self.send_json(VK_SERVICE.library_cache_snapshot())
+            except Exception:
+                self.send_json({"status": "error", "message": "Не удалось прочитать локальный кэш VK"}, 500)
+            return
+
         if path == "/vk/library/sync":
             start = query.get("start", ["0"])[0].strip().lower() in ("1", "true", "yes")
             full = query.get("full", ["0"])[0].strip().lower() in ("1", "true", "yes")

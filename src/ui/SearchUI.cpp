@@ -117,6 +117,14 @@ void submitYandexSearch() {
         g_searchAuthFlow.hintSource = SearchSource::VK;
         return;
     }
+    if (g_searchSource == SearchSource::Yandex && !ym.isAuthenticated()) {
+        ym.clearSearchResults();
+        g_searchAuthFlow.hintVisible = true;
+        g_searchAuthFlow.hintService = AuthHintService::Yandex;
+        strncpy_s(g_searchAuthFlow.hintQuery, sizeof(g_searchAuthFlow.hintQuery), g_searchQuery, _TRUNCATE);
+        g_searchAuthFlow.hintSource = SearchSource::Yandex;
+        return;
+    }
     g_searchAuthFlow.hintVisible = false;
     g_searchAuthFlow.hintService = AuthHintService::None;
     g_searchAuthFlow.hintQuery[0] = '\0';

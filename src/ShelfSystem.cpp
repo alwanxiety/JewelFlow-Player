@@ -7,6 +7,8 @@
 #include "YandexMusicManager.hpp"
 #include "StoragePaths.hpp"
 #include "CoverFetcher.hpp"
+#include "LibraryLoader.hpp"
+#include "Telemetry.hpp"
 
 #include <glad/glad.h>
 
@@ -17,8 +19,11 @@
 #include <cstdio>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
+#include <iterator>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -48,6 +53,11 @@ extern CoverTextureCache g_coverTextures;
 
 using ShelfSystem::OverviewPhase;
 using ShelfSystem::OverviewPose;
+
+namespace ShelfSystem {
+void requestVkMetaOverridesLoad(int accountId);
+void processVkMetaOverrideEvents();
+}
 
 namespace {
 
@@ -194,7 +204,18 @@ void restoreVkScrollAnchor(const VkScrollAnchor& anchor, bool wasEmpty) {
     g_vk.targetScroll = std::clamp(g_vk.targetScroll, 0.0f, maxScroll);
 }
 
+uint64_t g_vkVisibleRebuildCount = 0;
+uint64_t g_vkNavOrderBumpCount = 0;
+double g_lastVkStatsDiagAt = 0.0;
+
+void vkDiag(const char* text) {
+    if (!AppTelemetry::instance().enabled()) return;
+    AppTelemetry::instance().diag(text);
+    AppTelemetry::instance().flush();
+}
+
 void rebuildVkVisibleCore(std::string_view query, const VkScrollAnchor& anchor, bool wasEmpty) {
+    ++g_vkVisibleRebuildCount;
     g_vk.savedQuery = std::string(query);
     const std::string effective = (g_activeShelf == ShelfKind::Vk && g_searchSource == SearchSource::Local)
         ? std::string(query) : std::string();
@@ -372,7 +393,24 @@ std::atomic<uint64_t> g_interactionSeq{1};
 std::atomic<uint64_t> g_prefetchSeq{1};
 std::atomic<uint64_t> g_navigationOrderVersion{1};
 std::unordered_map<std::string, ShelfSystem::VkDownloadIntent> g_intents;
-std::unordered_map<std::string, std::pair<std::string, std::string>> g_vkMetaOverrides;
+using VkMetaOverrideMap = std::unordered_map<std::string, std::pair<std::string, std::string>>;
+VkMetaOverrideMap g_vkMetaOverrides;
+int g_vkMetaOverridesAccount = 0;
+bool g_vkMetaOverridesLoaded = false;
+bool g_vkMetaOverridesLoading = false;
+bool g_vkMetaOverridesAttempted = false;
+uint64_t g_vkMetaOverridesLoadGeneration = 0;
+struct VkMetaOverrideLoadResult {
+    int accountId = 0;
+    uint64_t generation = 0;
+    VkMetaOverrideMap overrides;
+    bool ok = false;
+};
+std::mutex g_vkMetaEventMutex;
+std::vector<VkMetaOverrideLoadResult> g_vkMetaLoadResults;
+std::mutex g_vkMetaSaveMutex;
+uint64_t g_vkMetaSaveSeq = 0;
+std::unordered_map<int, uint64_t> g_vkMetaSavedSeq;
 std::unordered_set<std::string> g_failedDownloads;
 std::unordered_set<std::string> g_suppressedErrorIds;
 std::vector<int> g_vkDownloadedPool;
@@ -1090,9 +1128,13 @@ void syncVkAuthState() {
         if (g_vk.accountId != 0 && g_vk.accountId != account) {
             ShelfSystem::resetVkLibrary();
             g_vk.accountId = account;
+            ShelfSystem::requestVkMetaOverridesLoad(account);
             if (g_activeShelf == ShelfKind::Vk) ShelfSystem::ensureVkLibraryLoaded();
         } else if (g_vk.accountId == 0) {
             g_vk.accountId = account;
+            ShelfSystem::requestVkMetaOverridesLoad(account);
+        } else {
+            ShelfSystem::requestVkMetaOverridesLoad(account);
         }
     }
 }
@@ -1133,37 +1175,90 @@ void startVkCacheReload() {
         VkReloadOutcome outcome;
         outcome.generation = gen;
         auto& ym = YandexMusicManager::instance();
-        int offset = 0;
-        for (int guard = 0; guard < 512 && !g_shutdownRequested.load(); ++guard) {
-            const YmVkLibraryPage page = ym.fetchVkLibraryPage(offset, 100, false, 8000);
-            if (!page.error.empty() || !page.errorCode.empty() || page.httpStatus >= 400) {
-                if (offset == 0) outcome.valid = false;
-                break;
+        YmVkLibraryPage page = ym.fetchVkLibraryCacheSnapshot(12000);
+        bool ok = page.error.empty() && page.errorCode.empty() && page.httpStatus < 400 && !page.cacheMiss;
+        if (!ok && page.httpStatus == 404) {
+            // Compatibility fallback for an older bridge without the batch export route.
+            YmVkLibraryPage fallback;
+            int offset = 0;
+            bool complete = true;
+            bool failed = false;
+            for (int guard = 0; guard < 1024 && !g_shutdownRequested.load(); ++guard) {
+                const YmVkLibraryPage part = ym.fetchVkLibraryPage(offset, 100, false, 8000);
+                if (!part.error.empty() || !part.errorCode.empty() || part.httpStatus >= 400 ||
+                    part.cacheMiss || part.tracks.empty()) {
+                    failed = true;
+                    break;
+                }
+                if (part.accountId != 0) {
+                    if (fallback.accountId != 0 && fallback.accountId != part.accountId) {
+                        failed = true;
+                        break;
+                    }
+                    fallback.accountId = part.accountId;
+                }
+                fallback.loadedCount = std::max(fallback.loadedCount, part.loadedCount);
+                fallback.complete = part.complete;
+                complete = complete && part.complete;
+                if (part.total >= 0) fallback.total = part.total;
+                for (const auto& item : part.tracks) {
+                    if (!item.id.empty()) fallback.tracks.push_back(item);
+                }
+                const int next = part.nextOffset > offset ? part.nextOffset
+                    : offset + static_cast<int>(part.tracks.size());
+                if (next <= offset) {
+                    failed = true;
+                    break;
+                }
+                offset = next;
+                if (fallback.loadedCount > 0 && offset >= fallback.loadedCount) break;
+                if (!part.hasMore) break;
             }
-            if (page.cacheMiss) {
-                if (offset == 0) outcome.valid = false;
-                break;
+            if (!failed && fallback.accountId != 0 &&
+                (fallback.loadedCount == 0 ||
+                 static_cast<int>(fallback.tracks.size()) >= fallback.loadedCount)) {
+                fallback.complete = complete;
+                page = std::move(fallback);
+                ok = true;
             }
-            if (page.accountId != 0) outcome.accountId = page.accountId;
-            outcome.loadedCount = page.loadedCount;
+        }
+        if (ok && page.accountId != 0) outcome.accountId = page.accountId;
+        if (ok) {
+            outcome.loadedCount = page.loadedCount > 0 ? page.loadedCount
+                                                       : static_cast<int>(page.tracks.size());
             outcome.complete = page.complete;
             if (page.total >= 0) outcome.total = page.total;
+            if (outcome.complete && outcome.loadedCount > 0 &&
+                static_cast<int>(page.tracks.size()) < outcome.loadedCount) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            outcome.tracks.reserve(page.tracks.size());
             for (const auto& item : page.tracks) {
                 if (!item.id.empty()) outcome.tracks.push_back(item);
             }
             outcome.valid = true;
-            offset += static_cast<int>(page.tracks.size());
-            if (page.tracks.empty() || offset >= page.loadedCount || page.complete) break;
         }
-        std::lock_guard lock(g_resultMutex);
-        g_reloadResults.push_back(std::move(outcome));
+        if (!g_shutdownRequested.load()) {
+            std::lock_guard lock(g_resultMutex);
+            g_reloadResults.push_back(std::move(outcome));
+        }
     });
 }
 
 void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     if (outcome.generation != g_vk.generation) return;
     g_vk.reloadInFlight = false;
-    if (!outcome.valid) return;
+    if (!outcome.valid) {
+        char diag[192]{};
+        std::snprintf(diag, sizeof(diag),
+            "vk_reload_failed tracks=%zu visible=%zu complete=%d has_more=%d cached=%d",
+            g_vk.tracks.size(), g_vk.visible.size(), g_vk.complete ? 1 : 0,
+            g_vk.hasMore ? 1 : 0, g_vk.cachedCount);
+        vkDiag(diag);
+        return;
+    }
     if (outcome.accountId != 0 && g_vk.accountId != 0 && outcome.accountId != g_vk.accountId) return;
 
     VkScrollAnchor scrollAnchor = captureVkScrollAnchor();
@@ -1188,6 +1283,10 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     g_vk.playlist.clear();
     g_vk.idToIndex.clear();
     g_vk.visible.clear();
+    const size_t upcomingCount = outcome.tracks.size();
+    g_vk.tracks.reserve(upcomingCount);
+    g_vk.playlist.reserve(upcomingCount);
+    g_vk.idToIndex.reserve(upcomingCount);
     g_vk.hoverWeights.clear();
     g_vk.activeHover.clear();
     g_vk.lastHoverIndex = -1;
@@ -1239,7 +1338,10 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     }
     old.clear();
 
-    if (outcome.accountId != 0) g_vk.accountId = outcome.accountId;
+    if (outcome.accountId != 0) {
+        g_vk.accountId = outcome.accountId;
+        ShelfSystem::requestVkMetaOverridesLoad(outcome.accountId);
+    }
     g_vk.loaded = true;
     g_vk.initialRequested = true;
     g_vk.initialInFlight = false;
@@ -1276,6 +1378,19 @@ void applyVkReloadOutcome(VkReloadOutcome& outcome) {
     rebuildVkVisibleCore(g_activeShelf == ShelfKind::Vk ? g_searchQuery : g_vk.savedQuery,
                          scrollAnchor, visibleWasEmpty);
     runCacheFillIfNeeded();
+    int overrideMatches = 0;
+    for (const auto& tr : g_vk.tracks) {
+        if (g_vkMetaOverrides.find(tr.id) != g_vkMetaOverrides.end()) ++overrideMatches;
+    }
+    char diag[384]{};
+    std::snprintf(diag, sizeof(diag),
+        "vk_reload tracks=%d visible=%zu complete=%d has_more=%d cached=%d selected=%d account=%d total=%d "
+        "scroll_before=%.3f scroll_after=%.3f overrides=%d title0=%s",
+        itemCount, g_vk.visible.size(), g_vk.complete ? 1 : 0, g_vk.hasMore ? 1 : 0,
+        g_vk.cachedCount, g_vk.selected, g_vk.accountId, g_vk.total,
+        preservedScroll, g_vk.scroll, overrideMatches,
+        g_vk.tracks.empty() ? "" : g_vk.tracks[0].title.c_str());
+    vkDiag(diag);
 }
 
 void applyPageOutcome(VkPageOutcome& outcome) {
@@ -1319,10 +1434,14 @@ void applyPageOutcome(VkPageOutcome& outcome) {
         ShelfSystem::resetVkLibrary();
         // The new account cache may still be usable for this very page.
         g_vk.accountId = page.accountId;
+        ShelfSystem::requestVkMetaOverridesLoad(page.accountId);
         for (const auto& item : page.tracks) appendVkTrack(item);
         g_vk.loaded = true;
     } else {
-        if (page.accountId != 0) g_vk.accountId = page.accountId;
+        if (page.accountId != 0) {
+            g_vk.accountId = page.accountId;
+            ShelfSystem::requestVkMetaOverridesLoad(page.accountId);
+        }
         for (const auto& item : page.tracks) appendVkTrack(item);
         g_vk.loaded = true;
     }
@@ -1342,6 +1461,17 @@ void applyPageOutcome(VkPageOutcome& outcome) {
     g_summaryDirty = true;
     ShelfSystem::rebuildVkVisible(g_activeShelf == ShelfKind::Vk ? g_searchQuery : g_vk.savedQuery);
     if (!g_vk.reloadAfterSync) runCacheFillIfNeeded();
+    int pageOverrides = 0;
+    for (const auto& tr : g_vk.tracks) {
+        if (g_vkMetaOverrides.find(tr.id) != g_vkMetaOverrides.end()) ++pageOverrides;
+    }
+    char diag[320]{};
+    std::snprintf(diag, sizeof(diag),
+        "vk_page tracks=%zu visible=%zu complete=%d has_more=%d cached=%d account=%d overrides=%d title0=%s",
+        g_vk.tracks.size(), g_vk.visible.size(), g_vk.complete ? 1 : 0, g_vk.hasMore ? 1 : 0,
+        g_vk.cachedCount, g_vk.accountId, pageOverrides,
+        g_vk.tracks.empty() ? "" : g_vk.tracks[0].title.c_str());
+    vkDiag(diag);
 }
 
 void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
@@ -1350,6 +1480,12 @@ void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
         g_vk.reloadAfterSync = false;
         g_vk.nextSyncPollAt = 0.0;
         if (info.accountId != 0) g_vk.accountId = info.accountId;
+        char diag[192]{};
+        std::snprintf(diag, sizeof(diag),
+            "vk_sync status=skipped running=0 complete=%d changed=0 loaded=%d total=%d code=%s auto=1 skipped=1 tracks=%zu cached=%d",
+            info.complete ? 1 : 0, info.loadedCount, info.total, info.code.c_str(),
+            g_vk.tracks.size(), g_vk.cachedCount);
+        vkDiag(diag);
         return;
     }
     if (info.accountId != 0) {
@@ -1357,21 +1493,30 @@ void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
             ShelfSystem::resetVkLibrary();
         }
         g_vk.accountId = info.accountId;
+        ShelfSystem::requestVkMetaOverridesLoad(info.accountId);
     }
     const bool running = info.running || info.status == "running";
     g_vk.syncing = running;
-    if (running) {
-        g_vk.hasMore = true;
-    } else {
+    if (!running) {
         if (info.total >= 0) g_vk.total = info.total;
         if (info.loadedCount > g_vk.cachedCount) {
             g_vk.cachedCount = info.loadedCount;
             g_vk.cacheFillBlocked = false;
         }
         if (info.status == "done" || (info.status == "idle" && info.complete)) {
-            g_vk.complete = true;
-            g_vk.hasMore = false;
-            g_vk.cachedCount = std::max(g_vk.cachedCount, info.loadedCount);
+            if (info.complete) {
+                g_vk.complete = true;
+                g_vk.hasMore = false;
+                g_vk.cachedCount = std::max(g_vk.cachedCount, info.loadedCount);
+            } else {
+                // An incremental head check may finish successfully while the
+                // disk cache is still incomplete. Keep pagination/fill state intact.
+                g_vk.complete = false;
+                if (g_vk.cachedCount > static_cast<int>(g_vk.tracks.size()) ||
+                    (info.total >= 0 && info.loadedCount >= 0 && info.loadedCount < info.total)) {
+                    g_vk.hasMore = true;
+                }
+            }
         }
     }
     if (info.status == "done" && info.complete) {
@@ -1421,9 +1566,15 @@ void applySyncInfo(const YmVkLibrarySyncInfo& info, bool fromStart) {
         g_vk.tracks.size() < static_cast<size_t>(std::max(0, g_vk.cachedCount))) {
         runCacheFillIfNeeded();
     }
-    g_vkPoolDirty = true;
-    g_summaryDirty = true;
-    ShelfSystem::rebuildVkVisible(g_activeShelf == ShelfKind::Vk ? g_searchQuery : g_vk.savedQuery);
+    if (terminal || fromStart || info.status == "error") {
+        char diag[320]{};
+        std::snprintf(diag, sizeof(diag),
+            "vk_sync status=%s running=%d complete=%d changed=%d loaded=%d total=%d code=%s auto=%d skipped=%d tracks=%zu cached=%d",
+            info.status.c_str(), running ? 1 : 0, info.complete ? 1 : 0, info.changed ? 1 : 0,
+            info.loadedCount, info.total, info.code.c_str(), info.autoSync ? 1 : 0,
+            info.skipped ? 1 : 0, g_vk.tracks.size(), g_vk.cachedCount);
+        vkDiag(diag);
+    }
 }
 
 void rebuildVkPoolIfNeeded() {
@@ -1442,25 +1593,41 @@ void rebuildVkPoolIfNeeded() {
 }
 
 void processStartupAutoSync() {
-    if (!g_vk.startupAutoSyncArmed || g_vk.startupAutoSyncAttempted) return;
     const auto& ym = YandexMusicManager::instance();
-    if (!ym.isBridgeRunning()) return;
     const double now = steadyNowSec();
-    if (now < g_vk.startupAutoSyncAfter) return;
-    if (!ym.isVkAuthenticated() || ym.isVkSessionExpired() ||
-        g_vk.sessionExpired || g_vk.authRequired || g_vk.stopped || g_vk.autoBlocked) {
+    const ShelfLogic::StartupAutoSyncDecision decision = ShelfLogic::decideStartupAutoSync(
+        g_vk.startupAutoSyncArmed,
+        g_vk.startupAutoSyncAttempted,
+        now,
+        g_vk.startupAutoSyncAfter,
+        ym.isBridgeRunning(),
+        ym.isVkAuthStateKnown(),
+        ym.isVkAuthBusy(),
+        ym.isVkAuthenticated() && !ym.isVkSessionExpired(),
+        ym.isVkSessionExpired() || g_vk.sessionExpired,
+        g_vk.authRequired,
+        g_vk.stopped,
+        g_vk.autoBlocked,
+        g_vk.cooldownUntil > now,
+        g_vk.syncing || g_vk.syncStartInFlight || g_vk.reloadInFlight,
+        g_vk.initialInFlight || g_vk.pageInFlight);
+    switch (decision) {
+    case ShelfLogic::StartupAutoSyncDecision::AlreadyHandled:
+    case ShelfLogic::StartupAutoSyncDecision::WaitBridge:
+    case ShelfLogic::StartupAutoSyncDecision::WaitAuthState:
+    case ShelfLogic::StartupAutoSyncDecision::WaitAuthBusy:
+    case ShelfLogic::StartupAutoSyncDecision::WaitDelay:
+    case ShelfLogic::StartupAutoSyncDecision::WaitOwnerBusy:
+        return;
+    case ShelfLogic::StartupAutoSyncDecision::SkipNoAuth:
+    case ShelfLogic::StartupAutoSyncDecision::SkipBlocked:
+    case ShelfLogic::StartupAutoSyncDecision::SkipCooldown:
+    case ShelfLogic::StartupAutoSyncDecision::SkipAlreadyBusy:
         g_vk.startupAutoSyncAttempted = true;
         return;
+    case ShelfLogic::StartupAutoSyncDecision::Start:
+        break;
     }
-    if (g_vk.cooldownUntil > now) {
-        g_vk.startupAutoSyncAttempted = true;
-        return;
-    }
-    if (g_vk.syncing || g_vk.syncStartInFlight || g_vk.reloadInFlight) {
-        g_vk.startupAutoSyncAttempted = true;
-        return;
-    }
-    if (g_vk.initialInFlight || g_vk.pageInFlight) return;
     g_vk.startupAutoSyncAttempted = true;
     g_vk.syncStartInFlight = true;
     g_vk.reloadAfterSync = true;
@@ -1634,6 +1801,7 @@ void update(double now, double dt) {
         requestSyncPollAsync();
     }
     pumpVkResults(now);
+    ShelfSystem::processVkMetaOverrideEvents();
     syncVkAuthState();
     processStartupAutoSync();
     if ((g_overviewPhase == OverviewPhase::Opening || g_overviewPhase == OverviewPhase::Overview) &&
@@ -1643,6 +1811,20 @@ void update(double now, double dt) {
         const auto& ym = YandexMusicManager::instance();
         if (ym.isBridgeRunning() && ym.isVkAuthenticated() && !ym.isVkSessionExpired()) {
             ensureVkLibraryCachePreview();
+        }
+    }
+    if (AppTelemetry::instance().enabled()) {
+        const double statsNow = steadyNowSec();
+        if (statsNow - g_lastVkStatsDiagAt >= 1.0) {
+            g_lastVkStatsDiagAt = statsNow;
+            char stats[256]{};
+            std::snprintf(stats, sizeof(stats),
+                "vk_stats tracks=%zu visible=%zu rebuilds=%llu nav=%llu complete=%d has_more=%d cached=%d",
+                g_vk.tracks.size(), g_vk.visible.size(),
+                static_cast<unsigned long long>(g_vkVisibleRebuildCount),
+                static_cast<unsigned long long>(g_vkNavOrderBumpCount),
+                g_vk.complete ? 1 : 0, g_vk.hasMore ? 1 : 0, g_vk.cachedCount);
+            vkDiag(stats);
         }
     }
     if (g_activeShelf == ShelfKind::Vk && !g_vk.loaded && !g_vk.initialRequested &&
@@ -1997,7 +2179,7 @@ void startVkSync(bool full) {
     const auto& ym = YandexMusicManager::instance();
     if (!ym.isBridgeRunning() || !ym.isVkAuthenticated() || ym.isVkSessionExpired()) return;
     g_vk.syncStartInFlight = true;
-    g_vk.reloadAfterSync = (g_vk.cachedCount > 0 || !g_vk.tracks.empty());
+    g_vk.reloadAfterSync = true;
     if (full) g_vk.needsFullSync = true;
     g_vk.errorCode.clear();
     g_vk.errorMessage.clear();
@@ -2030,9 +2212,21 @@ void resetVkLibrary() {
     deleteAllVkBadges();
     const uint64_t nextGen = g_vk.generation + 1;
     const uint64_t nextOrderVersion = g_vk.orderVersion + 1;
+    const bool keepStartupArmed = g_vk.startupAutoSyncArmed;
+    const bool keepStartupAttempted = g_vk.startupAutoSyncAttempted;
+    const double keepStartupAfter = g_vk.startupAutoSyncAfter;
     g_vk = VkState{};
     g_vk.generation = nextGen;
     g_vk.orderVersion = nextOrderVersion;
+    g_vk.startupAutoSyncArmed = keepStartupArmed;
+    g_vk.startupAutoSyncAttempted = keepStartupAttempted;
+    g_vk.startupAutoSyncAfter = keepStartupAfter;
+    ++g_vkMetaOverridesLoadGeneration;
+    g_vkMetaOverrides.clear();
+    g_vkMetaOverridesAccount = 0;
+    g_vkMetaOverridesLoaded = false;
+    g_vkMetaOverridesLoading = false;
+    g_vkMetaOverridesAttempted = false;
     bumpNavigationOrderVersion();
     g_intents.clear();
     g_failedDownloads.clear();
@@ -2479,11 +2673,394 @@ static void refreshVkVisibleForMetadataChange() {
     g_summaryDirty = true;
 }
 
-void updateVkTrackMetadata(int vkIndex, const std::string& title, const std::string& artist) {
-    if (vkIndex < 0 || vkIndex >= static_cast<int>(g_vk.tracks.size())) return;
-    auto& tr = g_vk.tracks[vkIndex];
-    if (title.empty() || artist.empty()) return;
-    if (title == tr.title && artist == tr.artist) return;
+static fs::path vkMetaOverridesPath(int accountId) {
+    return fs::path(StoragePaths::layout().dataRoot) / L"VK" / L"library" /
+           (L"meta_overrides_" + std::to_wstring(accountId) + L".json");
+}
+
+static std::string vkJsonEscape(const std::string& value) {
+    std::string out;
+    out.reserve(value.size() + 8);
+    static constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char ch : value) {
+        switch (ch) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                out += "\\u00";
+                out.push_back(hex[(ch >> 4) & 0xF]);
+                out.push_back(hex[ch & 0xF]);
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+static void appendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+static std::string vkJsonUnescape(const std::string& raw, size_t begin, size_t end) {
+    std::string out;
+    out.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) {
+        char ch = raw[i];
+        if (ch != '\\' || i + 1 >= end) {
+            out.push_back(ch);
+            continue;
+        }
+        char esc = raw[++i];
+        switch (esc) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+            if (i + 4 >= end) break;
+            uint32_t cp = 0;
+            bool valid = true;
+            for (int k = 1; k <= 4; ++k) {
+                const char h = raw[i + k];
+                cp <<= 4;
+                if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+                else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
+                else { valid = false; break; }
+            }
+            i += 4;
+            if (valid) appendUtf8Codepoint(out, cp);
+            break;
+        }
+        default: out.push_back(esc); break;
+        }
+    }
+    return out;
+}
+
+static bool vkJsonExtractString(const std::string& object, const std::string& key, std::string& out) {
+    const std::string needle = "\"" + key + "\"";
+    size_t search = 0;
+    while ((search = object.find(needle, search)) != std::string::npos) {
+        size_t pos = search + needle.size();
+        while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos]))) ++pos;
+        if (pos >= object.size() || object[pos] != ':') {
+            search += needle.size();
+            continue;
+        }
+        ++pos;
+        while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos]))) ++pos;
+        if (pos >= object.size() || object[pos] != '"') return false;
+        const size_t begin = ++pos;
+        bool escaped = false;
+        for (; pos < object.size(); ++pos) {
+            const char ch = object[pos];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (ch == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (ch == '"') {
+                out = vkJsonUnescape(object, begin, pos);
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool parseVkMetaOverridesJson(const std::string& text, int expectedAccount,
+                                     VkMetaOverrideMap& out) {
+    out.clear();
+    const size_t accountPos = text.find("\"account_id\"");
+    if (accountPos != std::string::npos) {
+        size_t pos = text.find(':', accountPos);
+        if (pos != std::string::npos) {
+            ++pos;
+            while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+            char* end = nullptr;
+            const long parsed = std::strtol(text.c_str() + pos, &end, 10);
+            if (end && end != text.c_str() + pos && expectedAccount > 0 &&
+                parsed != expectedAccount) {
+                return false;
+            }
+        }
+    }
+    size_t pos = text.find("\"overrides\"");
+    if (pos == std::string::npos) return true;
+    pos = text.find('[', pos);
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < text.size()) {
+        while (pos < text.size() &&
+               (std::isspace(static_cast<unsigned char>(text[pos])) || text[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= text.size()) break;
+        if (text[pos] == ']') break;
+        if (text[pos] != '{') {
+            ++pos;
+            continue;
+        }
+        const size_t objStart = pos;
+        bool inString = false;
+        bool escaped = false;
+        size_t objEnd = std::string::npos;
+        for (size_t i = pos + 1; i < text.size(); ++i) {
+            const char ch = text[i];
+            if (inString) {
+                if (escaped) escaped = false;
+                else if (ch == '\\') escaped = true;
+                else if (ch == '"') inString = false;
+            } else if (ch == '"') {
+                inString = true;
+            } else if (ch == '}') {
+                objEnd = i;
+                break;
+            }
+        }
+        if (objEnd == std::string::npos) return false;
+        const std::string object = text.substr(objStart, objEnd - objStart + 1);
+        std::string id;
+        std::string title;
+        std::string artist;
+        if (vkJsonExtractString(object, "id", id) && !id.empty()) {
+            vkJsonExtractString(object, "title", title);
+            vkJsonExtractString(object, "artist", artist);
+            if (!title.empty() || !artist.empty()) out[id] = {title, artist};
+        }
+        pos = objEnd + 1;
+    }
+    return true;
+}
+
+static std::string serializeVkMetaOverrides(int accountId, const VkMetaOverrideMap& overrides) {
+    std::vector<std::pair<std::string, std::pair<std::string, std::string>>> ordered;
+    ordered.reserve(overrides.size());
+    for (const auto& entry : overrides) ordered.push_back(entry);
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    std::string out = "{\n  \"version\": 1,\n  \"account_id\": ";
+    out += std::to_string(accountId);
+    out += ",\n  \"overrides\": [";
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        out += i == 0 ? "\n    " : ",\n    ";
+        out += "{\"id\":\"";
+        out += vkJsonEscape(ordered[i].first);
+        out += "\",\"title\":\"";
+        out += vkJsonEscape(ordered[i].second.first);
+        out += "\",\"artist\":\"";
+        out += vkJsonEscape(ordered[i].second.second);
+        out += "\"}";
+    }
+    if (!ordered.empty()) out += "\n  ";
+    out += "]\n}\n";
+    return out;
+}
+
+static bool readVkMetaOverridesFile(int accountId, VkMetaOverrideMap& out) {
+    out.clear();
+    if (accountId <= 0) return false;
+    std::error_code ec;
+    const fs::path path = vkMetaOverridesPath(accountId);
+    if (!fs::exists(path, ec)) return !ec;
+    if (!fs::is_regular_file(path, ec) || ec) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (text.empty()) return false;
+    return parseVkMetaOverridesJson(text, accountId, out);
+}
+
+static bool writeVkMetaOverridesFile(int accountId, const VkMetaOverrideMap& overrides) {
+    if (accountId <= 0) return false;
+    return writeTextFileAtomic(vkMetaOverridesPath(accountId),
+                               serializeVkMetaOverrides(accountId, overrides));
+}
+
+static int currentVkMetaAccountId() {
+    return g_vk.accountId > 0 ? g_vk.accountId
+                              : YandexMusicManager::instance().getVkAccountId();
+}
+
+static bool applyVkMetaOverridesToTracks() {
+    if (g_vk.tracks.empty()) return false;
+    bool changed = false;
+    int appliedCount = 0;
+    for (int i = 0; i < static_cast<int>(g_vk.tracks.size()); ++i) {
+        auto& tr = g_vk.tracks[i];
+        const auto it = g_vkMetaOverrides.find(tr.id);
+        if (it == g_vkMetaOverrides.end()) continue;
+        const std::string& nextTitle = it->second.first.empty() ? tr.title : it->second.first;
+        const std::string& nextArtist = it->second.second.empty() ? tr.artist : it->second.second;
+        if (nextTitle == tr.title && nextArtist == tr.artist) continue;
+        tr.title = nextTitle;
+        tr.artist = nextArtist;
+        tr.render.title = nextTitle;
+        tr.render.artist = nextArtist;
+        tr.render.searchKeyLower = MetadataParser::toLowerWide(
+            MetadataParser::utf8ToWide(nextTitle + " " + nextArtist + " " + tr.album));
+        invalidateVkBadgeForIndex(i);
+        pushRenderToPlaylist(i);
+        changed = true;
+        ++appliedCount;
+    }
+    if (changed) refreshVkVisibleForMetadataChange();
+    if (appliedCount > 0) {
+        std::string firstTitle;
+        for (const auto& tr : g_vk.tracks) {
+            if (g_vkMetaOverrides.find(tr.id) != g_vkMetaOverrides.end()) {
+                firstTitle = tr.title;
+                break;
+            }
+        }
+        char diag[320]{};
+        std::snprintf(diag, sizeof(diag), "vk_overrides applied=%d account=%d total=%zu title0=%s",
+                      appliedCount, g_vkMetaOverridesAccount, g_vkMetaOverrides.size(),
+                      firstTitle.c_str());
+        vkDiag(diag);
+    }
+    return changed;
+}
+
+static void ensureVkMetaOverridesLoadedSync(int accountId) {
+    if (accountId <= 0) return;
+    if (g_vkMetaOverridesAccount == accountId && g_vkMetaOverridesLoaded) return;
+    ++g_vkMetaOverridesLoadGeneration;
+    g_vkMetaOverridesAccount = accountId;
+    g_vkMetaOverridesLoading = false;
+    g_vkMetaOverridesAttempted = true;
+    VkMetaOverrideMap loaded;
+    if (readVkMetaOverridesFile(accountId, loaded)) {
+        g_vkMetaOverrides = std::move(loaded);
+        g_vkMetaOverridesLoaded = true;
+    } else {
+        g_vkMetaOverrides.clear();
+        g_vkMetaOverridesLoaded = false;
+    }
+}
+
+static void scheduleVkMetaOverridesSave(int accountId) {
+    if (accountId <= 0) return;
+    const VkMetaOverrideMap snapshot = g_vkMetaOverrides;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_vkMetaSaveMutex);
+        seq = ++g_vkMetaSaveSeq;
+    }
+    runTrackedAsync([accountId, seq, snapshot]() {
+        std::lock_guard<std::mutex> lock(g_vkMetaSaveMutex);
+        const auto done = g_vkMetaSavedSeq.find(accountId);
+        if (done != g_vkMetaSavedSeq.end() && seq <= done->second) return;
+        if (writeVkMetaOverridesFile(accountId, snapshot)) {
+            g_vkMetaSavedSeq[accountId] = seq;
+        } else {
+            std::fprintf(stderr, "JewelFlow: failed to save VK metadata overrides\n");
+        }
+    });
+}
+
+void requestVkMetaOverridesLoad(int accountId) {
+    if (accountId <= 0) return;
+    if (g_vkMetaOverridesAccount == accountId &&
+        (g_vkMetaOverridesAttempted || g_vkMetaOverridesLoading || g_vkMetaOverridesLoaded)) {
+        return;
+    }
+    if (g_vkMetaOverridesAccount != accountId) g_vkMetaOverrides.clear();
+    g_vkMetaOverridesAccount = accountId;
+    g_vkMetaOverridesLoaded = false;
+    g_vkMetaOverridesLoading = true;
+    g_vkMetaOverridesAttempted = true;
+    const uint64_t gen = ++g_vkMetaOverridesLoadGeneration;
+    runTrackedAsync([accountId, gen]() {
+        VkMetaOverrideLoadResult result;
+        result.accountId = accountId;
+        result.generation = gen;
+        result.ok = readVkMetaOverridesFile(accountId, result.overrides);
+        std::lock_guard<std::mutex> lock(g_vkMetaEventMutex);
+        g_vkMetaLoadResults.push_back(std::move(result));
+    });
+}
+
+void processVkMetaOverrideEvents() {
+    std::vector<VkMetaOverrideLoadResult> results;
+    {
+        std::lock_guard<std::mutex> lock(g_vkMetaEventMutex);
+        results.swap(g_vkMetaLoadResults);
+    }
+    for (auto& result : results) {
+        if (result.generation != g_vkMetaOverridesLoadGeneration ||
+            result.accountId != g_vkMetaOverridesAccount) {
+            continue;
+        }
+        g_vkMetaOverridesLoading = false;
+        if (!result.ok) {
+            g_vkMetaOverridesLoaded = false;
+            char diag[160]{};
+            std::snprintf(diag, sizeof(diag), "vk_overrides load_failed account=%d", result.accountId);
+            vkDiag(diag);
+            continue;
+        }
+        g_vkMetaOverrides = std::move(result.overrides);
+        g_vkMetaOverridesLoaded = true;
+        {
+            char diag[160]{};
+            std::snprintf(diag, sizeof(diag), "vk_overrides loaded account=%d count=%zu",
+                          result.accountId, g_vkMetaOverrides.size());
+            vkDiag(diag);
+        }
+        applyVkMetaOverridesToTracks();
+    }
+}
+
+bool updateVkTrackMetadataById(const std::string& id, int expectedAccount,
+                               const std::string& title, const std::string& artist) {
+    if (id.empty() || title.empty() || artist.empty()) return false;
+    const int currentAccount = currentVkMetaAccountId();
+    if (expectedAccount > 0 && currentAccount > 0 && expectedAccount != currentAccount) return false;
+    const int account = currentAccount > 0 ? currentAccount : expectedAccount;
+    if (account > 0) {
+        if (g_vkMetaOverridesAccount != account || !g_vkMetaOverridesLoaded) {
+            ensureVkMetaOverridesLoadedSync(account);
+            applyVkMetaOverridesToTracks();
+        }
+    }
+    const int vkIdx = vkIndexForId(id);
+    if (vkIdx < 0 || vkIdx >= static_cast<int>(g_vk.tracks.size())) return false;
+    auto& tr = g_vk.tracks[vkIdx];
+    if (tr.id != id) return false;
+    if (title == tr.title && artist == tr.artist) return true;
     tr.title = title;
     tr.artist = artist;
     tr.render.title = title;
@@ -2491,9 +3068,37 @@ void updateVkTrackMetadata(int vkIndex, const std::string& title, const std::str
     tr.render.searchKeyLower = MetadataParser::toLowerWide(
         MetadataParser::utf8ToWide(title + " " + artist + " " + tr.album));
     g_vkMetaOverrides[tr.id] = {title, artist};
-    invalidateVkBadgeForIndex(vkIndex);
-    pushRenderToPlaylist(vkIndex);
+    if (account > 0) scheduleVkMetaOverridesSave(account);
+    invalidateVkBadgeForIndex(vkIdx);
+    pushRenderToPlaylist(vkIdx);
     refreshVkVisibleForMetadataChange();
+    {
+        char diag[512]{};
+        std::snprintf(diag, sizeof(diag),
+            "vk_override_applied id=%s account=%d title=%s artist=%s",
+            id.c_str(), account, title.c_str(), artist.c_str());
+        vkDiag(diag);
+    }
+    // If the track finished downloading while its cloud editor was open,
+    // reflect the edit in the matching local item as well.
+    const auto localIt = g_yandexTrackIndices.find(id);
+    if (localIt != g_yandexTrackIndices.end()) {
+        const int localIdx = localIt->second;
+        if (localIdx >= 0 && localIdx < static_cast<int>(g_playlist.size())) {
+            auto& local = g_playlist[localIdx];
+            local.title = title;
+            local.artist = artist;
+            local.searchKeyLower = MetadataParser::toLowerWide(
+                MetadataParser::utf8ToWide(title + " " + artist + " " + local.album));
+            g_searchDirty = true;
+        }
+    }
+    return true;
+}
+
+void updateVkTrackMetadata(int vkIndex, const std::string& title, const std::string& artist) {
+    if (vkIndex < 0 || vkIndex >= static_cast<int>(g_vk.tracks.size())) return;
+    updateVkTrackMetadataById(g_vk.tracks[vkIndex].id, currentVkMetaAccountId(), title, artist);
 }
 
 void syncVkMetadataFromLocalTrack(int localIndex) {
@@ -2513,13 +3118,24 @@ void syncVkMetadataFromLocalTrack(int localIndex) {
         MetadataParser::utf8ToWide(local.title + " " + local.artist + " " + local.album));
     if (tr.render.searchKeyLower != key) { tr.render.searchKeyLower = key; changed = true; }
     if (!changed) return;
+    const int account = currentVkMetaAccountId();
+    if (account > 0) {
+        if (g_vkMetaOverridesAccount != account || !g_vkMetaOverridesLoaded) {
+            ensureVkMetaOverridesLoadedSync(account);
+        }
+    }
     g_vkMetaOverrides[tr.id] = {local.title, local.artist};
+    if (account > 0) scheduleVkMetaOverridesSave(account);
     invalidateVkBadgeForIndex(vkIdx);
     pushRenderToPlaylist(vkIdx);
     refreshVkVisibleForMetadataChange();
 }
 
 bool lookupVkMetadataOverride(const std::string& id, std::string& title, std::string& artist) {
+    const int current = currentVkMetaAccountId();
+    if (current > 0 && g_vkMetaOverridesAccount > 0 && current != g_vkMetaOverridesAccount) {
+        return false;
+    }
     auto it = g_vkMetaOverrides.find(id);
     if (it == g_vkMetaOverrides.end()) return false;
     title = it->second.first;
@@ -2568,7 +3184,10 @@ void invalidateVkDownloadedPool() {
     bumpNavigationOrderVersion();
 }
 
-void bumpNavigationOrderVersion() { g_navigationOrderVersion.fetch_add(1); }
+void bumpNavigationOrderVersion() {
+    g_navigationOrderVersion.fetch_add(1);
+    ++g_vkNavOrderBumpCount;
+}
 uint64_t navigationOrderVersion() { return g_navigationOrderVersion.load(); }
 
 int vkCurrentPlayingIndex() {

@@ -8,6 +8,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -284,20 +287,64 @@ WinterEffects& WinterEffects::instance() {
     return effects;
 }
 
+static void winterTestLogEvent(const char* event) {
+    const char* path = std::getenv("JEWELFLOW_TEST_WINTER_LOG");
+    if (!path || !*path) return;
+    std::ofstream out(path, std::ios::app);
+    if (out) out << event << "\n";
+}
+
 void WinterEffects::initialize(bool enabled, float lightTheme, float accentR, float accentG, float accentB) {
     m_lightTheme = clamp01(lightTheme);
     m_accentR = accentR;
     m_accentG = accentG;
     m_accentB = accentB;
     m_targetEnabled = enabled;
-    m_alphaLinear = enabled ? 1.0f : 0.0f;
-    if (enabled) ensureGpuResources();
+    m_initFailed = false;
+    if (enabled) {
+        const bool ok = ensureGpuResources();
+        m_alphaLinear = ok ? 1.0f : 0.0f;
+    } else {
+        m_alphaLinear = 0.0f;
+    }
+}
+
+void WinterEffects::releaseGpuResources() {
+    if (m_snowProgram) { glDeleteProgram(m_snowProgram); m_snowProgram = 0; }
+    if (m_snowQuadVBO) { glDeleteBuffers(1, &m_snowQuadVBO); m_snowQuadVBO = 0; }
+    if (m_snowInstanceVBO) { glDeleteBuffers(1, &m_snowInstanceVBO); m_snowInstanceVBO = 0; }
+    if (m_snowVAO) { glDeleteVertexArrays(1, &m_snowVAO); m_snowVAO = 0; }
+    if (m_capTexture) { glDeleteTextures(1, &m_capTexture); m_capTexture = 0; }
+    if (m_glowTexture) { glDeleteTextures(1, &m_glowTexture); m_glowTexture = 0; }
+    m_snowLocResolution = -1;
+    m_snowLocTime = -1;
+    m_snowLocAlpha = -1;
+    m_snowLocTint = -1;
+    m_initialized = false;
+    m_garlandWidth = 0.0f;
+    m_garlandScale = 0.0f;
 }
 
 bool WinterEffects::ensureGpuResources() {
     if (m_initialized) return true;
+    if (m_initFailed) return false;
+    winterTestLogEvent("attempt");
+    if (const char* force = std::getenv("JEWELFLOW_TEST_WINTER_SHADER_FAIL")) {
+        if (force[0] != '\0' && std::strcmp(force, "0") != 0) {
+            std::fprintf(stderr, "WinterEffects: injected shader failure\n");
+            winterTestLogEvent("fail_injected");
+            m_initFailed = true;
+            releaseGpuResources();
+            return false;
+        }
+    }
     m_snowProgram = createProgram(kSnowVS, kSnowFS);
-    if (!m_snowProgram) return false;
+    if (!m_snowProgram) {
+        winterTestLogEvent("fail_shader");
+        m_initFailed = true;
+        releaseGpuResources();
+        return false;
+    }
     m_snowLocResolution = glGetUniformLocation(m_snowProgram, "uResolution");
     m_snowLocTime = glGetUniformLocation(m_snowProgram, "uTime");
     m_snowLocAlpha = glGetUniformLocation(m_snowProgram, "uAlpha");
@@ -331,8 +378,16 @@ bool WinterEffects::ensureGpuResources() {
     m_glowTexture = createTexture(kGlowTexSize, kGlowTexSize, glow);
     const auto caps = generateSnowCapTexture();
     m_capTexture = createTexture(kCapTexW, kCapTexH, caps);
+    if (!m_snowVAO || !m_snowQuadVBO || !m_snowInstanceVBO || !m_glowTexture || !m_capTexture) {
+        winterTestLogEvent("fail_resources");
+        m_initFailed = true;
+        releaseGpuResources();
+        return false;
+    }
 
     m_initialized = true;
+    m_initFailed = false;
+    winterTestLogEvent("success");
     warmupSnowPipeline();
     return true;
 }
@@ -392,9 +447,18 @@ void WinterEffects::update(double now, float dt, bool freezeAnimations, bool tar
     m_accentR = accentR;
     m_accentG = accentG;
     m_accentB = accentB;
+    const bool wasTargetEnabled = m_targetEnabled;
     m_targetEnabled = targetEnabled;
-    if (targetEnabled && !m_initialized) ensureGpuResources();
-    if (!m_initialized) return;
+    if (targetEnabled && !m_initialized) {
+        if (!m_initFailed || !wasTargetEnabled) {
+            if (!wasTargetEnabled) m_initFailed = false;
+            ensureGpuResources();
+        }
+    }
+    if (!m_initialized) {
+        if (!targetEnabled) m_alphaLinear = 0.0f;
+        return;
+    }
     const float step = std::max(0.0f, dt);
     if (!freezeAnimations) m_animTime += static_cast<double>(step);
     if (targetEnabled) {
@@ -657,17 +721,9 @@ void WinterEffects::drawSearchGarland(ImDrawList* drawList, float panelX, float 
 }
 
 void WinterEffects::shutdown() {
-    if (!m_initialized) return;
-    if (m_snowProgram) { glDeleteProgram(m_snowProgram); m_snowProgram = 0; }
-    if (m_snowQuadVBO) { glDeleteBuffers(1, &m_snowQuadVBO); m_snowQuadVBO = 0; }
-    if (m_snowInstanceVBO) { glDeleteBuffers(1, &m_snowInstanceVBO); m_snowInstanceVBO = 0; }
-    if (m_snowVAO) { glDeleteVertexArrays(1, &m_snowVAO); m_snowVAO = 0; }
-    if (m_capTexture) { glDeleteTextures(1, &m_capTexture); m_capTexture = 0; }
-    if (m_glowTexture) { glDeleteTextures(1, &m_glowTexture); m_glowTexture = 0; }
-    m_initialized = false;
+    releaseGpuResources();
+    m_initFailed = false;
     m_targetEnabled = false;
     m_alphaLinear = 0.0f;
     m_animTime = 0.0;
-    m_garlandWidth = 0.0f;
-    m_garlandScale = 0.0f;
 }

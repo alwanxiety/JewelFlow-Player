@@ -89,6 +89,8 @@ void invalidateTrackBadge(int idx);
 bool g_showTrackEditor = false;
 int g_trackEditorIndex = -1;
 int g_trackEditorVkIndex = -1;
+std::string g_trackEditorVkId;
+int g_trackEditorVkAccount = 0;
 char g_editorUrl[2048] = {0};
 std::string g_editorLyrics;
 std::wstring g_editorCoverPath;
@@ -229,6 +231,8 @@ void openTrackEditor(int idx) {
         std::lock_guard<std::mutex> lock(g_editorMutex);
         g_trackEditorIndex = idx;
         g_trackEditorVkIndex = -1;
+        g_trackEditorVkId.clear();
+        g_trackEditorVkAccount = 0;
         ++g_editorOpenGeneration;
         ++g_editorFetchGeneration;
         g_editorInitialLyricsResult = LyricsResult{};
@@ -297,6 +301,42 @@ void openTrackEditor(int idx) {
     g_showTrackEditor = true;
 }
 
+static int editorVkAccountId() {
+    const int shelfAccount = ShelfSystem::vkAccountId();
+    if (shelfAccount > 0) return shelfAccount;
+    return YandexMusicManager::instance().getVkAccountId();
+}
+
+int resolveVkEditorTrackIndex() {
+    if (g_trackEditorIndex >= 0 || g_trackEditorVkId.empty()) {
+        g_trackEditorVkIndex = -1;
+        return -1;
+    }
+    const int shelfAccount = ShelfSystem::vkAccountId();
+    if (g_trackEditorVkAccount > 0 && shelfAccount > 0 && shelfAccount != g_trackEditorVkAccount) {
+        g_trackEditorVkIndex = -1;
+        return -1;
+    }
+    const int managerAccount = YandexMusicManager::instance().getVkAccountId();
+    if (g_trackEditorVkAccount > 0 && managerAccount > 0 && managerAccount != g_trackEditorVkAccount) {
+        g_trackEditorVkIndex = -1;
+        return -1;
+    }
+    const int idx = ShelfSystem::vkIndexForId(g_trackEditorVkId);
+    auto& tracks = ShelfSystem::vkTracks();
+    if (idx >= 0 && idx < static_cast<int>(tracks.size()) &&
+        tracks[idx].id == g_trackEditorVkId) {
+        g_trackEditorVkIndex = idx;
+        return idx;
+    }
+    g_trackEditorVkIndex = -1;
+    return -1;
+}
+
+bool isVkEditorVirtual() {
+    return g_trackEditorIndex < 0 && !g_trackEditorVkId.empty();
+}
+
 void openVkTrackEditor(int vkIndex) {
     auto& tracks = ShelfSystem::vkTracks();
     if (vkIndex < 0 || vkIndex >= static_cast<int>(tracks.size())) return;
@@ -312,10 +352,13 @@ void openVkTrackEditor(int vkIndex) {
     }
     const std::string title = tracks[vkIndex].title;
     const std::string artist = tracks[vkIndex].artist;
+    const int account = editorVkAccountId();
     {
         std::lock_guard<std::mutex> lock(g_editorMutex);
         g_trackEditorIndex = -1;
         g_trackEditorVkIndex = vkIndex;
+        g_trackEditorVkId = id;
+        g_trackEditorVkAccount = account;
         ++g_editorOpenGeneration;
         ++g_editorFetchGeneration;
         g_editorInitialLyricsResult = LyricsResult{};
@@ -349,17 +392,32 @@ void openVkTrackEditor(int vkIndex) {
     g_showTrackEditor = true;
 }
 
-void saveEditorVkTrackNames(int vkIndex) {
-    auto& tracks = ShelfSystem::vkTracks();
-    if (vkIndex < 0 || vkIndex >= static_cast<int>(tracks.size())) return;
+bool saveEditorVkTrackNames() {
+    if (!isVkEditorVirtual()) return false;
+    const int vkIndex = resolveVkEditorTrackIndex();
+    if (vkIndex < 0) {
+        const int currentAccount = editorVkAccountId();
+        const bool accountChanged = g_trackEditorVkAccount > 0 && currentAccount > 0 &&
+                                    currentAccount != g_trackEditorVkAccount;
+        setEditorStatusLocked(accountChanged
+            ? "Аккаунт VK изменён — трек недоступен для редактирования"
+            : "Трек удалён из библиотеки VK", false);
+        return false;
+    }
     const std::string title(g_editorTitle);
     const std::string artist(g_editorArtist);
     if (title.find_first_not_of(" \t") == std::string::npos ||
         artist.find_first_not_of(" \t") == std::string::npos) {
-        return;
+        setEditorStatusLocked("Название и исполнитель не могут быть пустыми", false);
+        return false;
     }
-    ShelfSystem::updateVkTrackMetadata(vkIndex, title, artist);
+    if (!ShelfSystem::updateVkTrackMetadataById(g_trackEditorVkId, g_trackEditorVkAccount,
+                                                title, artist)) {
+        setEditorStatusLocked("Не удалось сохранить трек — он больше недоступен", false);
+        return false;
+    }
     setEditorStatusLocked("Название и исполнитель сохранены", true);
+    return true;
 }
 
 // Переводит найденный караоке-результат в обычный LRC для вшивания в теги.

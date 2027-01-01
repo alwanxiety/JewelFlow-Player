@@ -117,6 +117,7 @@ public:
     std::string getVkAuthMessage() const;
     bool isVkAuthBusy() const;
     bool isVkSessionExpired() const;
+    bool isVkAuthStateKnown() const;
 
     void submitTokenAsync(const std::string& tokenOrUrl, std::function<void(bool success, const std::string& msg)> onDone = nullptr);
     void logoutAsync(std::function<void()> onDone = nullptr);
@@ -140,6 +141,7 @@ public:
 
     // VK библиотека (синхронные вызовы из рабочего потока, не из UI-потока)
     YmVkLibraryPage fetchVkLibraryPage(int offset, int limit, bool allowNetwork = true, int timeoutMs = 20000);
+    YmVkLibraryPage fetchVkLibraryCacheSnapshot(int timeoutMs = 10000);
     YmVkLibrarySyncInfo startVkLibrarySync(int timeoutMs = 15000, bool full = false, bool autoSync = false);
     YmVkLibrarySyncInfo pollVkLibrarySync(int timeoutMs = 10000);
     YmVkLibrarySyncInfo cancelVkLibrarySync(int timeoutMs = 10000);

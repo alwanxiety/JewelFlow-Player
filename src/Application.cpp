@@ -391,6 +391,27 @@ RouletteState g_roulette;
 
 static int g_contextMenuTrack = -1;
 static int g_vkContextMenuTrack = -1;
+static std::string g_vkContextMenuId;
+static int g_vkContextMenuAccountId = 0;
+
+static int resolveVkContextMenuTrack() {
+    if (g_vkContextMenuId.empty()) return -1;
+    const int shelfAccount = ShelfSystem::vkAccountId();
+    const int managerAccount = YandexMusicManager::instance().getVkAccountId();
+    if (g_vkContextMenuAccountId > 0 &&
+        ((shelfAccount > 0 && shelfAccount != g_vkContextMenuAccountId) ||
+         (managerAccount > 0 && managerAccount != g_vkContextMenuAccountId))) {
+        return -1;
+    }
+    const int idx = ShelfSystem::vkIndexForId(g_vkContextMenuId);
+    auto& tracks = ShelfSystem::vkTracks();
+    if (idx < 0 || idx >= static_cast<int>(tracks.size()) ||
+        tracks[idx].id != g_vkContextMenuId) {
+        return -1;
+    }
+    g_vkContextMenuTrack = idx;
+    return idx;
+}
 bool g_showSettingsWindow = false;
 float g_settingsAnimProgress = 0.0f;
 bool g_miniLyricsEnabled = true;
@@ -3834,28 +3855,47 @@ const int slot = findVisibleSlot(index);
         if (vkShelfActive) {
             static bool vkClickPending = false;
             static ImVec2 vkClickPos;
-            static int vkClickTrack = -1;
+            static std::string vkClickTrackId;
+            static int vkClickTrackAccount = 0;
             if (removalPhase != RemovalPhase::Idle) removalPhase = RemovalPhase::Idle;
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && pointerHovered && !io.WantCaptureMouse &&
                 !g_edgeArrowHovered && !g_edgeArrowClicked && !g_sliderHovered && !g_sliderDragging &&
                 !g_roulette.active && !g_lyricsInspectMode && g_inspectProgress < 0.01f &&
                 hoverIndex >= 0 && !ShelfSystem::overviewOpen() &&
                 g_shortcutPromptPhase == ShortcutPromptPhase::Hidden) {
-                vkClickPending = true;
-                vkClickPos = ImVec2(static_cast<float>(mouseX), static_cast<float>(mouseY));
-                vkClickTrack = hoverIndex;
+                const auto& tracks = ShelfSystem::vkTracks();
+                if (hoverIndex < static_cast<int>(tracks.size())) {
+                    vkClickPending = true;
+                    vkClickPos = ImVec2(static_cast<float>(mouseX), static_cast<float>(mouseY));
+                    vkClickTrackId = tracks[hoverIndex].id;
+                    vkClickTrackAccount = ShelfSystem::vkAccountId() > 0
+                        ? ShelfSystem::vkAccountId()
+                        : YandexMusicManager::instance().getVkAccountId();
+                }
             }
             if (vkClickPending && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                 const float dx = static_cast<float>(mouseX) - vkClickPos.x;
                 const float dy = static_cast<float>(mouseY) - vkClickPos.y;
-                if (!io.WantCaptureMouse && hoverIndex == vkClickTrack && dx * dx + dy * dy < 36.0f &&
+                const int hoveredIndexNow = (hoverIndex >= 0 &&
+                    hoverIndex < static_cast<int>(ShelfSystem::vkTracks().size()) &&
+                    ShelfSystem::vkTracks()[hoverIndex].id == vkClickTrackId) ? hoverIndex : -1;
+                const int resolvedIndex = ShelfSystem::vkIndexForId(vkClickTrackId);
+                const int currentAccount = ShelfSystem::vkAccountId() > 0
+                    ? ShelfSystem::vkAccountId()
+                    : YandexMusicManager::instance().getVkAccountId();
+                const bool accountMatches = vkClickTrackAccount <= 0 || currentAccount <= 0 ||
+                                            vkClickTrackAccount == currentAccount;
+                const auto& tracksNow = ShelfSystem::vkTracks();
+                const bool idMatches = resolvedIndex >= 0 &&
+                    resolvedIndex < static_cast<int>(tracksNow.size()) &&
+                    tracksNow[resolvedIndex].id == vkClickTrackId;
+                if (!io.WantCaptureMouse && hoveredIndexNow >= 0 && accountMatches && idMatches &&
+                    dx * dx + dy * dy < 36.0f &&
                     !ShelfSystem::overviewOpen() &&
                     g_shortcutPromptPhase == ShortcutPromptPhase::Hidden) {
-                    if (vkClickTrack >= 0 && vkClickTrack < static_cast<int>(ShelfSystem::vkTracks().size())) {
-                        ShelfSystem::vkSelectedTrack() = vkClickTrack;
-                        ShelfSystem::requestVkPlayback(vkClickTrack, VkPlayReason::UserClick);
-                        lastActiveTime = now;
-                    }
+                    ShelfSystem::vkSelectedTrack() = resolvedIndex;
+                    ShelfSystem::requestVkPlayback(resolvedIndex, VkPlayReason::UserClick);
+                    lastActiveTime = now;
                 }
                 vkClickPending = false;
             } else if (vkClickPending && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
@@ -4557,6 +4597,10 @@ const int slot = findVisibleSlot(index);
                 if (vkShelfActive) {
                     if (hoverIndex >= 0 && hoverIndex < static_cast<int>(ShelfSystem::vkTracks().size())) {
                         g_vkContextMenuTrack = hoverIndex;
+                        g_vkContextMenuId = ShelfSystem::vkTracks()[hoverIndex].id;
+                        g_vkContextMenuAccountId = ShelfSystem::vkAccountId() > 0
+                            ? ShelfSystem::vkAccountId()
+                            : YandexMusicManager::instance().getVkAccountId();
                         ImGui::SetNextWindowPos(io.MousePos, ImGuiCond_Appearing);
                         ImGui::OpenPopup("VkTrackContextMenu");
                         lastActiveTime = now;
@@ -4801,8 +4845,9 @@ const int slot = findVisibleSlot(index);
             menuDraw->AddRect(menuMin, menuMax, ImGui::GetColorU32(CalmGlassBorder(themeEase)), 16.0f, 0, 1.0f);
             menuDraw->PopClipRect();
             auto& vkContextTracks = ShelfSystem::vkTracks();
-            if (g_vkContextMenuTrack >= 0 && g_vkContextMenuTrack < static_cast<int>(vkContextTracks.size())) {
-                const auto& vt = vkContextTracks[g_vkContextMenuTrack];
+            const int vkContextIndex = resolveVkContextMenuTrack();
+            if (vkContextIndex >= 0 && vkContextIndex < static_cast<int>(vkContextTracks.size())) {
+                const auto& vt = vkContextTracks[vkContextIndex];
                 const glm::vec3 vAccent = vt.render.accentColor;
                 ImGui::Indent(8.0f);
                 ImGui::TextColored(ImVec4(vAccent.r * (1.0f - themeEase * 0.4f),
@@ -4818,63 +4863,103 @@ const int slot = findVisibleSlot(index);
                     localIndex < static_cast<int>(g_playlist.size());
                 if (downloaded) {
                     if (RoundedMenuItem("Воспроизвести", vAccent)) {
-                        ShelfSystem::requestVkPlayback(g_vkContextMenuTrack, VkPlayReason::UserClick);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        if (idxNow >= 0) ShelfSystem::requestVkPlayback(idxNow, VkPlayReason::UserClick);
                         ImGui::CloseCurrentPopup();
                     }
                 } else {
                     if (RoundedMenuItem("Скачать и воспроизвести", vAccent)) {
-                        ShelfSystem::requestVkPlayback(g_vkContextMenuTrack, VkPlayReason::UserClick);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        if (idxNow >= 0) ShelfSystem::requestVkPlayback(idxNow, VkPlayReason::UserClick);
                         ImGui::CloseCurrentPopup();
                     }
                 }
                 if (downloading) {
                     if (RoundedMenuItem("Отменить загрузку", vAccent)) {
-                        ShelfSystem::cancelVkDownloadIntent(vt.id);
-                        YandexMusicManager::instance().cancelDownloadAsync(vt.id);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        if (idxNow >= 0) {
+                            const std::string trackId = vkContextTracks[idxNow].id;
+                            ShelfSystem::cancelVkDownloadIntent(trackId);
+                            YandexMusicManager::instance().cancelDownloadAsync(trackId);
+                        }
                         ImGui::CloseCurrentPopup();
                     }
                 }
                 if (hasLocalTrack && !downloading) {
                     const auto& lt = g_playlist[localIndex];
                     if (RoundedMenuItem("Текст песни", vAccent)) {
-                        if (g_activePlayingTrack == localIndex) {
-                            triggerAutoLyricsForTrack(localIndex, audio);
-                            g_lyricsInspectMode = true;
-                            g_inspectShowFront = false;
-                            focusVkTrackOnShelf(g_vkContextMenuTrack);
-                        } else {
-                            ShelfSystem::requestVkPlayback(g_vkContextMenuTrack, VkPlayReason::UserClick);
-                            if (!g_pendingPlayback.path.empty() && g_pendingPlayback.path == lt.widePath) {
-                                g_pendingPlayback.inspect = true;
+                        const int idxNow = resolveVkContextMenuTrack();
+                        if (idxNow >= 0) {
+                            if (g_activePlayingTrack == localIndex) {
+                                triggerAutoLyricsForTrack(localIndex, audio);
+                                g_lyricsInspectMode = true;
+                                g_inspectShowFront = false;
+                                focusVkTrackOnShelf(idxNow);
+                            } else {
+                                ShelfSystem::requestVkPlayback(idxNow, VkPlayReason::UserClick);
+                                if (!g_pendingPlayback.path.empty() && g_pendingPlayback.path == lt.widePath) {
+                                    g_pendingPlayback.inspect = true;
+                                }
                             }
                         }
                         ImGui::CloseCurrentPopup();
                     }
                     if (RoundedMenuItem("Показать в проводнике", vAccent)) {
-                        std::wstring param = L"/select,\"" + lt.widePath + L"\"";
-                        ShellExecuteW(hwnd, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        if (idxNow >= 0) {
+                            int localNow = -1;
+                            if (ShelfSystem::vkTrackDownloaded(vkContextTracks[idxNow].id, &localNow) &&
+                                localNow >= 0 && localNow < static_cast<int>(g_playlist.size())) {
+                                std::wstring param = L"/select,\"" + g_playlist[localNow].widePath + L"\"";
+                                ShellExecuteW(hwnd, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
+                            }
+                        }
                         ImGui::CloseCurrentPopup();
                     }
                     if (RoundedMenuItem(lt.hasRealCover ? "Обновить обложку из сети" : "Найти обложку в сети", vAccent)) {
-                        g_coverFetcher.requestCover(lt.widePath, lt.artist, lt.title, lt.album, true);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        int localNow = -1;
+                        if (idxNow >= 0 &&
+                            ShelfSystem::vkTrackDownloaded(vkContextTracks[idxNow].id, &localNow) &&
+                            localNow >= 0 && localNow < static_cast<int>(g_playlist.size())) {
+                            const auto& localNowTrack = g_playlist[localNow];
+                            g_coverFetcher.requestCover(localNowTrack.widePath, localNowTrack.artist,
+                                                        localNowTrack.title, localNowTrack.album, true);
+                        }
                         ImGui::CloseCurrentPopup();
                     }
                     if (RoundedMenuItem("Удалить из коллекции", vAccent)) {
-                        removeFromCollection(localIndex);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        int localNow = -1;
+                        if (idxNow >= 0 &&
+                            ShelfSystem::vkTrackDownloaded(vkContextTracks[idxNow].id, &localNow) &&
+                            localNow >= 0 && localNow < static_cast<int>(g_playlist.size())) {
+                            removeFromCollection(localNow);
+                        }
                         g_vkContextMenuTrack = -1;
+                        g_vkContextMenuId.clear();
+                        g_vkContextMenuAccountId = 0;
                         ImGui::CloseCurrentPopup();
                     }
                 }
                 if (!downloading) {
                     if (RoundedMenuItem("Редактор трека", vAccent)) {
-                        const ImVec2 itemMin = ImGui::GetItemRectMin();
-                        const ImVec2 itemMax = ImGui::GetItemRectMax();
-                        g_editorOriginMin = ImVec2(itemMin.x, itemMin.y);
-                        g_editorOriginMax = ImVec2(itemMax.x, itemMax.y);
-                        openVkTrackEditor(g_vkContextMenuTrack);
+                        const int idxNow = resolveVkContextMenuTrack();
+                        if (idxNow >= 0) {
+                            const ImVec2 itemMin = ImGui::GetItemRectMin();
+                            const ImVec2 itemMax = ImGui::GetItemRectMax();
+                            g_editorOriginMin = ImVec2(itemMin.x, itemMin.y);
+                            g_editorOriginMax = ImVec2(itemMax.x, itemMax.y);
+                            openVkTrackEditor(idxNow);
+                        }
                         ImGui::CloseCurrentPopup();
                     }
                 }
+            } else {
+                g_vkContextMenuTrack = -1;
+                g_vkContextMenuId.clear();
+                g_vkContextMenuAccountId = 0;
+                ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();
         }
@@ -4957,8 +5042,9 @@ const int slot = findVisibleSlot(index);
         const bool editorHasLocalTrack = (g_trackEditorIndex >= 0 &&
                                           g_trackEditorIndex < static_cast<int>(g_playlist.size()));
         const auto& editorVkTracks = ShelfSystem::vkTracks();
-        const bool editorVirtualVk = !editorHasLocalTrack && g_trackEditorVkIndex >= 0 &&
-            g_trackEditorVkIndex < static_cast<int>(editorVkTracks.size());
+        const bool editorVirtualVk = !editorHasLocalTrack && isVkEditorVirtual();
+        const int editorVkIndex = editorVirtualVk ? resolveVkEditorTrackIndex() : -1;
+        const bool editorVkAvailable = editorVkIndex >= 0;
         const bool editorHasTrack = editorHasLocalTrack || editorVirtualVk;
         const TrackData* editorTrack = editorHasLocalTrack ? &g_playlist[g_trackEditorIndex] : nullptr;
         if (g_showTrackEditor) {
@@ -5065,7 +5151,8 @@ const int slot = findVisibleSlot(index);
                     ImGui::TextColored(dialogMuted, "Название");
                     ImGui::SameLine(left + fieldWidth + 8.0f);
                     ImGui::TextColored(dialogMuted, "Исполнитель");
-                    ImGui::BeginDisabled(busy);
+                    const bool editorTrackMissing = editorVirtualVk && !editorVkAvailable;
+                    ImGui::BeginDisabled(busy || editorTrackMissing);
                     ImGui::SetNextItemWidth(fieldWidth);
                     ImGui::InputText("##EditorTitle", g_editorTitle, sizeof(g_editorTitle));
                     ImGui::SameLine(0, 8.0f);
@@ -5074,13 +5161,17 @@ const int slot = findVisibleSlot(index);
                     ImGui::SameLine(0, 8.0f);
                     const bool valid = std::string_view(g_editorTitle).find_first_not_of(" \t") != std::string_view::npos &&
                                        std::string_view(g_editorArtist).find_first_not_of(" \t") != std::string_view::npos;
-                    const std::string currentTitle = editorTrack ? editorTrack->title : editorVkTracks[g_trackEditorVkIndex].title;
-                    const std::string currentArtist = editorTrack ? editorTrack->artist : editorVkTracks[g_trackEditorVkIndex].artist;
+                    const std::string currentTitle = editorTrack
+                        ? editorTrack->title
+                        : (editorVkAvailable ? editorVkTracks[editorVkIndex].title : std::string(g_editorTitle));
+                    const std::string currentArtist = editorTrack
+                        ? editorTrack->artist
+                        : (editorVkAvailable ? editorVkTracks[editorVkIndex].artist : std::string(g_editorArtist));
                     const bool changed = currentTitle != g_editorTitle || currentArtist != g_editorArtist;
-                    ImGui::BeginDisabled(!valid || !changed);
+                    ImGui::BeginDisabled(!valid || !changed || editorTrackMissing);
                     if (dialogPrimary("Сохранить", ImVec2(saveWidth, 0))) {
                         if (editorTrack) saveEditorTrackNames(g_trackEditorIndex, audio);
-                        else saveEditorVkTrackNames(g_trackEditorVkIndex);
+                        else saveEditorVkTrackNames();
                     }
                     ImGui::EndDisabled();
                     ImGui::EndDisabled();

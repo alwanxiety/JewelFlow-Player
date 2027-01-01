@@ -112,12 +112,14 @@ private:
     WinterEffects& operator=(const WinterEffects&) = delete;
 
     bool ensureGpuResources();
+    void releaseGpuResources();
     void warmupSnowPipeline();
     bool drawSnowPass(int width, int height, float alphaMultiplier, bool foregroundPass);
     void buildGarlandLayout(float width, float scale);
     float visualAlpha() const;
 
     bool m_initialized = false;
+    bool m_initFailed = false;
     bool m_targetEnabled = false;
     bool m_overlayMode = false;
     float m_alphaLinear = 0.0f;

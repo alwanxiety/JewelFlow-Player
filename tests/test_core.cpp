@@ -2051,6 +2051,40 @@ int main(int argc, char** argv) {
         CHECK(!e.overrideActive && !e.enabled);
     }
 
+    {
+        using ShelfLogic::StartupAutoSyncDecision;
+        using ShelfLogic::decideStartupAutoSync;
+        auto decision = [](bool armed = true, bool attempted = false, double now = 10.0,
+                           double notBefore = 5.0, bool bridge = true, bool known = true,
+                           bool busy = false, bool auth = true, bool expired = false,
+                           bool authBlocked = false, bool stopped = false,
+                           bool autoBlocked = false, bool cooldown = false,
+                           bool syncBusy = false, bool ownerBusy = false) {
+            return decideStartupAutoSync(armed, attempted, now, notBefore, bridge, known,
+                busy, auth, expired, authBlocked, stopped, autoBlocked, cooldown, syncBusy,
+                ownerBusy);
+        };
+        CHECK(decision(false) == StartupAutoSyncDecision::AlreadyHandled);
+        CHECK(decision(true, true) == StartupAutoSyncDecision::AlreadyHandled);
+        CHECK(decision(true, false, 10.0, 5.0, false) == StartupAutoSyncDecision::WaitBridge);
+        CHECK(decision(true, false, 10.0, 5.0, true, false) == StartupAutoSyncDecision::WaitAuthState);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, true) == StartupAutoSyncDecision::WaitAuthBusy);
+        CHECK(decision(true, false, 1.0, 5.0) == StartupAutoSyncDecision::WaitDelay);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, false, false) ==
+              StartupAutoSyncDecision::SkipNoAuth);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, false, true, true) ==
+              StartupAutoSyncDecision::SkipBlocked);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, false, true, false, false, true) ==
+              StartupAutoSyncDecision::SkipBlocked);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, false, true, false, false, false, false,
+                       true) == StartupAutoSyncDecision::SkipCooldown);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, false, true, false, false, false, false,
+                       false, true) == StartupAutoSyncDecision::SkipAlreadyBusy);
+        CHECK(decision(true, false, 10.0, 5.0, true, true, false, true, false, false, false, false,
+                       false, false, true) == StartupAutoSyncDecision::WaitOwnerBusy);
+        CHECK(decision() == StartupAutoSyncDecision::Start);
+    }
+
     if (g_failures == 0) {
         std::cout << "All core tests passed\n";
     }

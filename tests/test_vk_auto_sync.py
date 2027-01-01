@@ -476,6 +476,192 @@ class VKAutoSyncScenarioTests(unittest.TestCase):
         self.assertEqual(read_all_ids(service, 500),
                          [f"vk_{track.id}" for track in old])
 
+    def test_success_cooldown_is_60_seconds_and_manual_sync_allowed(self):
+        write_library_cache(self.data_dir, 42, total=500, prefix="Big")
+        old = cached_library_tracks(500, "Big")
+        service, client = service_for(self.data_dir, old)
+        service.start_library_sync(auto=True)
+        state = wait_sync_finished(service)
+        self.assertEqual(state["status"], "done")
+        meta_path = self.data_dir / "library" / "auto_sync_42.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["last_outcome"], "done")
+        self.assertAlmostEqual(meta["cooldown_until"] - meta["last_auto_sync_at"], 60.0, delta=1.5)
+        self.assertEqual(len(client.metadata_calls), 1)
+
+        service.start_library_sync(auto=True)
+        skipped = wait_sync_finished(service)
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(skipped["code"], "COOLDOWN")
+        self.assertLessEqual(skipped["retry_after"], 60.0)
+        self.assertEqual(len(client.metadata_calls), 1)
+
+        # Manual sync is not blocked by the automatic check cooldown.
+        manual = service.start_library_sync()
+        self.assertEqual(manual["status"], "running")
+        manual_done = wait_sync_finished(service)
+        self.assertEqual(manual_done["status"], "done")
+        self.assertGreaterEqual(len(client.metadata_calls), 2)
+
+    def test_transient_error_backoff_persists_and_manual_sync_still_runs(self):
+        write_library_cache(self.data_dir, 42, total=500, prefix="Big")
+        old = cached_library_tracks(500, "Big")
+        service, client = service_for(self.data_dir, old)
+
+        def timeout_hook(offset, limit, cancel_event):
+            raise VKError("TIMEOUT", "Таймаут запроса к VK", stage="library", retryable=True)
+
+        client.hook = timeout_hook
+        service.start_library_sync(auto=True)
+        first_state = wait_sync_finished(service)
+        self.assertEqual(first_state["code"], "TIMEOUT")
+        self.assertEqual(len(client.metadata_calls), 1)
+        meta_path = self.data_dir / "library" / "auto_sync_42.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        remaining = meta["cooldown_until"] - time.time()
+        self.assertGreaterEqual(remaining, 28.0)
+        self.assertLessEqual(remaining, 60.0)
+        self.assertEqual(meta["failure_count"], 1)
+        self.assertEqual(meta["last_outcome"], "transient_error")
+
+        service2, client2 = service_for(self.data_dir, old)
+        skipped = service2.start_library_sync(auto=True)
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(skipped["code"], "COOLDOWN")
+        self.assertGreater(skipped["retry_after"], 0.0)
+        self.assertEqual(wait_sync_finished(service2)["code"], "COOLDOWN")
+        self.assertEqual(client2.counts["metadata"], 0)
+
+        # Repeated failure escalates the cooldown within 30-60 seconds.
+        client2.hook = timeout_hook
+        meta["cooldown_until"] = time.time() - 0.1
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        service2._auto_sync_memory.clear()
+        service2.start_library_sync(auto=True)
+        second_state = wait_sync_finished(service2)
+        self.assertEqual(second_state["code"], "TIMEOUT")
+        meta2 = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta2["failure_count"], 2)
+        remaining2 = meta2["cooldown_until"] - time.time()
+        self.assertGreaterEqual(remaining2, 40.0)
+        self.assertLessEqual(remaining2, 60.0)
+
+        meta2["cooldown_until"] = time.time() - 0.1
+        meta_path.write_text(json.dumps(meta2), encoding="utf-8")
+        service2._auto_sync_memory.clear()
+        service2._auth_retry_until = 0.0
+        service2.start_library_sync(auto=True)
+        wait_sync_finished(service2)
+        meta3 = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta3["failure_count"], 3)
+        self.assertAlmostEqual(meta3["cooldown_until"] - time.time(), 60.0, delta=2.0)
+
+        # Manual sync remains available even while persisted auto cooldown is active.
+        meta3["cooldown_until"] = time.time() + 120.0
+        meta_path.write_text(json.dumps(meta3), encoding="utf-8")
+        service2._auto_sync_memory.clear()
+        service2._auth_retry_until = 0.0
+        client2.hook = None
+        before = len(client2.metadata_calls)
+        manual = service2.start_library_sync()
+        self.assertEqual(manual["status"], "running")
+        self.assertFalse(manual.get("skipped"))
+        self.assertEqual(wait_sync_finished(service2)["status"], "done")
+        self.assertGreater(len(client2.metadata_calls), before)
+
+    def test_rate_limit_cooldown_persists_and_blocks_next_auto_instance(self):
+        write_library_cache(self.data_dir, 42, total=500, prefix="Big")
+        old = cached_library_tracks(500, "Big")
+        service, client = service_for(self.data_dir, old)
+
+        def hook429(offset, limit, cancel_event):
+            raise VKError(
+                "RATE_LIMITED", "VK ограничил частоту запросов. Повторите позже.",
+                stage="library", http_status=429, retryable=True,
+                details={"retry_after": 45.0},
+            )
+
+        client.hook = hook429
+        service.start_library_sync(auto=True)
+        state = wait_sync_finished(service)
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(state["code"], "RATE_LIMITED")
+        self.assertEqual(len(client.metadata_calls), 1)
+        meta_path = self.data_dir / "library" / "auto_sync_42.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["last_outcome"], "rate_limited")
+        remaining = meta["cooldown_until"] - time.time()
+        self.assertGreaterEqual(remaining, 40.0)
+        self.assertLessEqual(remaining, 46.0)
+
+        service2, client2 = service_for(self.data_dir, old)
+        skipped = service2.start_library_sync(auto=True)
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(skipped["code"], "COOLDOWN")
+        self.assertEqual(wait_sync_finished(service2)["code"], "COOLDOWN")
+        self.assertEqual(client2.counts["metadata"], 0)
+
+    def test_captcha_blocks_followup_auto_without_extra_requests(self):
+        write_library_cache(self.data_dir, 42, total=500, prefix="Big")
+        old = cached_library_tracks(500, "Big")
+        service, client = service_for(self.data_dir, old)
+
+        def hook_captcha(offset, limit, cancel_event):
+            raise VKError("CAPTCHA", "VK требует пройти CAPTCHA", stage="library",
+                          http_status=403, retryable=False)
+
+        client.hook = hook_captcha
+        service.start_library_sync(auto=True)
+        first = wait_sync_finished(service)
+        self.assertEqual(first["code"], "CAPTCHA")
+        self.assertEqual(len(client.metadata_calls), 1)
+        followup = service.start_library_sync(auto=True)
+        self.assertEqual(followup["status"], "skipped")
+        self.assertEqual(followup["code"], "CAPTCHA")
+        self.assertEqual(wait_sync_finished(service)["code"], "CAPTCHA")
+        self.assertEqual(len(client.metadata_calls), 1)
+
+        # The anti-abuse stop is per account and survives a bridge restart.
+        service2, client2 = service_for(self.data_dir, old)
+        persisted = service2.start_library_sync(auto=True)
+        self.assertEqual(persisted["status"], "skipped")
+        self.assertEqual(persisted["code"], "CAPTCHA")
+        self.assertTrue(persisted.get("stopped"))
+        self.assertEqual(wait_sync_finished(service2)["code"], "CAPTCHA")
+        self.assertEqual(client2.counts["metadata"], 0)
+        manual = service2.start_library_sync()
+        self.assertEqual(wait_sync_finished(service2)["code"], "CAPTCHA")
+        self.assertEqual(client2.counts["metadata"], 0)
+
+    def test_library_cache_snapshot_batch_and_sparse_cache(self):
+        write_library_cache(self.data_dir, 42, total=1003, prefix="Big")
+        service, client = service_for(self.data_dir, cached_library_tracks(1003, "Big"))
+        snapshot = service.library_cache_snapshot()
+        self.assertEqual(snapshot["status"], "ok")
+        self.assertEqual(snapshot["loaded_count"], 1003)
+        self.assertEqual(len(snapshot["items"]), 1003)
+        self.assertTrue(snapshot["complete"])
+        self.assertFalse(snapshot["cache_miss"])
+        ids = [item["id"] for item in snapshot["items"]]
+        self.assertEqual(ids, [f"vk_1_{index + 1}" for index in range(1003)])
+        self.assertEqual(client.counts["metadata"], 0)
+
+        # Remove a middle page: all remaining entries are returned once and in
+        # stable order even though the cache has a sparse gap.
+        cache_path = self.data_dir / "library" / "vk_library_42.json"
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        payload["pages"].pop("100", None)
+        cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        service2, client2 = service_for(self.data_dir, cached_library_tracks(1003, "Big"))
+        sparse = service2.library_cache_snapshot()
+        sparse_ids = [item["id"] for item in sparse["items"]]
+        self.assertEqual(len(sparse_ids), 903)
+        self.assertEqual(len(sparse_ids), len(set(sparse_ids)))
+        self.assertEqual(sparse_ids, ids[:100] + ids[200:])
+        self.assertEqual(sparse["loaded_count"], 903)
+        self.assertFalse(sparse["complete"])
+        self.assertEqual(client2.counts["metadata"], 0)
+
     def test_simultaneous_manual_and_auto_sync_single_flight(self):
         write_library_cache(self.data_dir, 42, total=10000, prefix="Big")
         old = cached_library_tracks(10000, "Big")

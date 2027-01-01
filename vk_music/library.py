@@ -622,6 +622,21 @@ class LibraryCache:
                 new_positions, len(result), added=added, removed=0,
                 reordered=reordered, clear_needs_flag=True)
 
+    def all_entries(self) -> list[dict[str, Any]]:
+        """Все сохранённые записи в порядке позиций, включая разреженные страницы."""
+        with self._lock:
+            self._load_if_needed()
+            positions: dict[int, dict[str, Any]] = {}
+            seen_ids: set[str] = set()
+            for start, items in sorted(self._pages.items()):
+                for offset, entry in enumerate(items):
+                    track_id = str(entry.get("id") or "")
+                    if not track_id or track_id in seen_ids:
+                        continue
+                    positions[int(start) + offset] = entry
+                    seen_ids.add(track_id)
+            return [positions[pos] for pos in sorted(positions)]
+
     def cached_ids(self) -> set[str]:
         with self._lock:
             self._load_if_needed()

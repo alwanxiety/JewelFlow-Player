@@ -103,6 +103,43 @@ inline double vkCoverBackoffSeconds(int attempts, double baseSeconds, double cap
     return std::min(capSeconds, value);
 }
 
+// Startup automatic VK check is one-shot, but must wait for both the local
+// bridge and its auth state to be published. This keeps "not known yet" and
+// "auth operation in progress" separate from "confirmed no auth".
+enum class StartupAutoSyncDecision {
+    AlreadyHandled,
+    WaitBridge,
+    WaitAuthState,
+    WaitAuthBusy,
+    WaitDelay,
+    WaitOwnerBusy,
+    SkipNoAuth,
+    SkipBlocked,
+    SkipCooldown,
+    SkipAlreadyBusy,
+    Start
+};
+
+inline StartupAutoSyncDecision decideStartupAutoSync(
+    bool armed, bool attempted, double now, double notBefore,
+    bool bridgeRunning, bool authStateKnown, bool authBusy, bool authConfirmed,
+    bool sessionExpired, bool authBlocked, bool stopped, bool autoBlocked,
+    bool cooldownActive, bool syncBusy, bool initialOrPageBusy) {
+    if (!armed || attempted) return StartupAutoSyncDecision::AlreadyHandled;
+    if (!bridgeRunning) return StartupAutoSyncDecision::WaitBridge;
+    if (!authStateKnown) return StartupAutoSyncDecision::WaitAuthState;
+    if (authBusy) return StartupAutoSyncDecision::WaitAuthBusy;
+    if (now < notBefore) return StartupAutoSyncDecision::WaitDelay;
+    if (sessionExpired || authBlocked || stopped || autoBlocked) {
+        return StartupAutoSyncDecision::SkipBlocked;
+    }
+    if (!authConfirmed) return StartupAutoSyncDecision::SkipNoAuth;
+    if (cooldownActive) return StartupAutoSyncDecision::SkipCooldown;
+    if (syncBusy) return StartupAutoSyncDecision::SkipAlreadyBusy;
+    if (initialOrPageBusy) return StartupAutoSyncDecision::WaitOwnerBusy;
+    return StartupAutoSyncDecision::Start;
+}
+
 inline bool canAttemptVkCachePreview(bool loaded, bool initialRequested,
                                      bool initialInFlight, bool pageInFlight,
                                      bool alreadyAttempted) {

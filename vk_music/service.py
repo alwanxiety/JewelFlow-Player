@@ -40,7 +40,10 @@ LIBRARY_SYNC_MAX_RETRIES = 3
 LIBRARY_SYNC_MAX_RETRY_WAIT = 5.0
 LIBRARY_SYNC_HEAD_MAX_PAGES = 1000
 LIBRARY_AUTO_SYNC_MAX_PAGES = 20
-LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS = 600.0
+LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS = 60.0
+LIBRARY_AUTO_SYNC_TRANSIENT_BASE_SECONDS = 30.0
+LIBRARY_AUTO_SYNC_TRANSIENT_STEP_SECONDS = 15.0
+LIBRARY_AUTO_SYNC_TRANSIENT_MAX_SECONDS = 60.0
 LIBRARY_AUTO_SYNC_OVERLAP_RUN = 2
 AUDIO_EXTENSIONS = (".mp3", ".m4a", ".ogg", ".flac", ".wav")
 MEDIA_HOST_ROOTS = ("vkuseraudio.ru", "vkuseraudio.net", "vkuseraudio.com")
@@ -232,7 +235,7 @@ class VKService:
         self._library_sync_cancel: Optional[threading.Event] = None
         self._library_sync_resume_tail: Optional[tuple[Optional[int], int]] = None
         self._library_sync_state: dict[str, Any] = self._idle_sync_state()
-        self._auto_sync_memory: dict[int, float] = {}
+        self._auto_sync_memory: dict[int, dict[str, Any]] = {}
         self._hydrate_saved_session()
 
     def _hydrate_saved_session(self) -> None:
@@ -253,16 +256,21 @@ class VKService:
         if not live:
             return
         account = int(data["account_id"])
+        persisted = self._read_auto_sync_state(account)
+        stopped = bool(persisted.get("auth_stopped"))
+        stop_code = str(persisted.get("auth_stop_code") or persisted.get("last_code") or "")
+        stop_message = str(persisted.get("auth_stop_message") or "")
         with self._lock:
             self._authenticated = True
             self._account_id = account
             self._last_account_id = account
             self._user_name = f"VK ID {account}"
-            self._auth_message = "Аккаунт VK подключён"
+            self._auth_message = stop_message if stopped else "Аккаунт VK подключён"
             self._session_expired = False
-            self._auth_stopped = False
+            self._auth_stopped = stopped
             self._auth_retry_until = 0.0
-            self._auth_last_code = ""
+            self._auth_last_code = stop_code if stopped else ""
+            self._auth_stop_message = stop_message if stopped else ""
 
 
     # --- авторизация ---
@@ -311,6 +319,15 @@ class VKService:
             self._auth_last_code = ""
             if probe_client is not None:
                 self.client = probe_client
+        try:
+            state = self._read_auto_sync_state(account)
+            if state.get("auth_stopped"):
+                state.pop("auth_stopped", None)
+                state.pop("auth_stop_code", None)
+                state.pop("auth_stop_message", None)
+                self._write_auto_sync_state(account, state)
+        except Exception:
+            pass
         if save_session:
             try:
                 self.auth.save_session(self.auth.cookies(), account)
@@ -782,36 +799,145 @@ class VKService:
     def _auto_sync_state_path(self, account_id: int) -> Path:
         return self.data_dir / "library" / f"auto_sync_{int(account_id)}.json"
 
-    def _read_auto_sync_last_time(self, account_id: int) -> float:
-        memory = self._auto_sync_memory.get(int(account_id), 0.0)
+    def _read_auto_sync_state(self, account_id: int) -> dict[str, Any]:
+        account_id = int(account_id)
+        state: dict[str, Any] = {}
         try:
             data = json.loads(self._auto_sync_state_path(account_id).read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return max(memory, float(data.get("last_auto_sync_at") or 0.0))
+                state = dict(data)
         except Exception:
             pass
-        return memory
+        memory = self._auto_sync_memory.get(account_id)
+        if isinstance(memory, dict):
+            def rank(item: dict[str, Any]) -> tuple[float, float]:
+                try:
+                    until = float(item.get("cooldown_until") or 0.0)
+                except (TypeError, ValueError):
+                    until = 0.0
+                try:
+                    last = float(item.get("last_auto_sync_at") or 0.0)
+                except (TypeError, ValueError):
+                    last = 0.0
+                return until, last
+            if not state or rank(memory) >= rank(state):
+                state = dict(memory)
+        if "cooldown_until" not in state:
+            try:
+                last = float(state.get("last_auto_sync_at") or 0.0)
+            except (TypeError, ValueError):
+                last = 0.0
+            state["cooldown_until"] = (
+                last + LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS if last > 0.0 else 0.0
+            )
+            if last > 0.0 and "last_outcome" not in state:
+                state["last_outcome"] = "done"
+        return state
 
-    def _note_auto_sync_attempt(self, account_id: int) -> None:
-        now = time.time()
-        self._auto_sync_memory[int(account_id)] = now
+    def _write_auto_sync_state(self, account_id: int, state: dict[str, Any]) -> bool:
+        account_id = int(account_id)
+        record = dict(state)
+        record["account_id"] = account_id
+        self._auto_sync_memory[account_id] = dict(record)
         path = self._auto_sync_state_path(account_id)
         tmp: Optional[Path] = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps({
-                "account_id": int(account_id),
-                "last_auto_sync_at": now,
-            }), encoding="utf-8")
+            tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, path)
             tmp = None
+            return True
         except Exception:
             if tmp is not None:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+            return False
+
+    @staticmethod
+    def _auto_sync_transient_cooldown(failure_count: int) -> float:
+        count = max(1, int(failure_count))
+        value = (LIBRARY_AUTO_SYNC_TRANSIENT_BASE_SECONDS +
+                 LIBRARY_AUTO_SYNC_TRANSIENT_STEP_SECONDS * (count - 1))
+        return min(LIBRARY_AUTO_SYNC_TRANSIENT_MAX_SECONDS, value)
+
+    def _record_auto_sync_outcome(self, account_id: Optional[int], status: str,
+                                  fields: dict[str, Any]) -> None:
+        if account_id is None:
+            return
+        code = str(fields.get("code") or "").strip()
+        now = time.time()
+        previous = self._read_auto_sync_state(int(account_id))
+        previous_until = float(previous.get("cooldown_until") or 0.0)
+        if status == "done":
+            cooldown = LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS
+            self._write_auto_sync_state(int(account_id), {
+                "account_id": int(account_id),
+                "last_auto_sync_at": now,
+                "cooldown_until": now + cooldown,
+                "last_outcome": "done",
+                "last_code": "",
+                "failure_count": 0,
+                "retry_after": cooldown,
+            })
+            return
+        if status == "cancelled":
+            return
+        if status != "error":
+            return
+        if code == "RATE_LIMITED":
+            try:
+                retry_after = max(0.0, float(fields.get("retry_after") or 0.0))
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            cooldown_until = max(previous_until, now + retry_after)
+            self._write_auto_sync_state(int(account_id), {
+                "account_id": int(account_id),
+                "last_auto_sync_at": float(previous.get("last_auto_sync_at") or 0.0),
+                "cooldown_until": cooldown_until,
+                "last_outcome": "rate_limited",
+                "last_code": code,
+                "failure_count": 0,
+                "retry_after": retry_after,
+            })
+            return
+        if code in _TRANSIENT_AUTH_CODES:
+            try:
+                failures = int(previous.get("failure_count") or 0) + 1
+            except (TypeError, ValueError):
+                failures = 1
+            backoff = self._auto_sync_transient_cooldown(failures)
+            cooldown_until = max(previous_until, now + backoff)
+            self._write_auto_sync_state(int(account_id), {
+                "account_id": int(account_id),
+                "last_auto_sync_at": float(previous.get("last_auto_sync_at") or 0.0),
+                "cooldown_until": cooldown_until,
+                "last_outcome": "transient_error",
+                "last_code": code,
+                "failure_count": failures,
+                "retry_after": backoff,
+            })
+            return
+        if code in _AUTH_REQUIRED_CODES or code in _ANTI_ABUSE_CODES or code == "VK_STOPPED":
+            is_stopped = code in _ANTI_ABUSE_CODES or code == "VK_STOPPED"
+            record = {
+                "account_id": int(account_id),
+                "last_auto_sync_at": float(previous.get("last_auto_sync_at") or 0.0),
+                "cooldown_until": previous_until if previous_until > now else 0.0,
+                "last_outcome": code or "auth_required",
+                "last_code": code,
+                "failure_count": 0,
+                "retry_after": 0.0,
+            }
+            if is_stopped:
+                record.update({
+                    "auth_stopped": True,
+                    "auth_stop_code": code,
+                    "auth_stop_message": str(fields.get("message") or ""),
+                })
+            self._write_auto_sync_state(int(account_id), record)
 
     @staticmethod
     def _has_reliable_overlap(cached_keys: set[str], best_run: int) -> bool:
@@ -1061,6 +1187,55 @@ class VKService:
         return self._library_page_payload(
             resolved, store, offset, limit, entries, source="network")
 
+    def library_cache_snapshot(self) -> dict[str, Any]:
+        """Полный локальный снимок кэша библиотеки одним ответом, без сети."""
+        account_id = self._library_account_id()
+        if account_id is None:
+            return {
+                "status": "ok",
+                "items": [],
+                "tracks": [],
+                "account_id": None,
+                "loaded_count": 0,
+                "total": None,
+                "complete": False,
+                "needs_full_sync": False,
+                "cache_miss": True,
+                "source": "cache",
+            }
+        store = self._library_store(account_id)
+        if not store.exists():
+            return {
+                "status": "ok",
+                "items": [],
+                "tracks": [],
+                "account_id": account_id,
+                "loaded_count": 0,
+                "total": None,
+                "complete": False,
+                "needs_full_sync": False,
+                "cache_miss": True,
+                "source": "cache",
+            }
+        entries = store.all_entries()
+        snap = store.snapshot()
+        items = [self._library_item(entry) for entry in entries]
+        return {
+            "status": "ok",
+            "items": items,
+            "tracks": items,
+            "account_id": account_id,
+            "loaded_count": int(snap.get("loaded_count") or len(items)),
+            "total": snap.get("total"),
+            "complete": bool(snap.get("complete")),
+            "needs_full_sync": bool(snap.get("needs_full_sync")),
+            "next_offset": int(snap.get("next_offset") or 0),
+            "end_bound": snap.get("end_bound"),
+            "updated_at": float(snap.get("updated_at") or 0.0),
+            "cache_miss": False,
+            "source": "cache",
+        }
+
     def library_status(self) -> dict[str, Any]:
         """Локальное состояние кэша библиотеки и синхронизации. Без сети."""
         account_id = self._library_account_id()
@@ -1119,7 +1294,14 @@ class VKService:
             self._library_sync_state.update(fields)
             self._library_sync_state["running"] = False
             self._library_sync_state["cancelling"] = False
-            self._library_sync_state["updated_at"] = time.time()
+            now = time.time()
+            self._library_sync_state["updated_at"] = now
+            outcome_account = fields.get("account_id")
+            if not outcome_account:
+                outcome_account = self._library_sync_state.get("account_id")
+            if not outcome_account:
+                outcome_account = self._library_account_id()
+            self._record_auto_sync_outcome(outcome_account, status, dict(fields))
             return True
 
     def start_library_sync(self, full: bool = False, auto: bool = False) -> dict[str, Any]:
@@ -1134,19 +1316,28 @@ class VKService:
         account_id = self._library_account_id()
         with self._lock:
             epoch = self._auth_epoch
+            auth_stopped = bool(self._auth_stopped)
+            auth_stopped_code = str(self._auth_last_code or "")
+            auth_retry_remaining = max(0.0, self._auth_retry_until - time.monotonic())
             auth_confirmed = bool(
                 self._authenticated and self._account_id is not None
                 and not self._session_expired and not self._auth_stopped)
         if auto:
             if not auth_confirmed or account_id is None:
                 state = self._idle_sync_state()
+                if auth_stopped:
+                    code = auth_stopped_code or "VK_STOPPED"
+                    message = self._auth_stop_message or "Автоматические запросы к VK остановлены"
+                else:
+                    code = "AUTH_REQUIRED"
+                    message = "Требуется авторизация VK"
                 state.update({
                     "status": "skipped",
                     "running": False,
                     "auto": True,
                     "skipped": True,
-                    "code": "AUTH_REQUIRED",
-                    "message": "Требуется авторизация VK",
+                    "code": code,
+                    "message": message,
                     "account_id": account_id,
                     "updated_at": time.time(),
                 })
@@ -1196,9 +1387,36 @@ class VKService:
                     })
                     self._library_sync_state = state
                     return dict(state)
-                last_auto = self._read_auto_sync_last_time(account_id)
-                remaining = LIBRARY_AUTO_SYNC_COOLDOWN_SECONDS - (time.time() - last_auto)
-                if last_auto > 0.0 and remaining > 0.0:
+                now = time.time()
+                auto_state = self._read_auto_sync_state(account_id)
+                if auto_state.get("auth_stopped"):
+                    stop_code = str(auto_state.get("auth_stop_code") or auto_state.get("last_code") or "VK_STOPPED")
+                    stop_message = str(auto_state.get("auth_stop_message") or "Автоматические запросы к VK остановлены")
+                    with self._lock:
+                        self._auth_stopped = True
+                        self._auth_last_code = stop_code
+                        self._auth_stop_message = stop_message
+                        self._auth_message = stop_message
+                    state = self._idle_sync_state()
+                    state.update(snap_fields)
+                    state.update({
+                        "status": "skipped",
+                        "running": False,
+                        "auto": True,
+                        "skipped": True,
+                        "stopped": True,
+                        "code": stop_code,
+                        "message": stop_message,
+                        "updated_at": now,
+                    })
+                    self._library_sync_state = state
+                    return dict(state)
+                try:
+                    cooldown_until = float(auto_state.get("cooldown_until") or 0.0)
+                except (TypeError, ValueError):
+                    cooldown_until = 0.0
+                remaining = max(cooldown_until - now, auth_retry_remaining)
+                if remaining > 0.0:
                     state = self._idle_sync_state()
                     state.update(snap_fields)
                     state.update({
@@ -1208,7 +1426,7 @@ class VKService:
                         "skipped": True,
                         "code": "COOLDOWN",
                         "retry_after": round(remaining, 3),
-                        "updated_at": time.time(),
+                        "updated_at": now,
                     })
                     self._library_sync_state = state
                     return dict(state)
@@ -1239,8 +1457,6 @@ class VKService:
                 "started_at": time.time(),
                 "updated_at": time.time(),
             })
-            if auto and account_id is not None:
-                self._note_auto_sync_attempt(account_id)
             self._library_sync_state = state
             thread = threading.Thread(
                 target=self._library_sync_worker,
